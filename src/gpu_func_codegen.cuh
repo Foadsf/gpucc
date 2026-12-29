@@ -658,9 +658,9 @@ struct FuncCompilerT {
     // Returns: 1 = evaluated cleanly (out_val set), 0 = definitely impure (runtime var/call), -1 = needs ConstEval fallback.
     __device__ __noinline__ int try_eval_fast_const(uint32_t s, uint32_t e, int64_t& out_val) const {
         int64_t vst[24];
-        uint8_t ust[24];
+        uint8_t cst[24]; // types as ConstEval::last_ct
         uint8_t ost[24];
-        vst[0] = 0; ust[0] = 0; ost[0] = 0;
+        vst[0] = 0; cst[0] = 0; ost[0] = 0;
         int vsp = 0, osp = 0;
         bool expect_val = true;
         auto op_prec = [](uint8_t op) -> int {
@@ -683,39 +683,34 @@ struct FuncCompilerT {
             uint8_t op = ost[--osp];
             if (op >= 200u) {
                 if (vsp < 1) return false;
-                if (op == 201u) vst[vsp - 1] = -vst[vsp - 1];
-                else if (op == 202u) vst[vsp - 1] = ~vst[vsp - 1];
-                else if (op == 203u) { vst[vsp - 1] = (vst[vsp - 1] == 0) ? 1 : 0; ust[vsp - 1] = 0; }
+                if (op != 200u) ConstEval::ce_apply_unary(op == 201u ? 31 : op == 202u ? 32 : 33, vst[vsp - 1], cst[vsp - 1]);
                 return true;
             }
             if (vsp < 2) return false;
-            int64_t r = vst[--vsp]; uint8_t ru = ust[vsp];
-            int64_t l = vst[vsp - 1]; uint8_t lu = ust[vsp - 1];
-            uint8_t cu = lu | ru;
-            int64_t res = 0; uint8_t res_u = cu;
+            const int64_t rv = vst[--vsp]; const uint8_t rc = cst[vsp];
+            uint8_t bop = 0;
             switch (op) {
-                case TK_PLUS:    res = l + r; break;
-                case TK_MINUS:   res = l - r; break;
-                case TK_STAR:    res = l * r; break;
-                case TK_SLASH:   if (r == 0) return false; res = cu ? (int64_t)((uint64_t)l / (uint64_t)r) : (l / r); break;
-                case TK_PERCENT: if (r == 0) return false; res = cu ? (int64_t)((uint64_t)l % (uint64_t)r) : (l % r); break;
-                case TK_SHL:     res = (int64_t)((uint64_t)l << ((uint64_t)r & 63u)); res_u = lu; break;
-                case TK_SHR:     res = lu ? (int64_t)((uint64_t)l >> ((uint64_t)r & 63u)) : (l >> ((uint64_t)r & 63u)); res_u = lu; break;
-                case TK_AMP:     res = l & r; break;
-                case TK_CARET:   res = l ^ r; break;
-                case TK_PIPE:    res = l | r; break;
-                case TK_EQ:      res = (l == r) ? 1 : 0; res_u = 0; break;
-                case TK_NE:      res = (l != r) ? 1 : 0; res_u = 0; break;
-                case TK_LT:      res = (cu ? ((uint64_t)l <  (uint64_t)r) : (l <  r)) ? 1 : 0; res_u = 0; break;
-                case TK_LE:      res = (cu ? ((uint64_t)l <= (uint64_t)r) : (l <= r)) ? 1 : 0; res_u = 0; break;
-                case TK_GT:      res = (cu ? ((uint64_t)l >  (uint64_t)r) : (l >  r)) ? 1 : 0; res_u = 0; break;
-                case TK_GE:      res = (cu ? ((uint64_t)l >= (uint64_t)r) : (l >= r)) ? 1 : 0; res_u = 0; break;
-                case TK_LAND:    res = (l != 0 && r != 0) ? 1 : 0; res_u = 0; break;
-                case TK_LOR:     res = (l != 0 || r != 0) ? 1 : 0; res_u = 0; break;
+                case TK_STAR:    bop = 2;  break;
+                case TK_SLASH:   if (rv == 0) return false; bop = 3; break;
+                case TK_PERCENT: if (rv == 0) return false; bop = 4; break;
+                case TK_PLUS:    bop = 5;  break;
+                case TK_MINUS:   bop = 6;  break;
+                case TK_SHL:     bop = 7;  break;
+                case TK_SHR:     bop = 8;  break;
+                case TK_LT:      bop = 9;  break;
+                case TK_LE:      bop = 10; break;
+                case TK_GT:      bop = 11; break;
+                case TK_GE:      bop = 12; break;
+                case TK_EQ:      bop = 13; break;
+                case TK_NE:      bop = 14; break;
+                case TK_AMP:     bop = 15; break;
+                case TK_CARET:   bop = 16; break;
+                case TK_PIPE:    bop = 17; break;
+                case TK_LAND:    bop = 18; break;
+                case TK_LOR:     bop = 19; break;
                 default: return false;
             }
-            vst[vsp - 1] = res;
-            ust[vsp - 1] = res_u;
+            ConstEval::ce_apply_binary(bop, vst[vsp - 1], cst[vsp - 1], rv, rc);
             return true;
         };
         for (uint32_t p = s; p < e; p++) {
@@ -724,12 +719,12 @@ struct FuncCompilerT {
                 if (k == TK_INT) {
                     if (vsp >= 24) return -1;
                     vst[vsp] = (int64_t)__ldg(cur.vals + p);
-                    ust[vsp] = (__ldg(cur.ts->d_flags + p) & TF_UNSIGNED) ? 1u : 0u;
+                    cst[vsp] = ConstEval::ce_int_lit_ct(__ldg(cur.vals + p), __ldg(cur.ts->d_flags + p));
                     vsp++; expect_val = false;
                 } else if (k == TK_CHAR) {
                     if (vsp >= 24) return -1;
                     vst[vsp] = (int64_t)__ldg(cur.vals + p);
-                    ust[vsp] = 0u;
+                    cst[vsp] = 0u;
                     vsp++; expect_val = false;
                 } else if (k == TK_LPAREN) {
                     if (osp >= 24) return -1;
@@ -747,11 +742,12 @@ struct FuncCompilerT {
                         if (lv.kind == 0 && lv.known_kind == 1) {
                             if (vsp >= 24) return -1;
                             vst[vsp] = lv.enum_val;
-                            ust[vsp] = env->types[lv.type_id].is_unsigned ? 1u : 0u;
+                            const TypeRec& lvt = env->types[lv.type_id];
+                            cst[vsp] = (lvt.size >= 8 ? 2u : 0u) + ((lvt.size >= 4 && lvt.is_unsigned) ? 1u : 0u);
                             vsp++; expect_val = false;
                         } else if (lv.kind == 3) {
                             if (vsp >= 24) return -1;
-                            vst[vsp] = lv.enum_val; ust[vsp] = 0u;
+                            vst[vsp] = lv.enum_val; cst[vsp] = ConstEval::ce_enum_ct(lv.enum_val);
                             vsp++; expect_val = false;
                         } else if (lv.kind == 2) {
                             return -1; // local typedef (possible cast)
@@ -762,7 +758,7 @@ struct FuncCompilerT {
                         int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
                         if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) {
                             if (vsp >= 24) return -1;
-                            vst[vsp] = env->syms[sid].val; ust[vsp] = 0u;
+                            vst[vsp] = env->syms[sid].val; cst[vsp] = ConstEval::ce_enum_ct(vst[vsp]);
                             vsp++; expect_val = false;
                         } else if (sid >= 0 && (env->syms[sid].kind == SYM_TYPEDEF ||
                                                 (env->syms[sid].kind == SYM_FUNC && env->syms[sid].is_inline_asm == 2))) {
@@ -1123,7 +1119,7 @@ struct FuncCompilerT {
         LocalTypedefTable lt = get_ltabs();
         ConstEval ev{ec, *env, 0, &lt};
         out_val = ev.eval_cond();
-        bool ok = (ec.pos == e && !ev.failed);
+        bool ok = (ec.pos == e && !ev.failed && !ev.saw_float);
         return memo_store(ok, out_val, 0);
     }
 
@@ -5038,6 +5034,45 @@ struct FuncCompilerT {
         return lhs;
     }
 
+    // Type of the branch of a constant condition that is not taken, from code that is dropped again. Leaves cur behind
+    // it. UINT32_MAX if the branch is only skipped: in kernel code, which hides wrong code in such branches, and with
+    // statement expressions, which leave more than code behind.
+    __device__ __noinline__ uint32_t dead_branch_type(bool first, int depth) {
+        const uint32_t s0 = cur.pos;
+        if (first) skip_dead_expr(TK_COLON, TK_EOF); else skip_dead_expr(TK_COMMA, TK_RPAREN);
+        const uint32_t e0 = cur.pos;
+        if (is_kernel_model()) return UINT32_MAX;
+        for (uint32_t p = s0; p < e0; p++) if (__ldg(cur.kinds + p) == TK_LBRACE) return UINT32_MAX;
+        const uint32_t pos = a.pos, rel = a.num_relocs; const bool ovf = a.overflow;
+        const auto err = err_code;
+        const auto rets = num_rets; const auto gotos = num_gotos; const auto labels = num_labels;
+        cur.pos = s0;
+        ExprVal v = first ? gen_expr(depth + 1) : gen_cond(depth + 1);
+        const bool ok = err_code == err && (!first || cur.pos == e0);
+        a.pos = pos; a.num_relocs = rel; a.overflow = ovf;
+        num_rets = rets; num_gotos = gotos; num_labels = labels;
+        if (!ok) { err_code = err; cur.pos = e0; return UINT32_MAX; }
+        return ty_decay(*env, v.type_id);
+    }
+
+    // The value of the taken branch becomes the common type of both.
+    __device__ __noinline__ ExprVal join_dead_type(ExprVal v, uint32_t dead) {
+        if (dead == UINT32_MAX) return v;
+        const uint32_t t = ty_decay(*env, v.type_id);
+        const TypeRec& tr = env->types[t];
+        const TypeRec& dr = env->types[dead];
+        if (ty_is_arith(tr) && ty_is_arith(dr)) {
+            const uint32_t res = ty_usual_arith(*env, t, dead);
+            if (res != t) emit_cast(t, res);
+            return {res, false, 0, 0};
+        }
+        if (dr.kind == TY_PTR && (ty_is_int(tr) || (tr.kind == TY_PTR && env->types[tr.base].kind == TY_VOID))) {
+            if (ty_is_int(tr)) emit_cast(t, TID_I64);
+            return {dead, false, 0, 0};
+        }
+        return v;
+    }
+
     __device__ __noinline__ ExprVal gen_cond_tail(ExprVal c, uint32_t cond_s, uint32_t ir_s, uint32_t rel_s, bool ovf_s, int depth) {
         uint32_t qpos = cur.pos;
         cur.pos++; // consume '?'
@@ -5052,12 +5087,11 @@ struct FuncCompilerT {
                     if (cur.kind() == TK_COLON) { a.mov_ri64(RAX, (uint64_t)cv); tv = {TID_I64, false, 0, 0}; }
                     else tv = gen_expr(depth + 1);
                     cur.match(TK_COLON);
-                    skip_dead_expr(TK_COMMA, TK_RPAREN);
-                    return tv;
+                    return join_dead_type(tv, dead_branch_type(false, depth));
                 } else {
-                    skip_dead_expr(TK_COLON, TK_EOF);
+                    const uint32_t dead = dead_branch_type(true, depth);
                     cur.match(TK_COLON);
-                    return gen_cond(depth + 1);
+                    return join_dead_type(gen_cond(depth + 1), dead);
                 }
             }
         }
@@ -5628,86 +5662,8 @@ struct FuncCompilerT {
     }
 
     // Fast iterative Shunting-Yard double evaluator for static float/Q30 table initializers (e.g. FFmpeg ps_tableinit!)
-    __device__ __noinline__ bool try_eval_fast_const_fp(uint32_t s, uint32_t e, double& out_d) const {
-        double vst[24];
-        uint8_t ost[24]; // 0='(', 1='+', 2='-', 3='*', 4='/', 200=u+, 201=u-, 202=(int), 203=(float), 204=(double)
-        vst[0] = 0.0; ost[0] = 0u;
-        int vsp = 0, osp = 0;
-        bool expect_val = true;
-        auto prec = [](uint8_t op) -> int {
-            if (op >= 200u) return 4;
-            if (op == 3u || op == 4u) return 3;
-            if (op == 1u || op == 2u) return 2;
-            return 0;
-        };
-        auto apply_top = [&]() -> bool {
-            uint8_t op = ost[--osp];
-            if (op >= 200u) {
-                if (vsp < 1) return false;
-                if (op == 201u) vst[vsp - 1] = -vst[vsp - 1];
-                else if (op == 202u) vst[vsp - 1] = (double)(int64_t)vst[vsp - 1];
-                else if (op == 203u) vst[vsp - 1] = (double)(float)vst[vsp - 1];
-                return true;
-            }
-            if (vsp < 2) return false;
-            double r = vst[--vsp], l = vst[vsp - 1];
-            if (op == 1u) vst[vsp - 1] = l + r;
-            else if (op == 2u) vst[vsp - 1] = l - r;
-            else if (op == 3u) vst[vsp - 1] = l * r;
-            else if (op == 4u) { if (r == 0.0) return false; vst[vsp - 1] = l / r; }
-            else return false;
-            return true;
-        };
-        for (uint32_t p = s; p < e; p++) {
-            uint8_t k = __ldg(cur.kinds + p);
-            if (expect_val) {
-                if (k == TK_FLOAT) {
-                    if (vsp >= 24) return false;
-                    uint64_t bits = __ldg(cur.vals + p);
-                    double dv; memcpy(&dv, &bits, 8);
-                    if (__ldg(cur.ts->d_flags + p) & TF_FLOAT32) dv = (double)(float)dv;
-                    vst[vsp++] = dv; expect_val = false;
-                } else if (k == TK_INT) {
-                    if (vsp >= 24) return false;
-                    vst[vsp++] = (double)__ldg(cur.vals + p); expect_val = false;
-                } else if (k == TK_LPAREN) {
-                    // Check simple scalar cast: `(int)`, `(float)`, `(double)`
-                    if (p + 2u < e && __ldg(cur.kinds + p + 2u) == TK_RPAREN) {
-                        uint8_t tk1 = __ldg(cur.kinds + p + 1u);
-                        if (tk1 == TK_INT_KW || tk1 == TK_FLOAT_KW || tk1 == TK_DOUBLE) {
-                            if (osp >= 24) return false;
-                            ost[osp++] = (tk1 == TK_INT_KW) ? 202u : (tk1 == TK_FLOAT_KW) ? 203u : 204u;
-                            p += 2u; continue;
-                        }
-                    }
-                    if (osp >= 24) return false;
-                    ost[osp++] = 0u;
-                } else if (k == TK_PLUS || k == TK_MINUS) {
-                    if (osp >= 24) return false;
-                    ost[osp++] = (k == TK_PLUS) ? 200u : 201u;
-                } else return false;
-            } else {
-                if (k == TK_RPAREN) {
-                    while (osp > 0 && ost[osp - 1] != 0u) { if (!apply_top()) return false; }
-                    if (osp == 0) return false;
-                    osp--;
-                } else {
-                    uint8_t mop = (k == TK_PLUS) ? 1u : (k == TK_MINUS) ? 2u : (k == TK_STAR) ? 3u : (k == TK_SLASH) ? 4u : 0u;
-                    if (mop == 0u) return false;
-                    int pr = prec(mop);
-                    while (osp > 0 && ost[osp - 1] != 0u && prec(ost[osp - 1]) >= pr) {
-                        if (!apply_top()) return false;
-                    }
-                    if (osp >= 24) return false;
-                    ost[osp++] = mop; expect_val = true;
-                }
-            }
-        }
-        if (expect_val) return false;
-        while (osp > 0) { if (ost[osp - 1] == 0u || !apply_top()) return false; }
-        if (vsp != 1) return false;
-        out_d = vst[0];
-        return true;
+    __device__ __forceinline__ bool try_eval_fast_const_fp(uint32_t s, uint32_t e, NumVal& out) const {
+        return num_eval_range(cur.kinds, cur.vals, cur.ts->d_flags, s, e, out);
     }
 
     __device__ __noinline__ bool try_emit_static_int_array_fast(uint32_t doff, uint32_t decl_tid) {
@@ -5756,10 +5712,10 @@ struct FuncCompilerT {
             uint32_t val_e = p;
             uint64_t uv = 0;
             if (is_fp) {
-                double dv = 0.0;
-                if (!try_eval_fast_const_fp(val_s, val_e, dv)) return false;
-                if (et.kind == TY_F32) { float fv = (float)dv; uint32_t fb; memcpy(&fb, &fv, 4); uv = fb; }
-                else memcpy(&uv, &dv, 8);
+                NumVal nv;
+                if (!try_eval_fast_const_fp(val_s, val_e, nv)) return false;
+                if (et.kind == TY_F32) { float fv = nv.to_f32(); uint32_t fb; memcpy(&fb, &fv, 4); uv = fb; }
+                else { double dv = nv.to_f64(); memcpy(&uv, &dv, 8); }
             } else {
                 int64_t ev = 0;
                 // Iterative short-circuit ternary `cond ? a : b` evaluator using fast Shunting-Yard!
@@ -5810,9 +5766,9 @@ struct FuncCompilerT {
                     else         { es = colpos + 1u; }
                 }
                 if (!fast_ok && !is_range_pure_const(val_s, val_e, ev)) {
-                    double dv = 0.0;
-                    if (!try_eval_fast_const_fp(val_s, val_e, dv)) return false;
-                    ev = (int64_t)dv;
+                    NumVal nv;
+                    if (!try_eval_fast_const_fp(val_s, val_e, nv)) return false;
+                    ev = is_bool ? (nv.truth() ? 1 : 0) : nv.to_i64();
                 }
                 if (is_bool) ev = (ev != 0) ? 1 : 0;
                 uv = (uint64_t)ev;
@@ -6659,7 +6615,7 @@ struct FuncCompilerT {
                     LocalTypedefTable lt = get_ltabs();
                     ConstEval ev{ec, *env, 0, &lt};
                     int64_t cv = ev.eval_cond();
-                    if (ec.pos == op.expr_e && !ev.failed) {
+                    if (ec.pos == op.expr_e && !ev.failed && !ev.saw_float) {
                         op.kind = 3; op.imm_val = cv; continue;
                     }
                 }
