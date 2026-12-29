@@ -99,6 +99,7 @@ def run(command, **more):
 def main():
     gpucc, seed = sys.argv[1].split(), int(sys.argv[2]) if len(sys.argv) > 2 else 1
     seconds, where = float(sys.argv[3]) if len(sys.argv) > 3 else 50, sys.argv[4] if len(sys.argv) > 4 else "."
+    os.makedirs(where, exist_ok=True)
     end, done, bad, refused = time.time() + seconds, 0, 0, 0
     c, mine, reference = (os.path.join(where, f"omp{seed}{x}") for x in (".c", ".gpucc", ".gcc"))
     while time.time() < end:

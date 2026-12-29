@@ -223,6 +223,11 @@ jobs:
       - run: make -j4 -f portable/Makefile
       - run: make -f portable/Makefile test
       - run: make -f portable/Makefile selfhost
+      - name: Same object files with the lexer on an OpenCL device (Mesa's, on the processor)
+        run: |
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -qy mesa-opencl-icd ocl-icd-libopencl1 > /dev/null
+          RUSTICL_ENABLE=llvmpipe make -f portable/Makefile opencl-test
       - name: Random OpenMP programs, compared with gcc
         run: python3 scripts/fuzz_openmp.py build-portable/gpucc 1 60 fuzz
 
