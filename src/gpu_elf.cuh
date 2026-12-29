@@ -259,12 +259,22 @@ __device__ __forceinline__ void elf_copy_warp(
 // ============================================================
 // Stage 1: Block-Parallel Per-TU ELF64 Layout (<<<num_tus, 256>>>)
 // ============================================================
+// A declaration that nothing uses does not belong in the symbol table: linkers warn about some names, and look for
+// all of them in libraries. SYM_IN_RELOC in is_referenced says that a relocation names the symbol.
+static constexpr uint32_t SYM_IN_RELOC = 16u;
+static __device__ __forceinline__ bool elf_sym_kept(const SymRec& s) {
+    uint8_t kind = __ldg(&s.kind);
+    if ((kind != SYM_VAR && kind != SYM_FUNC) || __ldg(&s.linkage) == LINK_LOCAL) return false;
+    return s.section != SEC_UNDEF || s.is_alias || (s.is_referenced & SYM_IN_RELOC) != 0u;
+}
+
 static __global__ void k_elf_layout_tus(
     const TuDesc* __restrict__ d_tus,
     uint32_t num_tus,
     TuEnv* __restrict__ d_envs,
     FuncJob* __restrict__ d_jobs,
     uint32_t num_jobs,
+    const RelocRec* __restrict__ d_reloc_arena,
     const char* __restrict__ d_src,
     ElfOutputDesc* __restrict__ d_out,
     uint32_t* __restrict__ d_tu_elf_sizes)
@@ -319,9 +329,23 @@ static __global__ void k_elf_layout_tus(
     }
     __syncthreads();
 
-    // 1. Assign 16-byte aligned code offsets & exact reloc offsets for all functions!
+    // 0. Mark the symbols that relocations name.
     uint32_t fc = td.func_count;
     uint32_t fs_base = td.func_start;
+    auto mark = [&](const RelocRec& rr) {
+        if (rr.target_kind != REL_SYM || rr.target_id >= env.num_syms) return;
+        SymRec& s = env.syms[rr.target_id];
+        if (!(s.is_referenced & SYM_IN_RELOC)) atomicOr((uint32_t*)&s.is_referenced, SYM_IN_RELOC);
+    };
+    for (uint32_t j = tid; j < fc; j += 256u) {
+        const FuncJob& fj = d_jobs[fs_base + j];
+        if (fj.func_flags & (16u | 64u)) continue;
+        for (uint32_t k = 0u; k < fj.reloc_count; k++) mark(d_reloc_arena[fj.reloc_off + k]);
+    }
+    for (uint32_t k = tid; k < env.num_data_relocs; k += 256u) mark(env.data_relocs[k]);
+    __syncthreads();
+
+    // 1. Assign 16-byte aligned code offsets & exact reloc offsets for all functions!
     for (uint32_t base = 0u; base < fc; base += 256u) {
         uint32_t j = base + tid;
         uint32_t sym_id = 0u;
@@ -518,9 +542,8 @@ static __global__ void k_elf_layout_tus(
                 s.section    = SEC_UNDEF;
             }
         }
-        uint8_t kind = __ldg(&s.kind);
         uint8_t link = __ldg(&s.linkage);
-        if ((kind != SYM_VAR && kind != SYM_FUNC) || link == LINK_LOCAL) continue;
+        if (!elf_sym_kept(s)) continue;
         if (link == LINK_STATIC) my_loc++; else my_glb++;
         uint32_t alen = __ldg(&s.asm_name_len);
         uint32_t nlen = (alen > 0u) ? alen : __ldg(&s.name_len);
@@ -821,7 +844,7 @@ static __global__ void k_elf_emit_tus(
             const SymRec& s = env.syms[i];
             kind = __ldg(&s.kind);
             uint8_t link = __ldg(&s.linkage);
-            if ((kind == SYM_VAR || kind == SYM_FUNC) && link != LINK_LOCAL) {
+            if (elf_sym_kept(s)) {
                 keep = true;
                 is_local = (link == LINK_STATIC);
                 uint32_t alen = __ldg(&s.asm_name_len);
