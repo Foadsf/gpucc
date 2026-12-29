@@ -16,7 +16,7 @@ INC      := -Iportable/include -I$(GEN)
 HDRS := $(patsubst src/%,$(GEN)/%,$(wildcard src/*.cuh src/*.hpp))
 UNITS := frontend arch_abc arch_d main
 OBJS := $(UNITS:%=$(B)/%.o) $(B)/gpurt.o
-RT   := portable/include/gpurt.h portable/include/cuda_runtime.h portable/include/cub/cub.cuh
+RT   := portable/include/gpurt.h portable/include/cuda_runtime.h portable/include/cub/cub.cuh portable/include/lex_offload.h portable/include/lex_device.h
 
 all: $(B)/gpucc $(B)/gpucc-client
 
@@ -85,6 +85,19 @@ $(B)/%.spv: portable/kernels/%.cu portable/tools/spirv.sh $(wildcard src/*.cuh p
 $(B)/lex_cl: portable/tests/lex_cl.c | $(GEN)
 	$(CC) -std=gnu99 -O2 -Wall -Wextra $< -lOpenCL -o $@
 
+# ---- OpenCL: the plugin that gpucc loads if GPUCC_OPENCL is set
+opencl: $(B)/gpucc $(B)/gpucc-opencl.so
+$(B)/gpucc-opencl.so: portable/src/lex_opencl.c portable/include/lex_device.h $(B)/lexer.spv
+	$(CC) -std=gnu99 -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden -Iportable/include -DLEXER_SPV='"$(B)/lexer.spv"' $< -lOpenCL -o $@
+
+# With one worker gpucc's output is reproducible, so the object files must be identical.
+opencl-test: opencl
+	@for f in portable/tools/chevron.c src/gpucc_client.c tests/c99_torture.c; do \
+	  GPURT_WORKERS=1 GPUCC_OPENCL=0 $(B)/gpucc -c $$f -o $(B)/lex_cpu.o 2>/dev/null || exit 1; \
+	  GPURT_WORKERS=1 GPUCC_OPENCL="$${GPUCC_OPENCL:-1}" $(B)/gpucc -c $$f -o $(B)/lex_dev.o 2>$(B)/lex_dev.log || exit 1; \
+	  if grep 'on the CPU' $(B)/lex_dev.log; then exit 1; fi; \
+	  cmp $(B)/lex_cpu.o $(B)/lex_dev.o || exit 1; echo "same object file: $$f"; done
+
 # ---- Self-compilation, as far as gpucc's language goes: its own C sources.
 # The lowering tool built by gpucc must treat all of gpucc's sources exactly like the one built by $(CC).
 SELF := $(B)/self
@@ -96,4 +109,4 @@ selfhost: $(B)/gpucc $(B)/chevron
 	  $(B)/chevron $$f $(SELF)/a.txt && $(SELF)/chevron $$f $(SELF)/b.txt && cmp $(SELF)/a.txt $(SELF)/b.txt || exit 1; \
 	  n=$$((n+1)); done; echo "selfhost: chevron built by gpucc lowers all $$n sources identically"
 
-.PHONY: pcuda mpi spirv selfhost
+.PHONY: pcuda mpi spirv opencl opencl-test selfhost

@@ -35,6 +35,7 @@
 #include "gpurt.h"
 
 #define GPUCC_PORTABLE 1
+#define GPUCC_LEX_OFFLOAD 1  // see lex_offload.h
 
 // ---------------------------------------------------------------- language
 #define __host__

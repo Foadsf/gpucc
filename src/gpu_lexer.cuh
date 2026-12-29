@@ -970,6 +970,14 @@ __global__ void k_lex_classify_tokens(
 #endif
 
 #if !defined(GPUCC_DEVICE_ONLY)  // host side: buffers and launches
+// LEX_DEV(stage) is true if another device, such as an OpenCL GPU, has done that stage.
+#if defined(GPUCC_LEX_OFFLOAD)
+#include "lex_offload.h"
+#define LEX_DEV(stage) lex_offload::stage
+#else
+#define LEX_DEV(stage) false
+#endif
+
 struct LexDevBuf {
     void*  ptr = nullptr;
     size_t cap = 0;
@@ -1012,7 +1020,7 @@ struct GpuLexCache {
     }
 };
 static GpuLexCache g_lex_cache;
-inline void lex_release_cache() { g_lex_cache.release_all(); }
+inline void lex_release_cache() { g_lex_cache.release_all(); (void)LEX_DEV(release()); }
 
 // Host wrapper for Data-Parallel GPU Lexer (returns timing in ms)
 inline void run_gpu_data_parallel_lexer(
@@ -1044,11 +1052,14 @@ inline void run_gpu_data_parallel_lexer(
     uint32_t grid  = (num_chunks + 255) / 256;
     uint32_t bgrid = (num_chunks + LEX_BLOCK - 1) / LEX_BLOCK;
 
+    (void)LEX_DEV(open());
     CUDA_CHECK(cudaEventRecord(L.e0));
     // Stage 2a: Bank-conflict-free 4B-unpack 32B DFA Monoid Prefix Scan -> 48-warp safe-starts!
-    k_dfa_chunk_reduce<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_trans, num_chunks);
+    if (!LEX_DEV(reduce(ts.d_src, n, d_chunk_trans, num_chunks)))
+        k_dfa_chunk_reduce<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_trans, num_chunks);
     CUDA_CHECK(cub::DeviceScan::ExclusiveScan(d_temp, temp_bytes_dfa, d_chunk_trans, d_chunk_prefix, compose_op, DFA_IDENTITY, num_chunks));
-    k_lex_find_starts<<<grid, 256>>>(ts.d_src, n, d_chunk_prefix, d_chunk_starts, num_chunks);
+    if (!LEX_DEV(starts(d_chunk_prefix, d_chunk_starts)))
+        k_lex_find_starts<<<grid, 256>>>(ts.d_src, n, d_chunk_prefix, d_chunk_starts, num_chunks);
     CUDA_CHECK(cudaEventRecord(L.e1));
 
     bool tr_lex = (getenv("GPUCC_TRACE") != nullptr);
@@ -1056,7 +1067,8 @@ inline void run_gpu_data_parallel_lexer(
     if (tr_lex) { cudaEventCreate(&el_c); cudaEventCreate(&el_s); cudaEventCreate(&el_e); }
 
     // Stage 2b: Parallel Chunk Count -> Prefix Sum -> SMEM-Coalesced Emit -> Early-Exit 48-Warp Classifier
-    k_lex_count_chunks<<<grid, 256>>>(ts.d_src, n, d_chunk_starts, d_chunk_counts, num_chunks);
+    if (!LEX_DEV(count(d_chunk_counts)))
+        k_lex_count_chunks<<<grid, 256>>>(ts.d_src, n, d_chunk_starts, d_chunk_counts, num_chunks);
     if (tr_lex) cudaEventRecord(el_c);
     CUDA_CHECK(cudaMemset(d_chunk_counts + num_chunks, 0, sizeof(uint32_t)));
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(d_temp, temp_bytes_sum, d_chunk_counts, d_chunk_offsets, num_chunks + 1));
@@ -1088,8 +1100,9 @@ inline void run_gpu_data_parallel_lexer(
     }
 
     if (total_tokens > 0) {
-        k_lex_emit_chunks<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_starts, d_chunk_offsets, num_chunks,
-                                                ts.d_kind, ts.d_off, ts.d_len, ts.d_flags);
+        if (!LEX_DEV(emit(d_chunk_offsets, total_tokens, ts.d_kind, ts.d_off, ts.d_len, ts.d_flags)))
+            k_lex_emit_chunks<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_starts, d_chunk_offsets, num_chunks,
+                                                    ts.d_kind, ts.d_off, ts.d_len, ts.d_flags);
         if (tr_lex) cudaEventRecord(el_e);
         uint32_t tgrid = (total_tokens + 255) / 256;
         k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens);

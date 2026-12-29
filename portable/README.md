@@ -8,6 +8,8 @@ same files.
 make -j4 -f portable/Makefile            # the whole compiler on any CPU: g++ and OpenMP, nothing else
 make -f portable/Makefile test           # upstream's torture suites
 make -f portable/Makefile mpi            # gpucc-mpi, one gpucc per rank
+make -f portable/Makefile opencl         # the plugin that lets gpucc run its lexer on an OpenCL device
+make -f portable/Makefile opencl-test    # same object files with the lexer on the device and on the CPU?
 make -f portable/Makefile spirv          # lexer kernels as SPIR-V, and an OpenCL program that runs them
 make -f portable/Makefile pcuda ACPP=... # lexer kernels through AdaptiveCpp
 make -f portable/Makefile selfhost       # gpucc compiles its own C sources
@@ -19,16 +21,34 @@ make -f portable/Makefile selfhost       # gpucc compiles its own C sources
 |---|---|---|
 | CPU, OpenMP | **the whole compiler** | all three torture suites pass; Lua and SQLite behave like builds by gcc |
 | MPI | the whole compiler, files spread over ranks | works; needs a common file system |
-| OpenCL with SPIR-V | 4 of 5 lexer kernels | same results as the CPU backend on Intel HD 4400 and Mesa llvmpipe |
+| OpenCL with SPIR-V | 4 of 5 lexer kernels, **used by the compiler** | same object files as with the CPU backend on Intel HD 4400 and Mesa llvmpipe |
 | SYCL compiler (AdaptiveCpp PCUDA) | the same 4 kernels | same results on its CPU device and, through PTX, on a GeForce GT 735M; not on Intel |
 | CUDA (`nvcc`) | the whole compiler | `frontend.cu` and `arch_d.cu` still give the same PTX as upstream's (`nvcc` 11.8, `sm_80`, generated names aside); **not linked or run after the changes here**, and `arch_abc.cu` and `main.cu` not compiled |
 | Vulkan, OpenGL | nothing | see below |
 
 SQLite 3.50.4, one file of 262,916 lines, on an i7-4500U laptop from 2013 (2 cores, 4 threads): gpucc
-1.6 s, `gcc -O0` 8.3 s. The lexer kernels on the same file, about: CPU 0.41 s, HD 4400 0.44 s, GT 735M
+0.8 to 1.6 s from run to run, `gcc -O0` 7.7 to 8.3 s. The lexer kernels in the test programs, on the same
+file without preprocessing (9 MB), about: CPU 0.41 s, HD 4400 0.44 s, GT 735M
 0.26 s. The two GPU times include scans on the CPU and copies.
 
-The device backends run kernels in test programs. The compiler itself does not send work to them yet.
+### The lexer on an OpenCL device
+
+```bash
+GPUCC_OPENCL=1 build-portable/gpucc -c file.c                   # first GPU that takes SPIR-V, else any such device
+GPUCC_OPENCL="HD Graphics 4400" build-portable/gpucc -c file.c  # part of a device name
+```
+
+Without `GPUCC_OPENCL`, or with 0, everything runs on the CPU. A daemon takes the setting from its own start.
+Four kernels run on the device: `k_dfa_chunk_reduce`, `k_lex_find_starts`, `k_lex_count_chunks` and
+`k_lex_emit_chunks`. The scans between them, `k_lex_classify_tokens` and all later stages stay on the CPU.
+If the device is missing or fails, gpucc prints a warning and the CPU does the rest.
+
+It is off by default because it does not pay off here yet. For `sqlite3.c` on the HD 4400 the first two
+kernels and their scan take about 21 ms instead of 46, the other two about as long as on the CPU. But
+opening the device takes 0.3 s in every run, so the whole compilation takes 1.1 s instead of 0.8 s. A
+daemon opens it only once.
+
+The other device backend, AdaptiveCpp, runs kernels only in a test program.
 
 ## How it works
 
@@ -38,6 +58,8 @@ The device backends run kernels in test programs. The compiler itself does not s
 * `include/cuda_runtime.h`, `include/cub/cub.cuh`: the part of CUDA and CUB that gpucc uses.
 * `tools/chevron.c`: turns `kernel<<<grid, block>>>(args)` into plain C++.
 * `include-spirv/`, `tools/spirv.sh`: clang and `llvm-spirv` make one SPIR-V module, checked by `spirv-val`.
+* `include/lex_offload.h`, `include/lex_device.h`, `src/lex_opencl.c`: the lexer on an OpenCL device. gpucc
+  loads `gpucc-opencl.so`, which contains the SPIR-V module, so gpucc itself does not need OpenCL.
 * `include-pcuda/`: what AdaptiveCpp's portable CUDA lacks.
 
 **Lanes run in lockstep order.** Kernels read shared state after a barrier, and lane 0 then changes it.
