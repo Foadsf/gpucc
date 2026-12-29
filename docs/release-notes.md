@@ -24,6 +24,8 @@ chmod +x gpucc-linux-x86_64
   never run on a Mac. Reports are welcome.
 * gpucc does not optimize much, hardly checks types, and calculates `long double` as `double`. `-E`, `-S` and `-M` are
   not supported.
+* **C11 atomics are not atomic between threads yet**: `stdatomic.h` compiles to ordinary reads and writes, without a
+  warning. Do not use it for data that threads share. OpenMP pragmas are ignored.
 * Vulkan, OpenGL and SYCL are not used by these executables. The CUDA build needs `nvcc` and is not included.
 
 Compared with upstream, this version also reports errors instead of leaving code out silently, has much larger tables,
