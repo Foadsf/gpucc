@@ -18,7 +18,7 @@ struct Dim3 {
 };
 
 struct Warp {
-    uint32_t gen, arrived, live;
+    uint32_t gen, arrived, live, kind;
     uint32_t present[2];   // lanes that took part in the collective of this parity
     uint32_t pred[2];      // ballot bits
     uint64_t slot[2][32];  // shuffle payloads
@@ -51,7 +51,8 @@ extern __thread Tls tls;
 
 typedef void (*KernelFn)(void*);
 void     run_grid(Dim3 grid, Dim3 block, KernelFn fn, void* arg, const char* name);
-uint32_t warp_collective(uint64_t value, bool pred);  // returns the parity to read back
+enum : uint32_t { OP_SYNC, OP_SHUFFLE, OP_BALLOT, OP_MATCH };
+uint32_t warp_collective(uint64_t value, bool pred, uint32_t kind);  // returns the parity to read back
 uint32_t block_barrier();                             // returns the parity that completed
 void     relax(uint32_t ns);
 uint32_t worker_count();

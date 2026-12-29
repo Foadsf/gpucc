@@ -4,7 +4,7 @@
 CXX      ?= g++
 CC       ?= cc
 OPT      ?= -O2
-B        := build/portable
+B        := build-portable
 GEN      := $(B)/gen
 WARN     := -Wall -Wno-unknown-pragmas -Wno-unused
 CXXFLAGS := -std=c++17 $(OPT) -g1 -fopenmp -fno-strict-aliasing -ftls-model=local-exec $(WARN)

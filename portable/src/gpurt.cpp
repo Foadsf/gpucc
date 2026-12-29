@@ -102,18 +102,22 @@ static inline bool runnable(const Fiber& f) {
     return true;
 }
 
+// Which fiber runs next. Kernels are written for lanes in lockstep: after a barrier, all lanes
+// read shared state before lane 0, the usual writer, changes it. So the leader of a warp runs
+// after the other lanes of the warp, and thread 0 after all other threads of the block.
 static Fiber* pick(Worker& w, const Fiber* self) {
-    const uint32_t n = tls.blk.n, i0 = self->index;
-    const uint32_t base = i0 & ~(WARP - 1), lanes = (n - base < WARP) ? n - base : WARP;
-    for (uint32_t k = 1; k < lanes; k++) {  // same warp first: keeps lockstep code in cache
-        Fiber& f = w.fibers[base + (self->lane + k) % lanes];
-        if (runnable(f)) return &f;
+    const uint32_t n = tls.blk.n, warps = (n + WARP - 1) / WARP, w0 = self->index / WARP;
+    for (uint32_t k = 0; k < warps; k++) {
+        const uint32_t wi = (w0 + k) % warps, base = wi * WARP;
+        const uint32_t lanes = (n - base < WARP) ? n - base : WARP;
+        for (uint32_t j = 0; j < lanes; j++) {
+            const uint32_t lane = (k ? 1 + j : self->lane + 1 + j) % lanes;
+            Fiber& f = w.fibers[base + lane];
+            if (lane && &f != self && runnable(f)) return &f;
+        }
+        if (base && &w.fibers[base] != self && runnable(w.fibers[base])) return &w.fibers[base];
     }
-    for (uint32_t k = 1; k < n; k++) {
-        Fiber& f = w.fibers[(i0 + k) % n];
-        if (runnable(f)) return &f;
-    }
-    return nullptr;
+    return (self->index && runnable(w.fibers[0])) ? &w.fibers[0] : nullptr;
 }
 
 [[noreturn]] static void deadlock(Worker& w) {
@@ -133,6 +137,22 @@ static void suspend(Fiber* self) {
     ctx_switch(&self->sp, next->sp);
 }
 
+// The last arrival completes a collective. If that is a leader, the others go first.
+static void yield_leader(Fiber* self) {
+    if (self->lane) return;
+    if (Fiber* next = pick(worker, self)) {
+        tls.cur = next;
+        ctx_switch(&self->sp, next->sp);
+    }
+}
+
+[[noreturn]] static void diverged(const Warp& w, uint32_t kind) {
+    static const char* const names[] = {"__syncwarp", "a shuffle", "a ballot", "a match"};
+    fprintf(stderr, "gpurt: kernel %s, block %u: lane %u reached %s while its warp is at %s\n", worker.name,
+            tls.block_idx.x, tls.cur->lane, names[kind], names[w.kind]);
+    abort();
+}
+
 static inline void warp_complete(Warp& w) {
     w.gen++;
     w.arrived = 0;
@@ -145,14 +165,16 @@ static inline void block_complete(Block& b) {
     b.acc[b.gen & 1] = 0;
 }
 
-uint32_t warp_collective(uint64_t value, bool pred) {
+uint32_t warp_collective(uint64_t value, bool pred, uint32_t kind) {
     Fiber* f = tls.cur;
     Warp& w = *f->warp;
     const uint32_t g = w.gen, p = g & 1;
+    if (!w.arrived) w.kind = kind;
+    else if (w.kind != kind) diverged(w, kind);
     w.slot[p][f->lane] = value;
     w.present[p] |= 1u << f->lane;
     if (pred) w.pred[p] |= 1u << f->lane;
-    if (++w.arrived == w.live) { warp_complete(w); return p; }
+    if (++w.arrived == w.live) { warp_complete(w); yield_leader(f); return p; }
     f->wait_kind = 1; f->wait_gen = g;
     suspend(f);
     f->wait_kind = 0;
@@ -163,7 +185,7 @@ uint32_t block_barrier() {
     Fiber* f = tls.cur;
     Block& b = tls.blk;
     const uint32_t g = b.gen;
-    if (++b.arrived == b.live) { block_complete(b); return g & 1; }
+    if (++b.arrived == b.live) { block_complete(b); yield_leader(f); return g & 1; }
     f->wait_kind = 2; f->wait_gen = g;
     suspend(f);
     f->wait_kind = 0;
@@ -225,8 +247,8 @@ static void run_block(Worker& w, Dim3 block, uint32_t n) {
         f.sp = fiber_boot(w, i);
     }
     tls.blk = Block{n, n, 0, 0, {0, 0}, w.scratch};
-    tls.cur = &w.fibers[0];
-    ctx_switch(&w.main_sp, w.fibers[0].sp);
+    tls.cur = &w.fibers[n > 1 ? 1 : 0];
+    ctx_switch(&w.main_sp, tls.cur->sp);
 }
 
 uint32_t worker_count() {

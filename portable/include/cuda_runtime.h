@@ -79,14 +79,14 @@ static inline void __threadfence()       { __atomic_thread_fence(__ATOMIC_SEQ_CS
 
 // ---------------------------------------------------------------- collectives
 static inline void __syncthreads() { gpurt::block_barrier(); }
-static inline void __syncwarp(uint32_t = 0xFFFFFFFFu) { gpurt::warp_collective(0, false); }
+static inline void __syncwarp(uint32_t = 0xFFFFFFFFu) { gpurt::warp_collective(0, false, gpurt::OP_SYNC); }
 static inline int __syncthreads_or(int pred) {
     if (pred) gpurt::tls.blk.acc[gpurt::tls.blk.gen & 1] |= 1;
     const uint32_t p = gpurt::block_barrier();
     return static_cast<int>(gpurt::tls.blk.acc[p]);
 }
 static inline uint32_t __ballot_sync(uint32_t mask, int pred) {
-    const uint32_t p = gpurt::warp_collective(0, pred != 0);
+    const uint32_t p = gpurt::warp_collective(0, pred != 0, gpurt::OP_BALLOT);
     return gpurt::tls.cur->warp->pred[p] & mask;
 }
 static inline int __any_sync(uint32_t mask, int pred) { return __ballot_sync(mask, pred) != 0; }
@@ -97,7 +97,7 @@ template <class T> static inline T shuffle(T v, int src) {  // src out of range 
     static_assert(sizeof(T) <= 8 && std::is_trivially_copyable<T>::value, "shuffle payload");
     uint64_t raw = 0;
     memcpy(&raw, &v, sizeof(T));
-    const uint32_t p = warp_collective(raw, false);
+    const uint32_t p = warp_collective(raw, false, OP_SHUFFLE);
     const Warp& w = *tls.cur->warp;
     if (src < 0 || src > 31 || !((w.present[p] >> src) & 1)) return v;
     memcpy(&v, &w.slot[p][src], sizeof(T));
@@ -114,7 +114,7 @@ template <class T> static inline uint32_t __match_any_sync(uint32_t mask, T v) {
     static_assert(sizeof(T) <= 8 && std::is_trivially_copyable<T>::value, "match payload");
     uint64_t raw = 0;
     memcpy(&raw, &v, sizeof(T));
-    const uint32_t p = gpurt::warp_collective(raw, false);
+    const uint32_t p = gpurt::warp_collective(raw, false, gpurt::OP_MATCH);
     const gpurt::Warp& w = *gpurt::tls.cur->warp;
     uint32_t same = 0;
     for (uint32_t i = 0; i < 32; i++)
