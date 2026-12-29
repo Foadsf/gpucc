@@ -276,13 +276,21 @@ struct PpDepLog {
 };
 
 __device__ __forceinline__ uint32_t ld_acquire_u32(const uint32_t* p) {
+#if defined(GPUCC_PORTABLE)
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
     uint32_t v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
+#endif
 }
 
 __device__ __forceinline__ void st_release_u32(uint32_t* p, uint32_t v) {
+#if defined(GPUCC_PORTABLE)
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v));
+#endif
 }
 
 struct PpTuState {
@@ -8759,8 +8767,8 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
     uint32_t* __restrict__ d_num_fb,
     uint32_t* __restrict__ d_fb_diag = nullptr)
 {
-    __shared__ alignas(16) uint16_t s_hash_head[8192];
-    __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS];
+    alignas(16) __shared__ uint16_t s_hash_head[8192];
+    alignas(16) __shared__ uint32_t s_bloom[PP_BLOOM_WORDS];
     __shared__ uint32_t             s_once[256];
     __shared__ int64_t              s_if_vals[16];
     __shared__ PpIncFrame           inc_stk[PP_MAX_INC_DEPTH];
@@ -9675,8 +9683,8 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
     PpIfFbCache iffb = {},
     const uint32_t* __restrict__ d_tu_list = nullptr)
 {
-    __shared__ alignas(16) uint16_t s_hash_head[8192];
-    __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS];
+    alignas(16) __shared__ uint16_t s_hash_head[8192];
+    alignas(16) __shared__ uint32_t s_bloom[PP_BLOOM_WORDS];
     __shared__ uint32_t             s_once[256];
     __shared__ int64_t              s_if_vals[16];
     __shared__ PpIncFrame           inc_stk[PP_MAX_INC_DEPTH];
@@ -10989,7 +10997,7 @@ __global__ void k_pp_fast_resolve(
     uint32_t* __restrict__ d_num_misses,
     uint32_t* __restrict__ d_hc_stats)
 {
-    __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS]; // 16 KB SMEM per-TU Bloom filter!
+    alignas(16) __shared__ uint32_t s_bloom[PP_BLOOM_WORDS]; // 16 KB SMEM per-TU Bloom filter!
     __shared__ uint32_t s_tile_idx;
     uint32_t loaded_tu = UINT32_MAX;
 

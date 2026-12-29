@@ -4107,7 +4107,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     if (par_phase == 0u && wid >= n_par_funcs) return;
     // SMEM-resident hot parser state (~5.0 KB/block -> 50 KB at 10 blks/SM inside 64 KB SMEM carveout -> occ=10 + 64 KB L1D!)
     // Eliminates 32-lane interleaved local-memory L1D thrashing for FuncCompilerT, local_hash[256], sym_cache[32], and field_cache[16]!
-    __shared__ alignas(16) uint8_t s_fc_raw[2][sizeof(FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>)];
+    alignas(16) __shared__ uint8_t s_fc_raw[2][sizeof(FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>)];
     __shared__ int16_t         s_local_hash[2][256];
     __shared__ SymCacheEntry   s_sym_cache[2][32];
     __shared__ FieldCacheEntry s_field_cache[2][16];
@@ -4284,7 +4284,11 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     // Phase 1: FUSED Skeletons + Solo-SM Heavy Funcs + Dynamic Chunks + Bulk across ALL 82 SMs AT t=0!
     // Eliminates the entire serial `skel` barrier (~7-10ms/wave)!
     uint32_t smid = 0u;
+#if defined(GPUCC_PORTABLE)
+    smid = gpurt::tls.worker;
+#else
     asm("mov.u32 %0, %%smid;" : "=r"(smid));
+#endif
     smid &= 127u;
 
     uint32_t* d_sm_owner = d_sm_heavy ? (d_sm_heavy + 132) : nullptr;
