@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """macOS executables without a Mac.
 
-    macho.py align FILE...                     round segment sizes up to whole pages, before signing
+    macho.py align FILE...                     round segments with zeroed memory up to whole pages, before signing
     macho.py check [--identifier ID] FILE...   structure, libraries and every page hash of the signature
 
 Zig leaves the size of the last writable segment as it is. macOS rounds it up, Darling does not map the last page.
@@ -41,7 +41,9 @@ def align(path):
     segments = [at for cmd, at, _ in commands(b, 0) if cmd == LC_SEGMENT_64]
     starts = [struct.unpack_from("<Q", b, at + 24)[0] for at in segments]
     for at, start in zip(segments, starts):
-        size = struct.unpack_from("<Q", b, at + 32)[0]
+        size, _, in_file = struct.unpack_from("<3Q", b, at + 32)
+        if size == in_file:
+            continue  # dyld wants both sizes of a segment with code to be the same
         new = (size + page - 1) & -page
         if any(start < other < start + new for other in starts):
             sys.exit(f"{path}: no room to align a segment")
@@ -79,8 +81,9 @@ def check(path, identifier):
         libs, name, system = [], None, None
         for cmd, at, _ in commands(b, 0):
             if cmd == LC_SEGMENT_64:
-                address, length = struct.unpack_from("<2Q", b, at + 24)
-                assert address % page == 0 and length % page == 0, "a segment is not aligned"
+                address, length, _, in_file, protection = struct.unpack_from("<4QI", b, at + 24)
+                assert address % page == 0 and (length % page == 0 or length == in_file), "a segment is not aligned"
+                assert length == in_file or not protection & 4, "a segment with code has zeroed memory"
             elif cmd in DYLIBS:
                 start = at + struct.unpack_from("<I", b, at + 8)[0]
                 libs.append(b[start:b.index(b"\0", start)].decode())
