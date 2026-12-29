@@ -97,7 +97,7 @@ struct X64IrRec {
     bool     overflow;
     uint8_t  next_seg;   // 0=none, 1=%gs:, 2=%fs: (applied to next emitted IrOp!)
 
-    __device__ __forceinline__ void set_next_seg(uint8_t seg) { next_seg = seg; }
+    __device__ __forceinline__ void set_next_seg(uint8_t seg) { next_seg = seg == AS_ATOMIC ? 0 : seg; }
 
     __device__ __forceinline__ uint32_t emit_ir(uint8_t op, uint8_t r1 = 0, uint8_t r2 = 0, uint64_t imm = 0, uint32_t aux = 0) {
         uint32_t idx = pos;

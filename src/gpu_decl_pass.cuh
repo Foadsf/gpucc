@@ -810,6 +810,28 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
             }
             break;
         }
+        if (tc.kind() == TK_ATOMIC_OP && tc.kind(1) == TK_LPAREN && tc.kind(2) == TK_INT) { // __gpucc_atomic(op, pointer, ...)
+            tc.pos += 2;
+            const uint64_t op = tc.tok_val();
+            const uint32_t sub_s = tc.pos + 2;
+            uint32_t sub_e = sub_s;
+            tc.pos--;
+            tc.skip_balanced(TK_LPAREN, TK_RPAREN);
+            for (int d = 0; sub_e + 1 < tc.pos; sub_e++) {
+                const uint8_t k = __ldg(tc.kinds + sub_e);
+                if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) d++;
+                else if (k == TK_RPAREN || k == TK_RBRACE || k == TK_RBRACK) d--;
+                else if (k == TK_COMMA && d == 0) break;
+            }
+            res_tid = (op == 3 || op == 5) ? TID_BOOL : TID_VOID;
+            if (op != 2 && op != 6 && res_tid == TID_VOID) {
+                TokCursor asub{tc.ts, sub_s, sub_e, tc.dscr};
+                const uint32_t pt = resolve_expr_type_id(asub, env, ltabs, depth + 1);
+                res_tid = UINT32_MAX;
+                if (pt < env.max_types && (env.types[pt].kind == TY_PTR || env.types[pt].kind == TY_ARRAY)) res_tid = tu_plain_type(env, env.types[pt].base);
+            }
+            break;
+        }
         if (tc.kind() == TK_STAR) { if (uop_sp < 16) uop_stk[uop_sp++] = 0; tc.pos++; continue; }
         if (tc.kind() == TK_AMP)  { if (uop_sp < 16) uop_stk[uop_sp++] = 1; tc.pos++; continue; }
         if (tc.kind() == TK_EXTENSION) { tc.pos++; continue; }

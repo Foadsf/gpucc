@@ -345,6 +345,18 @@ __device__ __forceinline__ uint32_t tu_make_addr_space(TuEnv& env, uint32_t tid,
     return tu_alloc_type(env, tr);
 }
 
+// The type of the value of an _Atomic object
+static __device__ __noinline__ uint32_t tu_plain_type(TuEnv& env, uint32_t tid) {
+    if (tid >= env.max_types || env.types[tid].addr_space != AS_ATOMIC) return tid;
+    switch (env.types[tid].kind) {
+        case TY_BOOL: return TID_BOOL; case TY_I8:  return TID_I8;  case TY_U8:  return TID_U8;
+        case TY_I16:  return TID_I16;  case TY_U16: return TID_U16; case TY_I32: return TID_I32; case TY_U32: return TID_U32;
+        case TY_I64:  return TID_I64;  case TY_U64: return TID_U64; case TY_F32: return TID_F32; case TY_F64: return TID_F64;
+        case TY_F80:  return TID_F80;  case TY_PTR: return tu_make_ptr(env, env.types[tid].base);
+        default:      return tid;
+    }
+}
+
 __device__ __forceinline__ uint32_t tu_make_array(TuEnv& env, uint32_t elem, uint32_t len, bool complete) {
     const TypeRec& et = env.types[elem];
     TypeRec t{};

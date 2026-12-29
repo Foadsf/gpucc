@@ -1758,7 +1758,7 @@ struct HostVfsBuilder {
         }
 
         std::string pd;
-        pd.reserve(4096);
+        pd.reserve(12288);
         pd += "#define __STDC__ 1\n";
         pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
         pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
@@ -1829,6 +1829,68 @@ struct HostVfsBuilder {
             else snprintf(line, sizeof(line), "#define __DATE__ \"??? ?? ????\"\n#define __TIME__ \"??:??:??\"\n");
             pd += line;
         }
+        // Atomic operations of gcc, by the one operation that the code generator knows, see gen_atomic_op.
+        pd +=
+            "#define __atomic_load_n(p,m) __gpucc_atomic(0,p)\n"
+            "#define __atomic_store_n(p,v,m) __gpucc_atomic(6,p,v,m)\n"
+            "#define __atomic_exchange_n(p,v,m) __gpucc_atomic(1,p,v)\n"
+            "#define __atomic_load(p,r,m) ((void)(*(r)=__gpucc_atomic(0,p)))\n"
+            "#define __atomic_store(p,v,m) __gpucc_atomic(6,p,*(v),m)\n"
+            "#define __atomic_exchange(p,v,r,m) ((void)(*(r)=__gpucc_atomic(1,p,*(v))))\n"
+            "#define __atomic_compare_exchange_n(p,e,d,w,s,f) __gpucc_atomic(3,p,e,d)\n"
+            "#define __atomic_compare_exchange(p,e,d,w,s,f) __gpucc_atomic(3,p,e,*(d))\n"
+            "#define __atomic_test_and_set(p,m) ((_Bool)__gpucc_atomic(1,(unsigned char*)(p),1))\n"
+            "#define __atomic_clear(p,m) __gpucc_atomic(6,(unsigned char*)(p),0,m)\n"
+            "#define __atomic_thread_fence(m) __gpucc_atomic(2)\n"
+            "#define __atomic_signal_fence(m) ((void)0)\n"
+            "#define __atomic_always_lock_free(n,p) ((n)==1||(n)==2||(n)==4||(n)==8)\n"
+            "#define __atomic_is_lock_free(n,p) ((n)==1||(n)==2||(n)==4||(n)==8)\n"
+            "#define __atomic_fetch_add(p,v,m) __gpucc_atomic(10,p,v)\n"
+            "#define __atomic_add_fetch(p,v,m) __gpucc_atomic(11,p,v)\n"
+            "#define __sync_fetch_and_add(p,v,...) __gpucc_atomic(10,p,v)\n"
+            "#define __sync_add_and_fetch(p,v,...) __gpucc_atomic(11,p,v)\n"
+            "#define __atomic_fetch_sub(p,v,m) __gpucc_atomic(12,p,v)\n"
+            "#define __atomic_sub_fetch(p,v,m) __gpucc_atomic(13,p,v)\n"
+            "#define __sync_fetch_and_sub(p,v,...) __gpucc_atomic(12,p,v)\n"
+            "#define __sync_sub_and_fetch(p,v,...) __gpucc_atomic(13,p,v)\n"
+            "#define __atomic_fetch_and(p,v,m) __gpucc_atomic(14,p,v)\n"
+            "#define __atomic_and_fetch(p,v,m) __gpucc_atomic(15,p,v)\n"
+            "#define __sync_fetch_and_and(p,v,...) __gpucc_atomic(14,p,v)\n"
+            "#define __sync_and_and_fetch(p,v,...) __gpucc_atomic(15,p,v)\n"
+            "#define __atomic_fetch_or(p,v,m) __gpucc_atomic(16,p,v)\n"
+            "#define __atomic_or_fetch(p,v,m) __gpucc_atomic(17,p,v)\n"
+            "#define __sync_fetch_and_or(p,v,...) __gpucc_atomic(16,p,v)\n"
+            "#define __sync_or_and_fetch(p,v,...) __gpucc_atomic(17,p,v)\n"
+            "#define __atomic_fetch_xor(p,v,m) __gpucc_atomic(18,p,v)\n"
+            "#define __atomic_xor_fetch(p,v,m) __gpucc_atomic(19,p,v)\n"
+            "#define __sync_fetch_and_xor(p,v,...) __gpucc_atomic(18,p,v)\n"
+            "#define __sync_xor_and_fetch(p,v,...) __gpucc_atomic(19,p,v)\n"
+            "#define __atomic_fetch_nand(p,v,m) __gpucc_atomic(20,p,v)\n"
+            "#define __atomic_nand_fetch(p,v,m) __gpucc_atomic(21,p,v)\n"
+            "#define __sync_fetch_and_nand(p,v,...) __gpucc_atomic(20,p,v)\n"
+            "#define __sync_nand_and_fetch(p,v,...) __gpucc_atomic(21,p,v)\n"
+            "#define __sync_val_compare_and_swap(p,o,n,...) __gpucc_atomic(4,p,o,n)\n"
+            "#define __sync_bool_compare_and_swap(p,o,n,...) __gpucc_atomic(5,p,o,n)\n"
+            "#define __sync_lock_test_and_set(p,v,...) __gpucc_atomic(1,p,v)\n"
+            "#define __sync_lock_release(p,...) __gpucc_atomic(6,p,0,3)\n"
+            "#define __sync_synchronize(...) __gpucc_atomic(2)\n"
+            "#define __ATOMIC_RELAXED 0\n"
+            "#define __ATOMIC_CONSUME 1\n"
+            "#define __ATOMIC_ACQUIRE 2\n"
+            "#define __ATOMIC_RELEASE 3\n"
+            "#define __ATOMIC_ACQ_REL 4\n"
+            "#define __ATOMIC_SEQ_CST 5\n"
+            "#define __GCC_ATOMIC_BOOL_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_CHAR_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_SHORT_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_INT_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_LONG_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_LLONG_LOCK_FREE 2\n"
+            "#define __GCC_ATOMIC_POINTER_LOCK_FREE 2\n"
+            "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_1 1\n"
+            "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_2 1\n"
+            "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_4 1\n"
+            "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_8 1\n";
         if (compile_flags & CF_UNSIGNED_CHAR) {
             pd += "#define __CHAR_UNSIGNED__ 1\n";
         }

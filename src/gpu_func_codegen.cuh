@@ -618,7 +618,7 @@ struct FuncCompilerT {
             uint8_t k1 = cur.kind(1);
             if (k1 == TK_ARROW || k1 == TK_DOT || k1 == TK_LBRACK || k1 == TK_COLON ||
                 k1 == TK_INC || k1 == TK_DEC || (k1 >= TK_ASSIGN && k1 <= TK_OR_ASSIGN)) return false;
-            if (k1 == TK_LPAREN) {
+            if (k1 == TK_LPAREN && cur.tok_val() != decl_fnv1a_cstr("_Atomic")) {
                 uint8_t k2 = cur.kind(2);
                 if (k2 != TK_STAR && k2 != TK_LPAREN && k2 != TK_ATTRIBUTE &&
                     !(k2 == TK_IDENT && cur.kind(3) == TK_RPAREN)) return false;
@@ -3839,17 +3839,7 @@ struct FuncCompilerT {
         return (uint8_t)size;
     }
 
-    __device__ __forceinline__ uint32_t plain_type(uint32_t tid) {
-        if (env->types[tid].addr_space != AS_ATOMIC) return tid;
-        const TypeRec& t = env->types[tid];
-        switch (t.kind) {
-            case TY_BOOL: return TID_BOOL; case TY_I8: return TID_I8; case TY_U8: return TID_U8;
-            case TY_I16: return TID_I16; case TY_U16: return TID_U16; case TY_I32: return TID_I32; case TY_U32: return TID_U32;
-            case TY_I64: return TID_I64; case TY_U64: return TID_U64; case TY_F32: return TID_F32; case TY_F64: return TID_F64;
-            case TY_F80: return TID_F80; case TY_PTR: return tu_make_ptr(*env, t.base);
-            default: return tid;
-        }
-    }
+    __device__ __forceinline__ uint32_t plain_type(uint32_t tid) { return tu_plain_type(*env, tid); }
 
     // [address in slot `at`] = RAX or XMM0, all at once. Leaves the old value in RAX or XMM0.
     __device__ __noinline__ void emit_atomic_exchange(uint32_t tid, int32_t at) {
@@ -3931,7 +3921,9 @@ struct FuncCompilerT {
     // `__gpucc_atomic(op, pointer, ...)`, which the predefined macros __atomic_... and __sync_... stand for:
     //   0 load; 1 exchange with a value; 2 fence; 3 compare with *expected and exchange, writes to *expected;
     //   4 and 5 compare with a value and exchange, giving the old value or whether it was equal;
-    //   10..21 update with + - & | ^ nand, twice each: giving the old value or the new one. Pointers count in bytes here.
+    //   6 store of a value, with the memory order behind it;
+    //   10..21 update with + - & | ^ nand, twice each: giving the old value or the new one. Pointers count in bytes here,
+    //   as gcc's functions do; 22..33 are the same with pointers that count in elements, as in stdatomic.h.
     __device__ __noinline__ ExprVal gen_atomic_op(int depth) {
         cur.pos++;
         if (!cur.match(TK_LPAREN) || cur.kind() != TK_INT) { fail(FE_SYNTAX); return {TID_I32, false, 0, 0}; }
@@ -3964,13 +3956,31 @@ struct FuncCompilerT {
             emit_atomic_exchange(tid, at);
             return {tid, false, 0, 0};
         }
+        if (op == 6) {
+            emit_cast(vtid, tid);
+            const int32_t value = alloc_stack(8, 8);
+            emit_store(tid, RBP, value);
+            int64_t order = 5;
+            if (cur.match(TK_COMMA)) {
+                const uint32_t from = a.pos;
+                gen_assign(depth + 1);
+                if (!a.try_get_single_imm(from, order)) order = 5;
+            }
+            cur.match(TK_RPAREN);
+            emit_load(tid, RBP, value);
+            if (order == 5) { emit_atomic_exchange(tid, at); return {TID_VOID, false, 0, 0}; }
+            a.mov_rm64(RCX, RBP, at);
+            emit_store(tid, RCX, 0);
+            return {TID_VOID, false, 0, 0};
+        }
         if (op >= 10) {
             static constexpr uint8_t OPS[] = {TK_PLUS, TK_MINUS, TK_AMP, TK_PIPE, TK_CARET, TK_TILDE};
             cur.match(TK_RPAREN);
-            if (op > 21) { fail(FE_SYNTAX); return {TID_I32, false, 0, 0}; }
-            const uint32_t as = env->types[tid].kind == TY_PTR ? TID_I64 : tid;
-            emit_cast(vtid, as);
-            emit_atomic_update(as, at, OPS[(op - 10) / 2], as, (op & 1) == 0);
+            if (op > 33) { fail(FE_SYNTAX); return {TID_I32, false, 0, 0}; }
+            const bool scaled = op >= 22 && env->types[tid].kind == TY_PTR;
+            const uint32_t as = scaled ? tid : env->types[tid].kind == TY_PTR ? TID_I64 : tid;
+            if (!scaled) emit_cast(vtid, as);
+            emit_atomic_update(as, at, OPS[(op - 10) / 2 % 6], scaled ? vtid : as, (op & 1) == 0);
             return {tid, false, 0, 0};
         }
         const int32_t expected = alloc_stack(8, 8), desired = alloc_stack(8, 8), old = alloc_stack(8, 8);
@@ -8511,6 +8521,9 @@ struct FuncCompilerT {
         for (uint32_t c = 0; c <= field_cache_mask; c++) field_cache_ptr[c].pad = 0;
         for (uint32_t c = 0; c <= sym_cache_mask; c++) sym_cache_ptr[c].epoch = 0;
 #endif
+
+        // `struct s junk f(int x) { }`: the type is not that of a function
+        if (ft.kind != TY_FUNC) { fail(FE_SYNTAX); return; }
 
         // Prologue: push rbp; mov rbp, rsp; sub rsp, <imm32 patched at end>
         a.push(RBP);
