@@ -53,6 +53,8 @@ enum BuiltinTypeId : uint32_t {
     TID_FIRST_CUSTOM = 18
 };
 
+static constexpr uint8_t AS_ATOMIC = 3;
+
 struct TypeRec {
     uint8_t  kind;
     uint8_t  is_unsigned;
@@ -60,7 +62,7 @@ struct TypeRec {
     uint8_t  is_complete;    // for TY_STRUCT / TY_UNION / TY_ARRAY
     uint8_t  is_packed;      // __attribute__((packed))
     uint8_t  is_vla : 4;     // C99 VLA
-    uint8_t  addr_space : 4; // 0=normal, 1=__seg_gs, 2=__seg_fs
+    uint8_t  addr_space : 4; // 0=normal, 1=__seg_gs, 2=__seg_fs, AS_ATOMIC=_Atomic
     uint16_t align;
     uint32_t size;
     uint32_t base;           // pointee / element / return type

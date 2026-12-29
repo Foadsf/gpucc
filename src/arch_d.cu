@@ -3049,6 +3049,9 @@ __global__ void k_par_plan_splits(
         return;
     }
 
+    // A parallel region is a function inside the function. Such code is not split.
+    for (uint32_t p = bs; p < be; p++) if (__ldg(kinds + p) == TK_PARALLEL) return;
+
     uint8_t  mode = PAR_NONE;
     uint32_t split_lb = bs, split_rb = be;
     uint32_t seq_s = 0, seq_e = 0;

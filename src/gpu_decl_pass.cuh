@@ -223,6 +223,7 @@ enum SpecFlags : uint16_t {
     SF_VOLATILE = 1 << 9,
     SF_SEG_GS   = 1 << 10,
     SF_SEG_FS   = 1 << 11,
+    SF_ATOMIC   = 1 << 12,
 };
 
 struct DeclAttrInfo {
@@ -541,7 +542,7 @@ __device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, con
             return true;
         case TK_IDENT: {
             uint64_t ih = cur.tok_val();
-            if (ih == decl_fnv1a_cstr("__seg_gs") || ih == decl_fnv1a_cstr("__seg_fs")) return true;
+            if (ih == decl_fnv1a_cstr("__seg_gs") || ih == decl_fnv1a_cstr("__seg_fs") || ih == decl_fnv1a_cstr("_Atomic")) return true;
             if (ltabs && ltabs->find(cur.ts->d_src, ih, cur.tok_str(), cur.tok_len()) >= 0) return true;
             uint32_t td_tid = 0;
             return tu_lookup_typedef_tid(env, cur.ts->d_src, ih, cur.tok_str(), cur.tok_len(), td_tid);
@@ -3835,6 +3836,18 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
                 uint64_t h = __ldg(cur.vals + pos);
                 if (h == decl_fnv1a_cstr("__seg_gs")) { fl |= SF_SEG_GS; pos++; continue; }
                 if (h == decl_fnv1a_cstr("__seg_fs")) { fl |= SF_SEG_FS; pos++; continue; }
+                if (h == decl_fnv1a_cstr("_Atomic")) {
+                    fl |= SF_ATOMIC; pos++;
+                    if (pos < end && __ldg(kinds + pos) == TK_LPAREN) { // _Atomic(type)
+                        cur.pos = pos;
+                        cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                        TokCursor tc{cur.ts, pos + 1, cur.pos > pos ? cur.pos - 1 : pos, cur.dscr};
+                        custom_tid = resolve_expr_type_id(tc, env, ltabs, depth + 1);
+                        if (custom_tid == UINT32_MAX) custom_tid = TID_I32;
+                        pos = cur.pos;
+                    }
+                    continue;
+                }
                 // Only treat as typedef name if we haven't already seen a type specifier!
                 if (custom_tid == UINT32_MAX && !has_void && !has_bool && !has_char &&
                     !has_short && !has_int && !has_float && !has_double && !has_signed &&
@@ -3883,12 +3896,12 @@ done_specs:
     else if (has_int128) res_tid = has_unsigned ? TID_U128 : TID_I128;
     else if (long_cnt >= 1) res_tid = has_unsigned ? TID_U64 : TID_I64;
     else if (has_unsigned) res_tid = TID_U32;
-    if (fl & (SF_SEG_GS | SF_SEG_FS)) {
+    if (fl & (SF_SEG_GS | SF_SEG_FS | SF_ATOMIC)) {
         if (res_tid < env.max_types && !env.types[res_tid].is_complete &&
             (env.types[res_tid].kind == TY_STRUCT || env.types[res_tid].kind == TY_UNION)) {
             ensure_type_complete(env, cur.ts, res_tid, cur.dscr, 0);
         }
-        res_tid = tu_make_addr_space(env, res_tid, (fl & SF_SEG_GS) ? 1 : 2);
+        res_tid = tu_make_addr_space(env, res_tid, (fl & SF_ATOMIC) ? AS_ATOMIC : (fl & SF_SEG_GS) ? 1 : 2);
     }
     return res_tid;
 }
@@ -3926,6 +3939,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
         while (true) {
             uint8_t pk = cur.kind();
             if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT) cur.pos++;
+            else if (pk == TK_IDENT && cur.tok_val() == decl_fnv1a_cstr("_Atomic")) { cur_tid = tu_make_addr_space(env, cur_tid, AS_ATOMIC); cur.pos++; }
             else if (pk == TK_ATTRIBUTE || pk == TK_EXTENSION || pk == TK_NORETURN || pk == TK_ALIGNAS) {
                 skip_gnu_attrs(cur, env, rf, ra, io_attr ? &io_attr->asm_off : nullptr, io_attr ? &io_attr->asm_len : nullptr, io_attr);
             }

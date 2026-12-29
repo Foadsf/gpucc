@@ -56,6 +56,8 @@ inline size_t find_line(const std::string& file, std::string_view line, size_t f
 
 inline const char* text(uint32_t code) {
     switch (code) {
+        case FE_ATOMIC:      return "no atomic access to objects of this type";
+        case FE_PARALLEL:    return "a jump out of a parallel region, or too many variables in it";
         case FE_UNDECLARED:  return "undeclared identifier";
         case FE_NO_MEMBER:   return "no such member";
         case FE_SEMI:        return "expected ';'";

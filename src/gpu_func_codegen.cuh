@@ -18,6 +18,8 @@ static constexpr uint32_t FC_SCALE = 8;
 static constexpr uint32_t FC_SCALE = 1;
 #endif
 static constexpr uint32_t FC_MAX_LOCALS    = 2048 * FC_SCALE;  // indices are int16_t: at most 32767
+static constexpr uint32_t FC_MAX_CAPTURES  = 128 * FC_SCALE;   // variables used in one parallel region
+static constexpr uint32_t FC_MAX_REGIONS   = 64 * FC_SCALE;
 static constexpr uint32_t FC_MAX_SCOPES    = 64 * FC_SCALE;
 static constexpr uint32_t FC_MAX_BREAKS    = 1024 * FC_SCALE;
 static constexpr uint32_t FC_MAX_CONTS     = 512 * FC_SCALE;
@@ -146,6 +148,7 @@ struct FuncScratch {
     GotoPatch         gotos[FC_MAX_GOTOS];
     uint32_t          ret_patches[FC_MAX_RETS];
     uint32_t          if_end_jmps[FC_MAX_IF_JMPS];
+    uint32_t          region_frame_at[FC_MAX_REGIONS];  // where the frame size of a parallel region goes
     ConstMemoEntry    const_memo[256];
     char              asm_tpl[4096];
     char              asm_inst[8192];
@@ -307,6 +310,7 @@ struct FuncCompilerT {
     uint32_t     num_labels;
     uint32_t     num_gotos;
     uint32_t     num_rets;
+    uint32_t     num_regions;
     uint32_t     static_seq;
     uint32_t     asm_seq;
     uint32_t     inline_depth;
@@ -1578,6 +1582,7 @@ struct FuncCompilerT {
     // ---- Load / Store helpers ----
     // Load scalar of type `tid` from address in `base_reg + disp` into RAX (int/ptr) or XMM0 (float/double)
     __device__ __noinline__ void emit_load_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
+        if (seg == AS_ATOMIC) seg = 0;  // an ordinary load has the order that C asks for
         const TypeRec& t = env->types[tid];
         switch (t.kind) {
             case TY_BOOL:
@@ -1612,6 +1617,7 @@ struct FuncCompilerT {
     // Store RAX (or XMM0) of type `tid` into [base_reg + disp]
     // For aggregates: RAX holds src address -> memcpy `t.size` bytes to [base_reg + disp]!
     __device__ __noinline__ void emit_store_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
+        if (seg == AS_ATOMIC) seg = 0;
         const TypeRec& t = env->types[tid];
         switch (t.kind) {
             case TY_BOOL:
@@ -2103,6 +2109,9 @@ struct FuncCompilerT {
                             break;
                         }
                     }
+                }
+                for (uint32_t p = bs_raw; do_inline && p < hs.body_end; p++) {
+                    if (__ldg(hts->d_kind + p) == TK_PARALLEL) do_inline = false;  // the region needs the frame of its function
                 }
                 if (!do_inline) {
                     cur.pos = save_call_pos;
@@ -2602,6 +2611,9 @@ struct FuncCompilerT {
                 } else if (lv.kind == 1) {
                     emit_sym_addr(RAX, (uint32_t)lv.rbp_off);
                     return {lv.type_id, true, 0, 0};
+                } else if (lv.kind == 5) {
+                    a.mov_rm64(RAX, RBP, lv.rbp_off);
+                    return {lv.type_id, true, 0, 0};
                 }
             }
             uint64_t pt_sym0 = prof ? clock64() : 0ULL;
@@ -2789,8 +2801,9 @@ struct FuncCompilerT {
                     a.mov_rm64(RAX, RBP, lv.rbp_off);
                     return {lv.type_id, true, 0, 0};
                 }
-                if (lv.kind == 1) { // static local
-                    emit_sym_addr(RAX, (uint32_t)lv.rbp_off);
+                if (lv.kind == 1 || lv.kind == 5) { // static local, or a variable outside of the parallel region
+                    if (lv.kind == 1) emit_sym_addr(RAX, (uint32_t)lv.rbp_off);
+                    else a.mov_rm64(RAX, RBP, lv.rbp_off);
                     if (env->types[lv.type_id].kind != TY_ARRAY && !ty_is_agg(env->types[lv.type_id]) && env->types[lv.type_id].kind != TY_VA_LIST) {
                         emit_load(lv.type_id, RAX, 0);
                     }
@@ -3251,6 +3264,7 @@ struct FuncCompilerT {
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN);
             return {TID_VOID, false, 0, 0};
         }
+        if (k == TK_ATOMIC_OP) return gen_atomic_op(depth + 1);
         if (k == TK_BUILTIN_TRAP) {
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN);
             a.ud2();
@@ -3553,6 +3567,7 @@ struct FuncCompilerT {
                     lv = gen_addr(depth + 1);
                 }
                 cur.pos++; // consume ++/--
+                if (is_atomic(lv)) { v = emit_atomic_step(lv, k == TK_INC, true); break; }
                 a.push(RAX); // save lvalue address
                 if (ty_is_float(env->types[lv.type_id])) {
                     emit_load(lv.type_id, RAX, 0);
@@ -3762,6 +3777,7 @@ struct FuncCompilerT {
             }
             cur.pos++;
             ExprVal lv = gen_addr(depth + 1);
+            if (is_atomic(lv)) return emit_atomic_step(lv, is_inc, false);
             a.push(RAX);
             if (ty_is_float(env->types[lv.type_id])) {
                 emit_load(lv.type_id, RAX, 0);
@@ -3790,6 +3806,205 @@ struct FuncCompilerT {
             return {bitfield_type(lv.type_id, lv.bit_width), false, 0, 0};
         }
         return gen_postfix(depth + 1);
+    }
+
+    __device__ __noinline__ static uint8_t assign_binop(uint8_t op) {
+        switch (op) {
+            case TK_MUL_ASSIGN: return TK_STAR;
+            case TK_DIV_ASSIGN: return TK_SLASH;
+            case TK_MOD_ASSIGN: return TK_PERCENT;
+            case TK_SUB_ASSIGN: return TK_MINUS;
+            case TK_SHL_ASSIGN: return TK_SHL;
+            case TK_SHR_ASSIGN: return TK_SHR;
+            case TK_AND_ASSIGN: return TK_AMP;
+            case TK_XOR_ASSIGN: return TK_CARET;
+            case TK_OR_ASSIGN:  return TK_PIPE;
+            default:            return TK_PLUS;
+        }
+    }
+
+    // ---- Atomic operations ----
+    __device__ __forceinline__ bool is_atomic(const ExprVal& v) const {
+        return v.addr_space == AS_ATOMIC || env->types[v.type_id].addr_space == AS_ATOMIC;
+    }
+
+    // Size of a locked access. Fails for types that no such instruction exists for.
+    __device__ __noinline__ uint8_t atomic_size(uint32_t tid) {
+        const TypeRec& t = env->types[tid];
+        const uint32_t size = t.kind == TY_F80 ? 8 : t.size;
+        if (ty_is_agg(t) || t.kind == TY_ARRAY || t.kind == TY_FUNC || (size != 1 && size != 2 && size != 4 && size != 8)) {
+            fail(FE_ATOMIC);
+            return 8;
+        }
+        return (uint8_t)size;
+    }
+
+    __device__ __forceinline__ uint32_t plain_type(uint32_t tid) {
+        if (env->types[tid].addr_space != AS_ATOMIC) return tid;
+        const TypeRec& t = env->types[tid];
+        switch (t.kind) {
+            case TY_BOOL: return TID_BOOL; case TY_I8: return TID_I8; case TY_U8: return TID_U8;
+            case TY_I16: return TID_I16; case TY_U16: return TID_U16; case TY_I32: return TID_I32; case TY_U32: return TID_U32;
+            case TY_I64: return TID_I64; case TY_U64: return TID_U64; case TY_F32: return TID_F32; case TY_F64: return TID_F64;
+            case TY_F80: return TID_F80; case TY_PTR: return tu_make_ptr(*env, t.base);
+            default: return tid;
+        }
+    }
+
+    // [address in slot `at`] = RAX or XMM0, all at once. Leaves the old value in RAX or XMM0.
+    __device__ __noinline__ void emit_atomic_exchange(uint32_t tid, int32_t at) {
+        const uint8_t size = atomic_size(tid);
+        const int32_t slot = alloc_stack(8, 8);
+        emit_store(tid, RBP, slot);
+        a.mov_rm64(RDX, RBP, slot);
+        a.mov_rm64(RCX, RBP, at);
+        a.locked(0, size);
+        a.mov_mr64(RBP, slot, RDX);
+        emit_load(tid, RBP, slot);
+    }
+
+    // [address in slot `at`] = [address] op value, where the value of type `rtid` is in RAX or XMM0. Leaves the new
+    // value, or the old one, in RAX or XMM0. TK_TILDE stands for nand.
+    __device__ __noinline__ void emit_atomic_update(uint32_t tid, int32_t at, uint8_t binop, uint32_t rtid, bool want_old) {
+        const uint8_t size = atomic_size(tid);
+        const TypeRec& t = env->types[tid];
+        const int32_t old_slot = alloc_stack(8, 8), new_slot = alloc_stack(8, 8), rhs_slot = alloc_stack(8, 8);
+        if ((binop == TK_PLUS || binop == TK_MINUS) && ty_is_int(t) && t.kind != TY_BOOL && ty_is_int(env->types[rtid])) {
+            if (binop == TK_MINUS) a.neg64(RAX);
+            a.mov_mr64(RBP, rhs_slot, RAX);
+            a.mov_rr64(RDX, RAX);
+            a.mov_rm64(RCX, RBP, at);
+            a.locked(1, size);
+            if (!want_old) { a.mov_rm64(RAX, RBP, rhs_slot); a.add_rr64(RDX, RAX); }
+            a.mov_mr64(RBP, old_slot, RDX);
+            emit_load(tid, RBP, old_slot);
+            return;
+        }
+        emit_store(rtid, RBP, rhs_slot);
+        a.mov_rm64(RCX, RBP, at);
+        emit_load(tid, RCX, 0);
+        emit_store(tid, RBP, old_slot);
+        const uint32_t again = a.pos;
+        emit_load(tid, RBP, old_slot);
+        if (ty_is_float(t)) a.movsd_rr(XMM1, XMM0); else a.mov_rr64(RCX, RAX);
+        emit_load(rtid, RBP, rhs_slot);
+        const uint32_t res = emit_binary_op(binop == TK_TILDE ? (uint8_t)TK_AMP : binop, plain_type(tid), rtid);
+        if (binop == TK_TILDE) a.not64(RAX);
+        emit_cast(res, tid);
+        emit_store(tid, RBP, new_slot);
+        a.mov_rm64(RAX, RBP, old_slot);
+        a.mov_rm64(RDX, RBP, new_slot);
+        a.mov_rm64(RCX, RBP, at);
+        a.locked(2, size);
+        a.mov_mr64(RBP, old_slot, RAX);
+        a.patch_branch(a.jcc_rel32(CC_NE), again);
+        emit_load(tid, RBP, want_old ? old_slot : new_slot);
+    }
+
+    // `x = e` and `x op= e` for an _Atomic x, whose address is in RAX
+    __device__ __noinline__ ExprVal gen_atomic_assign(ExprVal lv, uint8_t op, int depth) {
+        const int32_t at = alloc_stack(8, 8);
+        a.mov_mr64(RBP, at, RAX);
+        const uint32_t rtid = plain_type(ty_decay(*env, gen_assign(depth + 1).type_id));
+        if (op == TK_ASSIGN) {
+            const int32_t value = alloc_stack(8, 8);
+            atomic_size(lv.type_id);
+            emit_cast(rtid, lv.type_id);
+            emit_store(lv.type_id, RBP, value);
+            emit_atomic_exchange(lv.type_id, at);
+            emit_load(lv.type_id, RBP, value);
+        } else {
+            emit_atomic_update(lv.type_id, at, assign_binop(op), rtid, false);
+        }
+        return {plain_type(lv.type_id), false, 0, 0};
+    }
+
+    // `x++` and the like for an _Atomic x, whose address is in RAX
+    __device__ __noinline__ ExprVal emit_atomic_step(ExprVal lv, bool is_inc, bool want_old) {
+        const int32_t at = alloc_stack(8, 8);
+        a.mov_mr64(RBP, at, RAX);
+        a.mov_ri32(RAX, 1);
+        emit_atomic_update(lv.type_id, at, is_inc ? TK_PLUS : TK_MINUS, TID_I32, want_old);
+        return {plain_type(lv.type_id), false, 0, 0};
+    }
+
+    // `__gpucc_atomic(op, pointer, ...)`, which the predefined macros __atomic_... and __sync_... stand for:
+    //   0 load; 1 exchange with a value; 2 fence; 3 compare with *expected and exchange, writes to *expected;
+    //   4 and 5 compare with a value and exchange, giving the old value or whether it was equal;
+    //   10..21 update with + - & | ^ nand, twice each: giving the old value or the new one. Pointers count in bytes here.
+    __device__ __noinline__ ExprVal gen_atomic_op(int depth) {
+        cur.pos++;
+        if (!cur.match(TK_LPAREN) || cur.kind() != TK_INT) { fail(FE_SYNTAX); return {TID_I32, false, 0, 0}; }
+        const uint32_t op = (uint32_t)cur.tok_val();
+        cur.pos++;
+        if (op == 2) {
+            cur.match(TK_RPAREN);
+            a.locked(3, 0);
+            return {TID_VOID, false, 0, 0};
+        }
+        if (!cur.match(TK_COMMA)) { fail(FE_SYNTAX); return {TID_I32, false, 0, 0}; }
+        const uint32_t ptid = ty_decay(*env, gen_assign(depth + 1).type_id);
+        if (env->types[ptid].kind != TY_PTR) { fail(FE_ATOMIC); return {TID_I32, false, 0, 0}; }
+        const uint32_t tid = plain_type(env->types[ptid].base);
+        const uint8_t size = atomic_size(tid);
+        if (err_code) return {TID_I32, false, 0, 0};
+        const int32_t at = alloc_stack(8, 8);
+        a.mov_mr64(RBP, at, RAX);
+        if (op == 0) {
+            cur.match(TK_RPAREN);
+            a.mov_rr64(RCX, RAX);
+            emit_load(tid, RCX, 0);
+            return {tid, false, 0, 0};
+        }
+        if (!cur.match(TK_COMMA)) { fail(FE_SYNTAX); return {TID_I32, false, 0, 0}; }
+        const uint32_t vtid = plain_type(ty_decay(*env, gen_assign(depth + 1).type_id));
+        if (op == 1) {
+            cur.match(TK_RPAREN);
+            emit_cast(vtid, tid);
+            emit_atomic_exchange(tid, at);
+            return {tid, false, 0, 0};
+        }
+        if (op >= 10) {
+            static constexpr uint8_t OPS[] = {TK_PLUS, TK_MINUS, TK_AMP, TK_PIPE, TK_CARET, TK_TILDE};
+            cur.match(TK_RPAREN);
+            if (op > 21) { fail(FE_SYNTAX); return {TID_I32, false, 0, 0}; }
+            const uint32_t as = env->types[tid].kind == TY_PTR ? TID_I64 : tid;
+            emit_cast(vtid, as);
+            emit_atomic_update(as, at, OPS[(op - 10) / 2], as, (op & 1) == 0);
+            return {tid, false, 0, 0};
+        }
+        const int32_t expected = alloc_stack(8, 8), desired = alloc_stack(8, 8), old = alloc_stack(8, 8);
+        if (op != 3) emit_cast(vtid, tid);
+        if (op == 3) a.mov_mr64(RBP, expected, RAX); else emit_store(tid, RBP, expected);
+        if (!cur.match(TK_COMMA)) { fail(FE_SYNTAX); return {TID_I32, false, 0, 0}; }
+        emit_cast(plain_type(ty_decay(*env, gen_assign(depth + 1).type_id)), tid);
+        emit_store(tid, RBP, desired);
+        cur.match(TK_RPAREN);
+        a.mov_rm64(RAX, RBP, expected);
+        if (op == 3) emit_load_bits(size, RAX);
+        a.mov_rm64(RDX, RBP, desired);
+        a.mov_rm64(RCX, RBP, at);
+        a.locked(2, size);
+        a.mov_mr64(RBP, old, RAX);
+        if (op == 4) { emit_load(tid, RBP, old); return {tid, false, 0, 0}; }
+        const uint32_t equal = a.jcc_rel32(CC_E);
+        if (op == 3) {
+            a.mov_rm64(RCX, RBP, expected);
+            a.mov_rm64(RAX, RBP, old);
+            if (size == 1) a.mov_mr8(RCX, 0, RAX); else if (size == 2) a.mov_mr16(RCX, 0, RAX);
+            else if (size == 4) a.mov_mr32(RCX, 0, RAX); else a.mov_mr64(RCX, 0, RAX);
+        }
+        a.mov_ri32(RAX, 0);
+        const uint32_t end = a.jmp_rel32();
+        a.patch_branch(equal, a.pos);
+        a.mov_ri32(RAX, 1);
+        a.patch_branch(end, a.pos);
+        return {TID_BOOL, false, 0, 0};
+    }
+
+    __device__ __forceinline__ void emit_load_bits(uint8_t size, uint8_t base_reg) {
+        if (size == 1) a.movzx_rm8(RAX, base_reg, 0); else if (size == 2) a.movzx_rm16(RAX, base_reg, 0);
+        else if (size == 4) a.mov_rm32(RAX, base_reg, 0); else a.mov_rm64(RAX, base_reg, 0);
     }
 
     // Binary operator helper (LHS in RCX/XMM1, RHS in RAX/XMM0 -> result in RAX/XMM0)
@@ -5350,6 +5565,7 @@ struct FuncCompilerT {
             if (prof) { prof->clk_assign_rw += (clock64() - pt_rw0); prof->cnt_assign_rw++; }
         }
         cur.pos++; // consume assignment operator
+        if (is_atomic(lv)) return gen_atomic_assign(lv, op, depth);
         a.push(RAX); // save lvalue address on stack
 
         if (op == TK_ASSIGN) {
@@ -5379,19 +5595,7 @@ struct FuncCompilerT {
         if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, 8); }
         else a.pop(RCX);
 
-        uint8_t binop = TK_PLUS;
-        switch (op) {
-            case TK_MUL_ASSIGN: binop = TK_STAR; break;
-            case TK_DIV_ASSIGN: binop = TK_SLASH; break;
-            case TK_MOD_ASSIGN: binop = TK_PERCENT; break;
-            case TK_ADD_ASSIGN: binop = TK_PLUS; break;
-            case TK_SUB_ASSIGN: binop = TK_MINUS; break;
-            case TK_SHL_ASSIGN: binop = TK_SHL; break;
-            case TK_SHR_ASSIGN: binop = TK_SHR; break;
-            case TK_AND_ASSIGN: binop = TK_AMP; break;
-            case TK_XOR_ASSIGN: binop = TK_CARET; break;
-            case TK_OR_ASSIGN:  binop = TK_PIPE; break;
-        }
+        const uint8_t binop = assign_binop(op);
         const uint32_t val_tid = bitfield_type(lv.type_id, lv.bit_width);
         uint32_t res_tid = emit_binary_op(binop, val_tid, rtid);
         emit_cast(res_tid, lv.type_id);
@@ -5835,7 +6039,7 @@ struct FuncCompilerT {
                 if (is < ie && !ty_is_agg(vt) && !ty_is_float(vt) && is_range_pure_const(is, ie, l_kval)) {
                     l_kk = 1;
                 }
-                add_local(cur.vals[nt], cur.offs[nt], cur.lens[nt], decl_tid, slot, 0, l_kval, l_kk, -1);
+                add_object(cur.vals[nt], cur.offs[nt], cur.lens[nt], decl_tid, slot, l_kval, l_kk, -1);
             }
             cur.match(TK_SEMI);
             return;
@@ -6200,7 +6404,7 @@ struct FuncCompilerT {
                         }
                         }
                     }
-                    add_local(nh, no, nl, decl_tid, slot, 0, l_kval, l_kk, l_ksym);
+                    add_object(nh, no, nl, decl_tid, slot, l_kval, l_kk, l_ksym);
                     if (has_init) {
                         bool fast_init_done = false;
                         if (!ty_is_agg(vt) && vt.kind != TY_ARRAY && cur.kind() != TK_LBRACE) {
@@ -7542,6 +7746,105 @@ struct FuncCompilerT {
     }
 
     // ---- Statement Codegen ----
+    // Adds a variable that lives at `slot`. An _Atomic one becomes a variable of kind 5, which has a second slot for its
+    // address, so that none of the short cuts for ordinary variables applies to it.
+    __device__ __noinline__ void add_object(uint64_t nh, uint32_t no, uint32_t nl, uint32_t tid, int32_t slot, int64_t eval, uint8_t known_kind, int32_t known_sym_id) {
+        if (env->types[tid].addr_space != AS_ATOMIC) { add_local(nh, no, nl, tid, slot, 0, eval, known_kind, known_sym_id); return; }
+        const int32_t at = alloc_stack(8, 8);
+        a.lea(RAX, RBP, slot, 8);
+        a.mov_mr64(RBP, at, RAX);
+        add_local(nh, no, nl, tid, at, 5);
+    }
+
+    // `__gpucc_parallel(threads) { ... }`: all threads of a team run the block. 0 threads means the default number.
+    //
+    // The block becomes a function in the middle of this one, with a frame of its own of the same layout, and
+    // GOMP_parallel calls it. Variables declared outside of the block belong to the frame of the thread that started
+    // the team. Their addresses are passed in an array, and inside they are variables of kind 5: the slot holds the
+    // address. Everything else about OpenMP is ordinary C written by host_omp.hpp.
+    __device__ __noinline__ void gen_parallel(int depth) {
+        cur.pos++;
+        if (!cur.match(TK_LPAREN)) { fail(FE_SYNTAX); return; }
+        const ExprVal threads = gen_expr(depth + 1);
+        emit_cast(threads.type_id, TID_U32);
+        const int32_t threads_slot = alloc_stack(8, 8);
+        a.mov_mr64(RBP, threads_slot, RAX);
+        if (!cur.match(TK_RPAREN) || cur.kind() != TK_LBRACE || !cur.ts->d_match || num_regions >= FC_MAX_REGIONS) { fail(FE_SYNTAX); return; }
+        const uint32_t body = cur.pos, end = __ldg(cur.ts->d_match + body);
+        if (end == UINT32_MAX || end >= cur.end) { fail(FE_SYNTAX); return; }
+        invalidate_mutated_locals(body, end);
+
+        // Which variables does the block name? One that is declared again inside is passed for nothing.
+        int16_t captured[FC_MAX_CAPTURES];
+        uint32_t n = 0;
+        for (uint32_t p = body + 1; p < end; p++) {
+            if (__ldg(cur.kinds + p) != TK_IDENT) continue;
+            const uint8_t before = __ldg(cur.kinds + p - 1);
+            if (before == TK_DOT || before == TK_ARROW) continue;
+            const int32_t li = find_local(__ldg(cur.vals + p), nullptr, __ldg(cur.lens + p));
+            if (li < 0 || (sc->locals[li].kind != 0 && sc->locals[li].kind != 4 && sc->locals[li].kind != 5)) continue;
+            uint32_t i = 0;
+            while (i < n && captured[i] != li) i++;
+            if (i < n) continue;
+            if (n == FC_MAX_CAPTURES) { fail(FE_PARALLEL); return; }
+            captured[n++] = (int16_t)li;
+        }
+
+        const int32_t array = alloc_stack(n * 8u, 8);
+        for (uint32_t i = 0; i < n; i++) {
+            const LocalVar& lv = sc->locals[captured[i]];
+            if (lv.kind == 0) {
+                sc->locals[captured[i]].known_kind = lv.known_kind == 1 ? 0 : lv.known_kind;
+                a.lea(RAX, RBP, lv.rbp_off, env->types[lv.type_id].size ? env->types[lv.type_id].size : 8);
+            } else {
+                a.mov_rm64(RAX, RBP, lv.rbp_off);  // already an address
+            }
+            a.lea(RCX, RBP, array, n * 8u);
+            a.mov_mr64(RCX, (int32_t)(i * 8u), RAX);
+        }
+        const uint32_t over = a.jmp_rel32();
+
+        const uint32_t entry = a.pos;
+        a.push(RBP);
+        a.mov_rr64(RBP, RSP);
+        a.rex(true, 0, 0, RSP); a.emit8(0x81); a.modrm(3, 5, RSP); // sub rsp, imm32
+        sc->region_frame_at[num_regions++] = a.pos;
+        a.emit32(0);
+        push_scope();
+        const uint32_t outer = num_locals;
+        for (uint32_t i = 0; i < n; i++) {
+            const int32_t slot = alloc_stack(8, 8);
+            a.mov_rm64(RAX, RDI, (int32_t)(i * 8u));
+            a.mov_mr64(RBP, slot, RAX);
+            const LocalVar lv = sc->locals[captured[i]];
+            if (num_locals < FC_MAX_LOCALS) {
+                add_local(lv.name_hash, 0, lv.name_len, lv.type_id, slot, lv.kind == 4 ? 4 : 5);
+                sc->locals[num_locals - 1].name_off = lv.name_off;
+            } else fail(FE_MANY_LOCALS);
+        }
+        const uint32_t rets = num_rets, breaks = num_breaks, conts = num_conts, base = fn_local_base;
+        fn_local_base = outer;
+        gen_stmt(depth + 1);
+        fn_local_base = base;
+        if (num_rets != rets || num_breaks != breaks || num_conts != conts) fail(FE_PARALLEL);
+        pop_scope(false, false);
+        a.leave();
+        a.ret();
+
+        a.patch_branch(over, a.pos);
+        a.lea(RSI, RBP, array, n * 8u);
+        a.mov_rm64(RDX, RBP, threads_slot);
+        a.xor_rr32(RCX, RCX);
+        a.mov_rr64(R11, RSP);
+        a.sub_ri64(RSP, 16);
+        a.and_ri64(RSP, -16);
+        a.mov_mr64(RSP, 0, R11);
+        a.patch_branch(a.lea_label(RDI), entry);
+        a.call_sym((uint32_t)find_or_add_extern_func("GOMP_parallel", 13, TID_VOID));
+        a.mov_rm64(RSP, RSP, 0);
+        stmt_terminated = false;
+    }
+
     __device__ __noinline__ void gen_stmt(int depth) {
         stmt_terminated = false;
         if (depth > FC_MAX_DEPTH) { fail(FE_DEEP); return; }
@@ -7552,6 +7855,7 @@ struct FuncCompilerT {
         if (k == TK_STATIC_ASSERT) {
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN); cur.match(TK_SEMI); return;
         }
+        if (k == TK_PARALLEL) { gen_parallel(depth + 1); return; }
         if (k == TK_ASM) {
             if constexpr (ENABLE_INLINE_ASM) {
                 uint64_t pt_asm0 = prof ? clock64() : 0ULL;
@@ -8162,7 +8466,7 @@ struct FuncCompilerT {
         frame_used = 0;
         max_frame_used = 0;
         num_locals = num_ltypedefs = scope_depth = num_breaks = num_conts = num_cases = 0;
-        switch_depth = loop_depth = num_labels = num_gotos = num_rets = 0;
+        switch_depth = loop_depth = num_labels = num_gotos = num_rets = num_regions = 0;
         sret_rbp_off = rsa_rbp_off = 0;
         va_gp_start = va_fp_start = 0;
         va_overflow_off = 16;
@@ -8333,6 +8637,7 @@ struct FuncCompilerT {
         // Patch stack frame allocation (16-byte aligned!)
         uint32_t aligned_frame = ((uint32_t)max_frame_used + 15u) & ~15u;
         a.patch32(frame_imm_at, aligned_frame);
+        for (uint32_t i = 0; i < num_regions; i++) a.patch32(sc->region_frame_at[i], aligned_frame);
 
 #ifdef GPUCC_ARCH_D_ONLY
         // Persist const_memo_epoch back to scratch (may have incremented during function!)

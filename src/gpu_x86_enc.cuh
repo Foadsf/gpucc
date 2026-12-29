@@ -359,6 +359,23 @@ struct X64Asm {
     __device__ __forceinline__ uint32_t jmp_rel32(int32_t disp = 0) {
         emit8(0xE9); uint32_t at = pos; emit32((uint32_t)disp); return at;
     }
+    // Locked instructions of `size` bytes on [RCX]: 0 = xchg RDX, 1 = xadd RDX, 2 = cmpxchg RDX (compares with RAX), 3 = mfence.
+    __device__ __forceinline__ void locked(uint8_t kind, uint8_t size) {
+        if (kind == 3) { emit8(0x0F); emit8(0xAE); emit8(0xF0); return; }
+        if (kind != 0) emit8(0xF0);
+        if (size == 2) emit8(0x66);
+        if (size == 8) emit8(0x48);
+        const uint8_t wide = size == 1 ? 0 : 1;
+        if (kind == 0) emit8(0x86 + wide);
+        else { emit8(0x0F); emit8((kind == 1 ? 0xC0 : 0xB0) + wide); }
+        emit8(0x11); // [rcx], rdx
+    }
+    // lea reg, [rip + label], for a register below 8. Returns the position for patch_branch.
+    __device__ __forceinline__ uint32_t lea_label(uint8_t reg) {
+        rex(true, 0, 0, 0); emit8(0x8D); modrm(0, reg, 5);
+        uint32_t at = pos; emit32(0);
+        return at;
+    }
     __device__ __forceinline__ uint32_t jcc_rel32(uint8_t cc, int32_t disp = 0) {
         emit8(0x0F); emit8(0x80 + cc); uint32_t at = pos; emit32((uint32_t)disp); return at;
     }

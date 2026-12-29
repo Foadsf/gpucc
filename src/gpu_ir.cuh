@@ -52,6 +52,8 @@ enum IrOpcode : uint8_t {
     IR_SETCC,
     IR_JMP,          // target_ir_idx in imm
     IR_JCC,          // r1 = cc, target_ir_idx in imm
+    IR_LEA_LABEL,    // r1 = reg (below 8), target_ir_idx in imm
+    IR_LOCKED,       // r1 = kind, r2 = size, see X64Asm::locked
     IR_CALL_SYM,     // imm = sym_id
     IR_CALL_R64,     // r1 = reg
     IR_REP_MOVSB,
@@ -248,6 +250,8 @@ struct X64IrRec {
     __device__ __forceinline__ void setcc(uint8_t cc, uint8_t d) { emit_ir(IR_SETCC, cc, d); }
     __device__ __forceinline__ uint32_t jmp_rel32(int32_t = 0) { return emit_ir(IR_JMP, 0, 0, UINT32_MAX); }
     __device__ __forceinline__ uint32_t jcc_rel32(uint8_t cc, int32_t = 0) { return emit_ir(IR_JCC, cc, 0, UINT32_MAX); }
+    __device__ __forceinline__ void locked(uint8_t kind, uint8_t size) { emit_ir(IR_LOCKED, kind, size); }
+    __device__ __forceinline__ uint32_t lea_label(uint8_t reg) { return emit_ir(IR_LEA_LABEL, reg, 0, UINT32_MAX); }
     __device__ __forceinline__ void patch_branch(uint32_t br_idx, uint32_t target_ir_idx) {
         if (br_idx < cap) ops[br_idx].imm = target_ir_idx;
     }
@@ -409,7 +413,7 @@ __device__ inline void opt_regalloc_warp(
     // Step 0b (32-lane coalesced): mark branch targets (bit 0) & loop-bucket bitmask in SMEM!
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
-        if (op == IR_JMP || op == IR_JCC) {
+        if (op == IR_JMP || op == IR_JCC || op == IR_LEA_LABEL) {
             uint32_t tgt = (uint32_t)ops[i].imm;
             if (tgt < n) ops[tgt].flags |= 1u;
             if (!has_asm && !has_setjmp && tgt < i && i - tgt <= 2048u) {
@@ -842,6 +846,10 @@ __device__ inline void opt_regalloc_warp(
         IrOp o = ops[i];
         uint8_t op = o.op;
         if ((o.flags & 0x30u) != 0) continue;
+        if (op == IR_PROLOGUE_SUB_RSP && i >= 8u) { // a parallel region: same frame, and it saves the same registers
+            ops[i].imm = o.imm + (((uint32_t)nprom * 8u + 15u) & ~15u);
+            continue;
+        }
         if ((op == IR_MOV_RM64 || op == IR_MOVSXD_RM || op == IR_MOV_RM32) && o.r2 == RBP) {
             int32_t d = (int32_t)(int64_t)o.imm;
             for (int r = 0; r < nprom; r++) {
@@ -1116,6 +1124,8 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_SETCC:    a.setcc(o.r1, o.r2); break;
             case IR_JMP:      a.jmp_rel32(0); break;
             case IR_JCC:      a.jcc_rel32(o.r1, 0); break;
+            case IR_LEA_LABEL: a.lea_label(o.r1); break;
+            case IR_LOCKED:   a.locked(o.r1, o.r2); break;
             case IR_CALL_SYM: a.call_sym((uint32_t)o.imm); break;
             case IR_CALL_R64: a.call_r64(o.r1); break;
             case IR_REP_MOVSB: a.rep_movsb(); break;
@@ -1235,10 +1245,10 @@ __device__ inline void lower_x86_warp(
     X64Asm pa{d_code_arena + code_off, tot_code, tot_code, nullptr, 0, 0, false};
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
-        if (op == IR_JMP || op == IR_JCC) {
+        if (op == IR_JMP || op == IR_JCC || op == IR_LEA_LABEL) {
             uint32_t tgt_ir = (uint32_t)ops[i].imm;
             uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
-            uint32_t disp_at = ir_pos[i] + ((op == IR_JMP) ? 1u : 2u);
+            uint32_t disp_at = ir_pos[i] + ((op == IR_JMP) ? 1u : (op == IR_JCC) ? 2u : 3u);
             pa.patch_branch(disp_at, tgt_byte);
         }
     }
