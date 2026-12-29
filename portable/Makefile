@@ -106,8 +106,8 @@ $(B)/lex_cl: portable/tests/lex_cl.c | $(GEN)
 # With one worker gpucc's output is reproducible, so the object files must be identical.
 opencl-test: all
 	@for f in portable/tools/chevron.c src/gpucc_client.c tests/c99_torture.c tests/openmp.c tests/portable/atomics.c; do \
-	  GPURT_WORKERS=1 GPUCC_OPENCL=0 $(B)/gpucc -c $$f -o $(B)/lex_cpu.o 2>/dev/null || exit 1; \
-	  GPURT_WORKERS=1 GPUCC_OPENCL="$${GPUCC_OPENCL:-1}" $(B)/gpucc -c $$f -o $(B)/lex_dev.o 2>$(B)/lex_dev.log || exit 1; \
+	  GPURT_WORKERS=1 GPUCC_OPENCL=0 $(B)/gpucc -fopenmp -c $$f -o $(B)/lex_cpu.o 2>/dev/null || exit 1; \
+	  GPURT_WORKERS=1 GPUCC_OPENCL="$${GPUCC_OPENCL:-1}" $(B)/gpucc -fopenmp -c $$f -o $(B)/lex_dev.o 2>$(B)/lex_dev.log || exit 1; \
 	  if grep 'on the CPU' $(B)/lex_dev.log; then exit 1; fi; \
 	  cmp $(B)/lex_cpu.o $(B)/lex_dev.o || exit 1; echo "same object file: $$f"; done
 
