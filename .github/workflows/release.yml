@@ -153,8 +153,8 @@ jobs:
     timeout-minutes: 30
     env:
       ID: io.github.foadsf.gpucc
-      RCODESIGN: https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
-      RCODESIGN_SHA256: dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
+      SIGNER: https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
+      SIGNER_SHA256: dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
       DARLING: https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip
       DARLING_SHA256: 27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd
     steps:
@@ -165,8 +165,8 @@ jobs:
         with: { name: out-linux-x86_64, path: linux }
       - name: Sign, merge into one universal file, and check
         run: |
-          curl -sSfL "$RCODESIGN" -o "$RUNNER_TEMP/rcodesign.tgz"
-          echo "$RCODESIGN_SHA256  $RUNNER_TEMP/rcodesign.tgz" | sha256sum -c
+          curl -sSfL "$SIGNER" -o "$RUNNER_TEMP/rcodesign.tgz"
+          echo "$SIGNER_SHA256  $RUNNER_TEMP/rcodesign.tgz" | sha256sum -c
           mkdir "$RUNNER_TEMP/rcodesign" && tar xzf "$RUNNER_TEMP/rcodesign.tgz" -C "$RUNNER_TEMP/rcodesign" --strip-components=1
           chmod +x dist/*
           python3 scripts/macho.py align dist/*

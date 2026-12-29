@@ -5364,26 +5364,27 @@ void gpu_run_backend_arch_d(
     bool heavy_tu = (avg_tok > 120000) || (use_pch && pch->max_pch_syms > 6000) || (num_tus <= 8 && ts.total_tokens > 200000);
     bool single_giant = (num_tus <= 8 && ts.total_tokens > 200000);
     bool wide_heavy = heavy_tu && (num_tus >= 200);
-    const uint32_t MAX_TYPES_TU   = single_giant ? 65536 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192));
-    const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384));
-    const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384));
-    const uint32_t MAX_SYMS_TU    = single_giant ? 65536 : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192));
     // The main memory of a computer is larger than that of a GPU, and nothing is reserved for files that do not exist.
 #if defined(GPUCC_PORTABLE)
     const uint32_t BIG = num_tus <= 8 ? 8 : (num_tus <= 64 ? 4 : 1);
 #else
     const uint32_t BIG = 1;
 #endif
+    const bool roomy = single_giant || BIG == 8;  // a small program can include large headers, such as Vulkan's
+    const uint32_t MAX_TYPES_TU   = roomy ? 65536 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192));
+    const uint32_t MAX_FIELDS_TU  = roomy ? 131072 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384));
+    const uint32_t MAX_PARAMS_TU  = roomy ? 131072 : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384));
+    const uint32_t MAX_SYMS_TU    = roomy ? 65536 : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192));
     const uint32_t MAX_RODATA_TU  = BIG * (single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024)));
     const uint32_t MAX_DATA_TU    = BIG * (single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024)));
     const uint32_t MAX_DRELOC_TU  = BIG * (single_giant ? 65536 : (heavy_tu ? 16384 : 4096));
-    const uint32_t MAX_SYNTH_TU   = single_giant ? (1024 * 1024) : (64 * 1024);
+    const uint32_t MAX_SYNTH_TU   = roomy ? (1024 * 1024) : (64 * 1024);
 #if defined(GPUCC_PORTABLE)
     const uint32_t MAX_ASM_TXT_TU = 1024 * 1024;
 #else
     const uint32_t MAX_ASM_TXT_TU = (compile_flags & CF_KERNEL_MODEL) ? (wide_heavy ? (256 * 1024) : (512 * 1024)) : (16 * 1024);
 #endif
-    const uint32_t MAX_JOBS_TU    = wide_heavy ? 20480 : (heavy_tu ? 28672 : 4096);
+    const uint32_t MAX_JOBS_TU    = wide_heavy ? 20480 : (heavy_tu || roomy ? 28672 : 4096);
 
     TypeRec*      d_all_types   = P.types.ensure<TypeRec>((size_t)num_tus * MAX_TYPES_TU);
     FieldRec*     d_all_fields  = P.fields.ensure<FieldRec>((size_t)num_tus * MAX_FIELDS_TU);
