@@ -100,9 +100,15 @@ static void loops(void) {
     #pragma omp parallel
     {
         #pragma omp for schedule(runtime) nowait
-        for (size_t i = 0; i < N; ++i) hits[i]++;
+        for (size_t i = 0; i < N; ++i) {
+            #pragma omp atomic
+            hits[i]++;
+        }
         #pragma omp for schedule(monotonic: dynamic, 3)
-        for (int *p = hits; p < hits + N; p++) (*p)++;
+        for (int *p = hits; p < hits + N; p++) {
+            #pragma omp atomic update
+            (*p)++;
+        }
     }
     for (i = 0; i < N; i++) s += hits[i]; CHECK(s == 2 * N); clear();
     #pragma omp parallel for

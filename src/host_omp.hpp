@@ -114,7 +114,7 @@ class Lowering {
         Range body;
         std::string var_type() const { return type.empty() ? "__typeof__(" + var + ")" : type; }
     };
-    struct Data { std::string before, after, last, each; };  // see data()
+    struct Data { std::string before, wait, after, last, each; };  // see data()
 
     static constexpr const char* DECLARATIONS =
         "extern int omp_get_thread_num(void), omp_get_num_threads(void); extern void GOMP_barrier(void), GOMP_taskwait(void), "
@@ -328,6 +328,53 @@ class Lowering {
         return std::min(find({i, size()}, ";") + 1, size());
     }
 
+    // Clauses that would be ignored, and jumps into or out of the statement a directive belongs to, which would skip
+    // the code around it
+    void check(const Directive& d, Range s) {
+        static const std::set<std::string> CLAUSES = {
+            "()", "acq_rel", "acquire", "affinity", "aligned", "align", "allocate", "allocator", "at", "bind", "capture", "collapse", "compare", "copyin",
+            "copyprivate", "default", "defaultmap", "depend", "destroy", "detach", "device", "device_type", "dist_schedule", "doacross", "enter", "exclusive",
+            "fail", "filter", "final", "firstprivate", "from", "full", "grainsize", "has_device_addr", "hint", "holds", "if", "in_reduction", "inbranch",
+            "inclusive", "is_device_ptr", "lastprivate", "linear", "link", "map", "match", "mergeable", "message", "nogroup", "nontemporal", "notinbranch",
+            "nowait", "num_tasks", "num_teams", "num_threads", "order", "ordered", "partial", "priority", "private", "proc_bind", "read", "reduction",
+            "relaxed", "safelen", "schedule", "seq_cst", "severity", "shared", "simd", "simdlen", "sizes", "task_reduction", "thread_limit", "threads",
+            "to", "untied", "update", "use_device_addr", "use_device_ptr", "uses_allocators", "weak", "write"};
+        const std::string first = d.names.empty() ? "" : d.names[0];
+        if (first != "declare" && first != "requires" && first != "assumes" && first != "end" && first != "cancel" && first != "cancellation")
+            for (const Clause& c : d.clauses) if (!CLAUSES.count(c.name)) error(d, "unknown clause '" + c.name + "'");
+        if (stands_alone(d) || s.first >= s.second) return;
+        size_t from = s.first;
+        const bool loop = d.is("for") || d.is("simd") || d.is("distribute") || d.is("loop") || d.is("taskloop");
+        if (loop && is(from, "for")) from = behind(from + 1);
+        std::set<std::string> targets, labels;
+        exits(d, from, s.second, false, loop, targets);
+        for (size_t i = from; i < s.second; i++) if (label(i)) labels.insert(std::string(tok(i)));
+        for (const std::string& t : targets) if (!labels.count(t)) error(d, "'goto " + t + "' leaves the statement");
+        if (labels.empty()) return;
+        size_t begin = 0;
+        while (begin < s.first && behind(begin) <= s.first) begin = behind(begin);  // the function around the directive
+        for (size_t i = begin; i < size() && i < behind(begin); i++) {
+            if ((i < s.first || i >= s.second) && is(i, "goto") && labels.count(std::string(tok(i + 1)))) error(d, "'goto " + std::string(tok(i + 1)) + "' jumps into the statement");
+        }
+    }
+    bool label(size_t i) const { return ident(i) && is(i + 1, ":") && i > 0 && (is(i - 1, ";") || is(i - 1, "{") || is(i - 1, "}") || is(i - 1, ":") || is(i - 1, ")")) && !is(i, "default"); }
+    void exits(const Directive& d, size_t i, size_t end, bool may_break, bool may_continue, std::set<std::string>& targets) {
+        while (i < end) {
+            if (directive(i)) { i = behind(i + 1); continue; }
+            const bool repeats = is(i, "for") || is(i, "while") || is(i, "do"), chooses = is(i, "switch");
+            if (repeats || chooses) {
+                const size_t b = is(i, "do") ? i + 1 : behind(i + 1), e = std::min(statement_end(b), end);
+                exits(d, b, e, true, may_continue || repeats, targets);
+                i = std::max(e, i + 1);
+                if (is(i, "while") && is(b - 1, "do")) i = behind(i + 1);
+                continue;
+            }
+            if (is(i, "return") || (is(i, "break") && !may_break) || (is(i, "continue") && !may_continue)) error(d, "'" + std::string(tok(i)) + "' leaves the statement");
+            if (is(i, "goto") && ident(i + 1)) targets.insert(std::string(tok(i + 1)));
+            i++;
+        }
+    }
+
     // Text of the tokens, with the directives in it lowered
     std::string range(size_t from, size_t to) {
         std::string out;
@@ -343,6 +390,7 @@ class Lowering {
             out.append(text_, done, t_[i].at - done);
             const Directive d = parse(i);
             const size_t next = behind(i + 1), end = stands_alone(d) ? next : std::min(statement_end(next), to);
+            check(d, {next, end});
             out += construct(d, {next, end});
             i = end;
             done = i > from ? t_[i - 1].end : done;
@@ -422,6 +470,8 @@ class Lowering {
         for (const Clause& c : d.clauses) if (c.name == "reduction") reduction(d, c, id, copies, shadows, r.after);
         if (!r.after.empty()) r.after = "GOMP_atomic_start(); " + r.after + "GOMP_atomic_end(); ";
         r.before = copies + shadows;
+        // Every thread has to read a variable before the one with the last iteration writes it.
+        for (const std::string& x : first) if (last.count(x)) { r.wait = "GOMP_barrier(); "; break; }
         return r;
     }
 
@@ -496,6 +546,12 @@ class Lowering {
                                   "has_device_addr", "num_teams", "thread_limit", "dist_schedule", "proc_bind", "allocate", "uses_allocators", "aligned", "safelen",
                                   "simdlen", "nontemporal", "bind", "order"});
         if (stands_alone(d0)) return standalone(d0);
+        if (d0.is("target") && d0.get("depend")) {
+            std::string dep;
+            depend(d0, dep);
+            dep += "GOMP_taskwait_depend(__omp_d" + str(last_id_) + "); ";
+            return "{ { " + dep + "} " + construct(without(d0, {}, {"depend"}), s) + " }";
+        }
         if (d.names.empty()) {
             if (d0.is("distribute")) return sequential(d, s);
             if (d0.is("data")) return "{" + range(s.first, s.second) + "}";
@@ -533,7 +589,7 @@ class Lowering {
         if (n == "barrier") return "{ GOMP_barrier(); }";
         if (n == "taskyield") return "{ GOMP_taskyield(); }";
         if (n == "flush") return "{ __gpucc_atomic(2); }";
-        if (n == "taskwait") {
+        if (n == "taskwait" || (n == "target" && d.get("depend"))) {
             std::string dep;
             if (!depend(d, dep)) return "{ GOMP_taskwait(); }";
             return "{ " + dep + "GOMP_taskwait_depend(__omp_d" + str(last_id_) + "); }";
@@ -696,7 +752,7 @@ class Lowering {
         if (kind == "auto") kind = "static";
         if (kind != "static" && kind != "dynamic" && kind != "guided" && kind != "runtime") { error(d, "unknown schedule '" + kind + "'"); return ";"; }
         // The chunk is outside of the scope of the private variables.
-        std::string out = "{ " + limits(v) + "long __omp_c = " + (chunk.empty() ? kind == "static" ? "0" : "1" : chunk) + "; " + (env.last.empty() ? "" : "_Bool __omp_last = 0; ") + env.before;
+        std::string out = "{ " + limits(v) + "long __omp_c = " + (chunk.empty() ? kind == "static" ? "0" : "1" : chunk) + "; " + (env.last.empty() ? "" : "_Bool __omp_last = 0; ") + env.before + env.wait;
         const std::string mark = env.last.empty() ? "" : "if (__omp_e == __omp_n) __omp_last = 1; ";
         if (kind == "static" && !ordered) {
             out += "unsigned long __omp_p = omp_get_num_threads(), __omp_t = omp_get_thread_num(); ";
@@ -746,7 +802,7 @@ class Lowering {
         if (from < end) parts.push_back({from, end});
         const Data env = data(d);
         const std::string n = str((int)parts.size());
-        std::string out = "{ " + std::string(env.last.empty() ? "" : "_Bool __omp_last = 0; ") + env.before + "long __omp_s, __omp_e; if (GOMP_loop_dynamic_start(0, " + n + ", 1, 1, &__omp_s, &__omp_e)) do { ";
+        std::string out = "{ " + std::string(env.last.empty() ? "" : "_Bool __omp_last = 0; ") + env.before + env.wait + "long __omp_s, __omp_e; if (GOMP_loop_dynamic_start(0, " + n + ", 1, 1, &__omp_s, &__omp_e)) do { ";
         for (size_t i = 0; i < parts.size(); i++) {
             out += "if (__omp_s == " + str((int)i) + ") { " + (env.last.empty() || i + 1 < parts.size() ? "" : "__omp_last = 1; ") + body(parts[i]) + "} ";
         }

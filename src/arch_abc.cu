@@ -73,6 +73,9 @@ void gpu_run_backend_arch_c(
     CUDA_CHECK(cudaMalloc(&d_all_data,    (size_t)num_tus * MAX_DATA_TU));
     CUDA_CHECK(cudaMalloc(&d_all_drelocs, (size_t)num_tus * MAX_DRELOC_TU * sizeof(RelocRec)));
     CUDA_CHECK(cudaMalloc(&d_all_synth,   (size_t)num_tus * MAX_SYNTH_TU));
+    CustomSecRec* d_all_csecs; CustomDataItem* d_all_cdata; // sections other than the usual ones
+    CUDA_CHECK(cudaMalloc(&d_all_csecs,   (size_t)num_tus * MAX_CUSTOM_SECS_TU * sizeof(CustomSecRec)));
+    CUDA_CHECK(cudaMalloc(&d_all_cdata,   (size_t)num_tus * MAX_CDATA_ITEMS_TU * sizeof(CustomDataItem)));
     CUDA_CHECK(cudaMalloc(&d_envs,        (size_t)num_tus * sizeof(TuEnv)));
 
     CUDA_CHECK(cudaMemset(d_all_shash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
@@ -93,6 +96,8 @@ void gpu_run_backend_arch_c(
         e.data            = d_all_data    + (size_t)t * MAX_DATA_TU;    e.data_cap        = MAX_DATA_TU;
         e.data_relocs     = d_all_drelocs + (size_t)t * MAX_DRELOC_TU;  e.max_data_relocs = MAX_DRELOC_TU;
         e.synth_names     = d_all_synth   + (size_t)t * MAX_SYNTH_TU;   e.synth_cap       = MAX_SYNTH_TU;
+        e.custom_secs     = d_all_csecs   + (size_t)t * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
+        e.cdata_items     = d_all_cdata   + (size_t)t * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
         e.single_threaded = 1u;
     }
     CUDA_CHECK(cudaMemcpy(d_envs, h_envs.data(), sizeof(TuEnv) * num_tus, cudaMemcpyHostToDevice));
@@ -260,7 +265,7 @@ void gpu_run_backend_arch_c(
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);
     cudaFree(d_all_types); cudaFree(d_all_fields); cudaFree(d_all_params);
     cudaFree(d_all_syms); cudaFree(d_all_shash); cudaFree(d_all_thash);
-    cudaFree(d_all_rodata); cudaFree(d_all_data); cudaFree(d_all_drelocs); cudaFree(d_all_synth);
+    cudaFree(d_all_rodata); cudaFree(d_all_data); cudaFree(d_all_drelocs); cudaFree(d_all_synth); cudaFree(d_all_csecs); cudaFree(d_all_cdata);
     cudaFree(d_envs); cudaFree(d_jobs); cudaFree(d_code_arena); cudaFree(d_reloc_arena);
     cudaFree(d_bumps); cudaFree(d_elf_out); cudaFree(d_elf_szs); cudaFree(d_elf_offs);
     cudaFree(d_sym_map); cudaFree(d_elf_buf);
@@ -448,6 +453,9 @@ static void run_arch_ab_common(
     CUDA_CHECK(cudaMalloc(&d_all_data,    (size_t)num_tus * MAX_DATA_TU));
     CUDA_CHECK(cudaMalloc(&d_all_drelocs, (size_t)num_tus * MAX_DRELOC_TU * sizeof(RelocRec)));
     CUDA_CHECK(cudaMalloc(&d_all_synth,   (size_t)num_tus * MAX_SYNTH_TU));
+    CustomSecRec* d_all_csecs; CustomDataItem* d_all_cdata; // sections other than the usual ones
+    CUDA_CHECK(cudaMalloc(&d_all_csecs,   (size_t)num_tus * MAX_CUSTOM_SECS_TU * sizeof(CustomSecRec)));
+    CUDA_CHECK(cudaMalloc(&d_all_cdata,   (size_t)num_tus * MAX_CDATA_ITEMS_TU * sizeof(CustomDataItem)));
     CUDA_CHECK(cudaMalloc(&d_envs,        (size_t)num_tus * sizeof(TuEnv)));
 
     CUDA_CHECK(cudaMemset(d_all_shash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
@@ -468,6 +476,8 @@ static void run_arch_ab_common(
         e.data            = d_all_data    + (size_t)t * MAX_DATA_TU;    e.data_cap        = MAX_DATA_TU;
         e.data_relocs     = d_all_drelocs + (size_t)t * MAX_DRELOC_TU;  e.max_data_relocs = MAX_DRELOC_TU;
         e.synth_names     = d_all_synth   + (size_t)t * MAX_SYNTH_TU;   e.synth_cap       = MAX_SYNTH_TU;
+        e.custom_secs     = d_all_csecs   + (size_t)t * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
+        e.cdata_items     = d_all_cdata   + (size_t)t * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
         e.single_threaded = 1u;
     }
     CUDA_CHECK(cudaMemcpy(d_envs, h_envs.data(), sizeof(TuEnv) * num_tus, cudaMemcpyHostToDevice));
@@ -573,7 +583,7 @@ static void run_arch_ab_common(
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);
     cudaFree(d_all_types); cudaFree(d_all_fields); cudaFree(d_all_params);
     cudaFree(d_all_syms); cudaFree(d_all_shash); cudaFree(d_all_thash);
-    cudaFree(d_all_rodata); cudaFree(d_all_data); cudaFree(d_all_drelocs); cudaFree(d_all_synth);
+    cudaFree(d_all_rodata); cudaFree(d_all_data); cudaFree(d_all_drelocs); cudaFree(d_all_synth); cudaFree(d_all_csecs); cudaFree(d_all_cdata);
     cudaFree(d_envs); cudaFree(d_raw_jobs); cudaFree(d_code_arena); cudaFree(d_reloc_arena);
     cudaFree(d_bumps); cudaFree(d_elf_out); cudaFree(d_elf_szs); cudaFree(d_elf_offs);
     cudaFree(d_sym_map); cudaFree(d_elf_buf);
