@@ -1,0 +1,73 @@
+# gpucc without CUDA
+
+This directory runs gpucc's kernels on hardware from any vendor. The CUDA dialect in `src/` stays the
+single source: every backend compiles the same kernels, and the original `make` with `nvcc` uses the
+same files.
+
+```bash
+make -j4 -f portable/Makefile            # the whole compiler on any CPU: g++ and OpenMP, nothing else
+make -f portable/Makefile test           # upstream's torture suites
+make -f portable/Makefile mpi            # gpucc-mpi, one gpucc per rank
+make -f portable/Makefile spirv          # lexer kernels as SPIR-V, and an OpenCL program that runs them
+make -f portable/Makefile pcuda ACPP=... # lexer kernels through AdaptiveCpp
+make -f portable/Makefile selfhost       # gpucc compiles its own C sources
+```
+
+## What works
+
+| Backend | Scope | State |
+|---|---|---|
+| CPU, OpenMP | **the whole compiler** | all three torture suites pass; Lua and SQLite behave like builds by gcc |
+| MPI | the whole compiler, files spread over ranks | works; needs a common file system |
+| OpenCL with SPIR-V | 4 of 5 lexer kernels | same results as the CPU backend on Intel HD 4400 and Mesa llvmpipe |
+| SYCL compiler (AdaptiveCpp PCUDA) | the same 4 kernels | same results on its CPU device and, through PTX, on a GeForce GT 735M; not on Intel |
+| CUDA (`nvcc`) | the whole compiler | upstream's build; **not rebuilt or run after the changes here** |
+| Vulkan, OpenGL | nothing | see below |
+
+SQLite 3.50.4, one file of 262,916 lines, on an i7-4500U laptop from 2013 (2 cores, 4 threads): gpucc
+1.6 s, `gcc -O0` 8.3 s. The lexer kernels on the same file, about: CPU 0.41 s, HD 4400 0.44 s, GT 735M
+0.26 s. The two GPU times include scans on the CPU and copies.
+
+The device backends run kernels in test programs. The compiler itself does not send work to them yet.
+
+## How it works
+
+* `include/gpurt.h`, `src/gpurt.cpp`: the CPU runtime. Blocks go to OpenMP threads. Each CUDA thread of
+  a block is a small fiber, and 32 of them form a real warp, because gpucc's kernels depend on warp
+  shuffles and ballots.
+* `include/cuda_runtime.h`, `include/cub/cub.cuh`: the part of CUDA and CUB that gpucc uses.
+* `tools/chevron.c`: turns `kernel<<<grid, block>>>(args)` into plain C++.
+* `include-spirv/`, `tools/spirv.sh`: clang and `llvm-spirv` make one SPIR-V module, checked by `spirv-val`.
+* `include-pcuda/`: what AdaptiveCpp's portable CUDA lacks.
+
+**Lanes run in lockstep order.** Kernels read shared state after a barrier, and lane 0 then changes it.
+On a GPU, all lanes have read it by then. So the CPU runtime lets lane 0 run last. If lanes of a warp
+meet at different operations, the program stops and names the kernel.
+
+Settings: `GPURT_WORKERS=n` sets the number of threads, `GPURT_TRACE=1` prints the time of each kernel.
+
+## What limits the GPU backends
+
+* **Recursion.** SPIR-V forbids it, for OpenCL and for Vulkan. A kernel that reaches a recursive function
+  has to be rewritten with its own stack first. Upstream reserves 48 KB of stack per thread for its parsers.
+* **Warp operations.** Many kernels need shuffles and ballots over exactly 32 lanes. OpenCL drivers may
+  offer sub-groups of another size, or none.
+* **Pointers inside structures.** Most kernels receive structures full of device pointers. OpenCL needs
+  shared virtual memory for that, Vulkan needs buffer device addresses. OpenGL has neither.
+* **Doubles.** `k_lex_classify_tokens` parses floating-point literals with them. Some GPUs have none.
+
+## Self-compilation
+
+gpucc compiles C. Its own source is C++17 with templates, so it cannot compile itself today. What it can
+compile is its C part: `chevron.c`, `gpucc_client.c` and `gpucc_mpi.c`. `make selfhost` checks that the `chevron` built
+by gpucc handles all of gpucc's sources exactly like the one built by the system compiler.
+
+Two ways lead to the full goal:
+
+1. **Through generated C.** Translate the C++ to C with an LLVM-to-C translator and compile that with
+   gpucc. This tests gpucc hard and needs no rewrite, but the generated C is not readable source, and
+   the C++ library stays a dependency.
+2. **Move the source to C,** one part at a time, starting with the runtime and the host code. Every part
+   that has moved is compiled by gpucc from then on.
+
+A C++ front end inside gpucc would be a third way, and by far the longest.

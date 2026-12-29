@@ -1,12 +1,12 @@
 # Builds gpucc without CUDA: any CPU, OpenMP, no GPU toolchain.
-#   make -f portable/Makefile            -> build/portable/gpucc
+#   make -f portable/Makefile            -> build-portable/gpucc
 #   make -f portable/Makefile test       -> upstream's torture suites
 CXX      ?= g++
 CC       ?= cc
 OPT      ?= -O2
 B        := build-portable
 GEN      := $(B)/gen
-WARN     := -Wall -Wno-unknown-pragmas -Wno-unused
+WARN     := -Wall -Wno-unknown-pragmas -Wno-unused -Wno-sign-compare
 CXXFLAGS := -std=c++17 $(OPT) -g1 -fopenmp -fno-strict-aliasing -ftls-model=local-exec $(WARN)
 ifeq ($(shell uname -m),x86_64)
 CXXFLAGS += -mavx2 -mbmi -mpopcnt -mlzcnt
@@ -71,4 +71,29 @@ $(B)/lex: portable/tests/lex.cu $(HDRS) $(B)/gpurt.o $(RT)
 	$(B)/chevron $< $(GEN)/lex.cpp
 	$(CXX) $(CXXFLAGS) $(INC) $(GEN)/lex.cpp $(B)/gpurt.o -o $@
 pcuda: $(B)/lex $(B)/lex-pcuda
-.PHONY: pcuda
+
+# ---- MPI: one gpucc per rank
+MPICC ?= mpicc
+$(B)/gpucc-mpi: portable/src/gpucc_mpi.c | $(GEN)
+	$(MPICC) -std=gnu99 -O2 -Wall -Wextra $< -o $@
+mpi: $(B)/gpucc $(B)/gpucc-mpi
+
+# ---- SPIR-V: kernels for any OpenCL device that takes it
+spirv: $(B)/lexer.spv $(B)/lexer_fp64.spv $(B)/lex $(B)/lex_cl
+$(B)/%.spv: portable/kernels/%.cu portable/tools/spirv.sh $(wildcard src/*.cuh portable/include-spirv/*.h) | $(GEN)
+	portable/tools/spirv.sh $< $@
+$(B)/lex_cl: portable/tests/lex_cl.c | $(GEN)
+	$(CC) -std=gnu99 -O2 -Wall -Wextra $< -lOpenCL -o $@
+
+# ---- Self-compilation, as far as gpucc's language goes: its own C sources.
+# The lowering tool built by gpucc must treat all of gpucc's sources exactly like the one built by $(CC).
+SELF := $(B)/self
+selfhost: $(B)/gpucc $(B)/chevron
+	@mkdir -p $(SELF)
+	$(B)/gpucc portable/tools/chevron.c -o $(SELF)/chevron 2>$(SELF)/chevron.log
+	$(B)/gpucc src/gpucc_client.c -o $(SELF)/gpucc-client 2>$(SELF)/client.log
+	@n=0; for f in src/*.cu src/*.cuh src/*.hpp; do \
+	  $(B)/chevron $$f $(SELF)/a.txt && $(SELF)/chevron $$f $(SELF)/b.txt && cmp $(SELF)/a.txt $(SELF)/b.txt || exit 1; \
+	  n=$$((n+1)); done; echo "selfhost: chevron built by gpucc lowers all $$n sources identically"
+
+.PHONY: pcuda mpi spirv selfhost
