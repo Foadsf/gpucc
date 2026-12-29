@@ -255,6 +255,7 @@ struct TuEnv {
     uint8_t         pack_align;     // active #pragma pack(N) alignment cap (0 = natural)
     uint8_t         pack_sp;        // #pragma pack(push/pop) stack depth
     uint8_t         pack_stk[8];
+    uint32_t        decl_full;      // 1: a struct has too many members, 2: a function has too many parameters
 };
 
 // ============================================================

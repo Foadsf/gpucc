@@ -13,10 +13,9 @@
 #include <mutex>
 #include <condition_variable>
 #include <functional>
-#include <fcntl.h>
+#include "host_os.hpp"
 #include <dirent.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <time.h>
 #include <algorithm>
 #include <thread>
 #include <atomic>
@@ -331,7 +330,7 @@ struct DaemonVfsSnapshot {
                 if (::stat(tf.path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
                     st.st_dev != tf.st_dev || st.st_ino != tf.st_ino ||
                     st.st_size != tf.st_size ||
-                    st.st_mtim.tv_sec != tf.mtime_sec || st.st_mtim.tv_nsec != tf.mtime_nsec) {
+                    host_os::mtime_sec(st) != tf.mtime_sec || host_os::mtime_nsec(st) != tf.mtime_nsec) {
                     ok.store(false, std::memory_order_relaxed);
                 }
             } else {
@@ -342,7 +341,7 @@ struct DaemonVfsSnapshot {
                     ok.store(false, std::memory_order_relaxed);
                     return;
                 }
-                if (ex && (st.st_mtim.tv_sec != td.mtime_sec || st.st_mtim.tv_nsec != td.mtime_nsec)) {
+                if (ex && (host_os::mtime_sec(st) != td.mtime_sec || host_os::mtime_nsec(st) != td.mtime_nsec)) {
                     ok.store(false, std::memory_order_relaxed);
                 }
             }
@@ -403,8 +402,8 @@ struct HostVfsBuilder {
         struct stat st{};
         if (::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
             info.exists = true;
-            info.mtime_sec = st.st_mtim.tv_sec;
-            info.mtime_nsec = st.st_mtim.tv_nsec;
+            info.mtime_sec = host_os::mtime_sec(st);
+            info.mtime_nsec = host_os::mtime_nsec(st);
         }
         {
             std::lock_guard<std::mutex> lk(sh.mtx);
@@ -483,9 +482,41 @@ struct HostVfsBuilder {
         return p.substr(0, pos);
     }
 
+    static bool dir_exists(const std::string& d) {
+        struct stat st{};
+        return ::stat(d.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    }
+
+    // C library headers for x86-64 Linux: from --sysroot, from this machine if it is one, from a cross
+    // toolchain, or the ones inside the executable.
+    static std::vector<std::string> system_inc_dirs(const std::string& sysroot) {
+        std::string root = sysroot;
+        while (!root.empty() && root.back() == '/') root.pop_back();
+        std::vector<std::string> dirs;
+        if (!root.empty() || GPUCC_HOST_IS_TARGET) {
+            for (const char* d : {"/usr/include/x86_64-linux-gnu", "/usr/include"})
+                if (dir_exists(root + d)) dirs.push_back(root + d);
+        }
+        struct stat st{};
+        for (const std::string& d : dirs) if (::stat((d + "/stdio.h").c_str(), &st) == 0) return dirs;
+        if (root.empty()) {
+            if (!GPUCC_HOST_IS_TARGET && ::stat("/usr/x86_64-linux-gnu/include/stdio.h", &st) == 0) return {"/usr/x86_64-linux-gnu/include"};
+            if (embedded::find("libc/stdio.h")) return {std::string(embedded::ROOT) + "/libc"};
+        }
+        return dirs;
+    }
+
+    static bool is_abs(const std::string& p) {
+        if (!p.empty() && p[0] == '/') return true;
+#if defined(_WIN32)
+        if (p.size() > 2 && p[1] == ':' && p[2] == '/') return true;
+#endif
+        return embedded::is_path(p);
+    }
+
     std::string make_abs(const std::string& p) const {
-        if (!p.empty() && p[0] == '/') return p;
-        if (cached_cwd.empty()) return fs::absolute(p).string();
+        if (is_abs(p)) return p;
+        if (cached_cwd.empty()) return fs::absolute(p).generic_string();
         std::string r;
         r.reserve(cached_cwd.size() + 1 + p.size());
         r.append(cached_cwd);
@@ -785,7 +816,7 @@ struct HostVfsBuilder {
                 if (sr == 0 && S_ISREG(st.st_mode) &&
                     st.st_dev == cf->st_dev && st.st_ino == cf->st_ino &&
                     st.st_size == cf->st_size &&
-                    st.st_mtim.tv_sec == cf->mtime_sec && st.st_mtim.tv_nsec == cf->mtime_nsec)
+                    host_os::mtime_sec(st) == cf->mtime_sec && host_os::mtime_nsec(st) == cf->mtime_nsec)
                 {
                     if (!detect_guard || cf->guard_checked) {
                         rf.cached = std::move(cf);
@@ -808,8 +839,11 @@ struct HostVfsBuilder {
             }
         }
 
-        int fd = (dir_fd >= 0 && rel_name) ? ::openat(dir_fd, rel_name, O_RDONLY) : ::open(np.c_str(), O_RDONLY);
-        if (fd < 0) {
+        const gpucc_embedded_file* emb = embedded::find_path(np);
+        if (!emb && embedded::is_path(np)) return rf;
+        int fd = emb ? -1 : (dir_fd >= 0 && rel_name) ? ::openat(dir_fd, rel_name, O_RDONLY | O_CLOEXEC)
+                                                      : ::open(np.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0 && !emb) {
             if (daemon_cache) {
                 DirStatInfo dsi = get_dir_stat(dirname_of(np));
                 DaemonMissingEntry me{dsi.mtime_sec, dsi.mtime_nsec, !dsi.exists};
@@ -818,18 +852,19 @@ struct HostVfsBuilder {
             return rf;
         }
         struct stat st{};
-        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { ::close(fd); return rf; }
-        size_t sz = (size_t)st.st_size;
+        if (!emb && (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) { ::close(fd); return rf; }
+        size_t sz = emb ? emb->size : (size_t)st.st_size;
 
         RawByteVec buf;
         buf.alloc_uninit(sz + 2);
         size_t rd = 0;
+        if (emb) { memcpy(buf.data(), emb->data, sz); rd = sz; }
         while (rd < sz) {
             ssize_t n = ::read(fd, buf.data() + rd, sz - rd);
             if (n <= 0) break;
             rd += (size_t)n;
         }
-        ::close(fd);
+        if (!emb) ::close(fd);
         buf.sz = rd + 2;
         buf.data()[rd] = '\n';
         buf.data()[rd + 1] = '\0';
@@ -848,8 +883,8 @@ struct HostVfsBuilder {
             cf->st_dev = st.st_dev;
             cf->st_ino = st.st_ino;
             cf->st_size = st.st_size;
-            cf->mtime_sec = st.st_mtim.tv_sec;
-            cf->mtime_nsec = st.st_mtim.tv_nsec;
+            cf->mtime_sec = host_os::mtime_sec(st);
+            cf->mtime_nsec = host_os::mtime_nsec(st);
             cf->data = std::move(buf);
             cf->rd_len = (uint32_t)rd;
             cf->g_hash = g_hash;
@@ -1594,7 +1629,12 @@ struct HostVfsBuilder {
             while ((de = ::readdir(d)) != nullptr) {
                 const char* nm = de->d_name;
                 if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
-                unsigned char dt = de->d_type;
+#if defined(_WIN32)
+                constexpr unsigned char DT_UNKNOWN = 0, DT_DIR = 4, DT_REG = 8, DT_LNK = 10;
+                const unsigned char dt = DT_UNKNOWN;  // Windows does not say: ask for each file
+#else
+                const unsigned char dt = de->d_type;
+#endif
                 if (dt == DT_DIR) {
                     stack.push_back(cur + "/" + nm);
                 } else if (dt == DT_REG || dt == DT_UNKNOWN || dt == DT_LNK) {
@@ -1635,8 +1675,8 @@ struct HostVfsBuilder {
                     std::lock_guard<std::mutex> lk(daemon_cache->dir_mtx);
                     auto it = daemon_cache->preload_dirs.find(d);
                     if (it != daemon_cache->preload_dirs.end() &&
-                        it->second.mtime_sec == st.st_mtim.tv_sec &&
-                        it->second.mtime_nsec == st.st_mtim.tv_nsec) {
+                        it->second.mtime_sec == host_os::mtime_sec(st) &&
+                        it->second.mtime_nsec == host_os::mtime_nsec(st)) {
                         ok_dir[idx] = !it->second.too_large;
                         if (ok_dir[idx]) per_dir[idx] = it->second.files;
                         return;
@@ -1649,8 +1689,8 @@ struct HostVfsBuilder {
                 {
                     std::lock_guard<std::mutex> lk(daemon_cache->dir_mtx);
                     DaemonDirPreload dp;
-                    dp.mtime_sec = st.st_mtim.tv_sec;
-                    dp.mtime_nsec = st.st_mtim.tv_nsec;
+                    dp.mtime_sec = host_os::mtime_sec(st);
+                    dp.mtime_nsec = host_os::mtime_nsec(st);
                     dp.too_large = !under;
                     if (under) dp.files = found;
                     daemon_cache->preload_dirs[d] = std::move(dp);
@@ -1691,7 +1731,8 @@ struct HostVfsBuilder {
         bool is_c11 = false,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
-        DaemonVfsCache* dcache = nullptr)
+        DaemonVfsCache* dcache = nullptr,
+        const std::string& sysroot = "")
     {
         daemon_cache = dcache;
         close_inc_dir_fds();
@@ -1699,16 +1740,13 @@ struct HostVfsBuilder {
         payloads.clear();
 
         char cwdbuf[4096];
-        if (::getcwd(cwdbuf, sizeof(cwdbuf))) cached_cwd = cwdbuf;
+        if (::getcwd(cwdbuf, sizeof(cwdbuf))) cached_cwd = fs::path(cwdbuf).generic_string();
         else cached_cwd.clear();
 
         inc_dirs.clear();
         for (auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
         inc_dirs.push_back(norm_path(builtin_inc_dir));
-        if (!nostdinc) {
-            inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
-            inc_dirs.push_back("/usr/include");
-        }
+        if (!nostdinc) for (const std::string& d : system_inc_dirs(sysroot)) inc_dirs.push_back(d);
         inc_dir_fds.resize(inc_dirs.size(), -1);
         for (size_t k = 0; k < inc_dirs.size(); k++) {
             inc_dir_fds[k] = ::open(inc_dirs[k].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1777,10 +1815,20 @@ struct HostVfsBuilder {
             "#define __UINT16_TYPE__ unsigned short\n"
             "#define __UINT32_TYPE__ unsigned int\n"
             "#define __UINT64_TYPE__ unsigned long\n"
-            "#define __DATE__ \"Dec 26 2026\"\n"
-            "#define __TIME__ \"00:00:00\"\n"
             "#define _Pragma(x)\n"
             "#define static_assert _Static_assert\n";
+        {
+            // SOURCE_DATE_EPOCH: https://reproducible-builds.org/specs/source-date-epoch/
+            const char* epoch = getenv("SOURCE_DATE_EPOCH");
+            time_t now = (epoch && epoch[0]) ? (time_t)strtoll(epoch, nullptr, 10) : time(nullptr);
+            const struct tm* t = (epoch && epoch[0]) ? gmtime(&now) : localtime(&now);
+            static const char* const MONTHS[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+            char line[96];
+            if (t) snprintf(line, sizeof(line), "#define __DATE__ \"%s %2d %d\"\n#define __TIME__ \"%02d:%02d:%02d\"\n",
+                            MONTHS[t->tm_mon], t->tm_mday, t->tm_year + 1900, t->tm_hour, t->tm_min, t->tm_sec);
+            else snprintf(line, sizeof(line), "#define __DATE__ \"??? ?? ????\"\n#define __TIME__ \"??:??:??\"\n");
+            pd += line;
+        }
         if (compile_flags & CF_UNSIGNED_CHAR) {
             pd += "#define __CHAR_UNSIGNED__ 1\n";
         }
@@ -1996,7 +2044,7 @@ struct HostVfsBuilder {
             uint64_t w = (uint64_t)len;
             if (ptr && len > 0) {
                 auto has = [&](const char* needle, size_t nlen) -> bool {
-                    return ::memmem(ptr, len, needle, nlen) != nullptr;
+                    return std::string_view(ptr, len).find(std::string_view(needle, nlen)) != std::string_view::npos;
                 };
                 if (has("STATIC_CALL", 11) || has("PCI_FIXUP", 9) || has("console_initcall", 16) ||
                     has("SYSCALL_DEFINE", 14) || has("asm(\"", 5) || has("asm (\"", 6) ||

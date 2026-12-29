@@ -1,14 +1,9 @@
-/* gpucc-opencl.so: the lexer kernels of gpucc on any OpenCL 2.1+ device that takes SPIR-V.
- * The module (portable/kernels/lexer.cu) is part of this file; LEXER_SPV names it at build time. */
-#define CL_TARGET_OPENCL_VERSION 210
-#include <CL/cl.h>
+/* The lexer kernels of gpucc on any OpenCL 2.1+ device that takes SPIR-V. The module comes from
+ * portable/kernels/lexer.cu and is embedded in the executable; the OpenCL library is loaded on demand. */
+#include "cl_dyn.h"
 #include <stdio.h>
 #include <string.h>
 #include "lex_device.h"
-
-__asm__(".section .rodata\n.balign 8\nlexer_spv:\n.incbin \"" LEXER_SPV "\"\nlexer_spv_end:\n.byte 0\n.previous\n");
-extern const char lexer_spv[] __attribute__((visibility("hidden")));
-extern const char lexer_spv_end[] __attribute__((visibility("hidden")));
 
 #define SRC_PAD 64u
 enum { REDUCE, STARTS, COUNT, EMIT, KERNELS };
@@ -86,29 +81,29 @@ static int do_reduce(const char *src, uint32_t n, uint64_t *trans, uint32_t chun
     cur_chunks = chunks;
     return reserve(&b_src, (size_t)n + SRC_PAD) || put(&b_src, src, n) ||
            failed("clEnqueueWriteBuffer", clEnqueueWriteBuffer(q, b_src.mem, CL_TRUE, n, SRC_PAD, zero, 0, NULL, NULL)) ||
-           reserve(&b_trans, 8ul * chunks) || launch(REDUCE, args, 1, 0) || get(&b_trans, trans, 8ul * chunks) || finish();
+           reserve(&b_trans, (size_t)8 * chunks) || launch(REDUCE, args, 1, 0) || get(&b_trans, trans, (size_t)8 * chunks) || finish();
 }
 
 static int do_starts(const uint64_t *prefix, uint32_t *starts)
 {
     struct buffer *const args[] = { &b_prefix, &b_starts };
-    return put(&b_prefix, prefix, 8ul * cur_chunks) || reserve(&b_starts, 4ul * cur_chunks) ||
-           launch(STARTS, args, 2, 0) || get(&b_starts, starts, 4ul * cur_chunks) || finish();
+    return put(&b_prefix, prefix, (size_t)8 * cur_chunks) || reserve(&b_starts, (size_t)4 * cur_chunks) ||
+           launch(STARTS, args, 2, 0) || get(&b_starts, starts, (size_t)4 * cur_chunks) || finish();
 }
 
 static int do_count(uint32_t *counts)
 {
     struct buffer *const args[] = { &b_starts, &b_counts };
-    return reserve(&b_counts, 4ul * cur_chunks) || launch(COUNT, args, 2, 0) || get(&b_counts, counts, 4ul * cur_chunks) || finish();
+    return reserve(&b_counts, (size_t)4 * cur_chunks) || launch(COUNT, args, 2, 0) || get(&b_counts, counts, (size_t)4 * cur_chunks) || finish();
 }
 
 static int do_emit(const uint32_t *offsets, uint32_t tokens, uint8_t *kind, uint32_t *off, uint32_t *len, uint16_t *flags)
 {
     struct buffer *const args[] = { &b_starts, &b_offsets, &b_kind, &b_off, &b_len, &b_flags };
-    return put(&b_offsets, offsets, 4ul * (cur_chunks + 1ul)) || reserve(&b_kind, tokens) || reserve(&b_off, 4ul * tokens) ||
-           reserve(&b_len, 4ul * tokens) || reserve(&b_flags, 2ul * tokens) || launch(EMIT, args, 2, 4) ||
-           get(&b_kind, kind, tokens) || get(&b_off, off, 4ul * tokens) || get(&b_len, len, 4ul * tokens) ||
-           get(&b_flags, flags, 2ul * tokens) || finish();
+    return put(&b_offsets, offsets, (size_t)4 * ((size_t)cur_chunks + 1)) || reserve(&b_kind, tokens) || reserve(&b_off, (size_t)4 * tokens) ||
+           reserve(&b_len, (size_t)4 * tokens) || reserve(&b_flags, (size_t)2 * tokens) || launch(EMIT, args, 2, 4) ||
+           get(&b_kind, kind, tokens) || get(&b_off, off, (size_t)4 * tokens) || get(&b_len, len, (size_t)4 * tokens) ||
+           get(&b_flags, flags, (size_t)2 * tokens) || finish();
 }
 
 static void do_release(void)
@@ -144,12 +139,13 @@ static int find_device(cl_device_type type, const char *want)
     return 0;
 }
 
-__attribute__((visibility("default")))
-const struct gpucc_lex_device *gpucc_lex_device_open(const char *want, const char **why)
+const struct gpucc_lex_device *gpucc_lex_device_open(const char *want, const void *spirv, size_t spirv_size, const char **why)
 {
     cl_program prog;
     cl_int err;
     int k;
+    *why = cl_load();
+    if (*why) return NULL;
     *why = message;
     if (!find_device(CL_DEVICE_TYPE_GPU, want) && !find_device(CL_DEVICE_TYPE_ALL, want)) {
         snprintf(message, sizeof message, "no OpenCL device%s%s that takes SPIR-V", *want ? " named " : "", want);
@@ -159,7 +155,7 @@ const struct gpucc_lex_device *gpucc_lex_device_open(const char *want, const cha
     if (failed("clCreateContext", err)) return NULL;
     q = clCreateCommandQueueWithProperties(ctx, dev, NULL, &err);
     if (failed("clCreateCommandQueueWithProperties", err)) return NULL;
-    prog = clCreateProgramWithIL(ctx, lexer_spv, (size_t)(lexer_spv_end - lexer_spv), &err);
+    prog = clCreateProgramWithIL(ctx, spirv, spirv_size, &err);
     if (failed("clCreateProgramWithIL", err)) return NULL;
     err = clBuildProgram(prog, 1, &dev, "", NULL, NULL);
     if (err) {

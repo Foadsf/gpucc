@@ -90,12 +90,22 @@ private:
         const uint32_t me = gpurt::tls.cur->index, n = gpurt::tls.blk.n;
         s[me] = static_cast<uint64_t>(in);
         gpurt::block_barrier();
-        T acc = 0;
-        for (uint32_t i = 0; i < me; i++) acc = static_cast<T>(acc + static_cast<T>(s[i]));
-        ex = acc;
-        inc = static_cast<T>(acc + in);
-        for (uint32_t i = me; i < n; i++) acc = static_cast<T>(acc + static_cast<T>(s[i]));
-        total = acc;
+        // The first thread to get here computes the prefix sums of all threads, in place.
+        gpurt::Block& b = gpurt::tls.blk;
+        if (!b.scanned || b.scan_gen != b.gen) {
+            T acc = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                const T v = static_cast<T>(s[i]);
+                s[i] = static_cast<uint64_t>(acc);
+                acc = static_cast<T>(acc + v);
+            }
+            b.scan_total = static_cast<uint64_t>(acc);
+            b.scan_gen = b.gen;
+            b.scanned = true;
+        }
+        ex = static_cast<T>(s[me]);
+        inc = static_cast<T>(ex + in);
+        total = static_cast<T>(b.scan_total);
         gpurt::block_barrier();
     }
 };

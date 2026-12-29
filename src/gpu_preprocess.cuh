@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "host_diag.hpp"
 #include <cub/cub.cuh>
 #include <vector>
 #include <algorithm>
@@ -58,7 +59,8 @@ enum DirKind : uint8_t {
     DIR_PRAGMA_ONCE  = 13,
     DIR_ELIF_0       = 14,
     DIR_ELIF_1       = 15,
-    DIR_PRAGMA_PACK  = 16
+    DIR_PRAGMA_PACK  = 16,
+    DIR_ERROR        = 17
 };
 
 enum GapFlags : uint8_t {
@@ -302,7 +304,7 @@ struct PpTuState {
     uint32_t*   bloom;       // [PP_BLOOM_WORDS] = 16 KB per TU
     uint32_t*   pragma_once;
     uint32_t    epoch;
-    int32_t     err_code;
+    int32_t     err_code;    // 0, -11: macro table full, > 0: index + 1 of an #error or of an #include without a file
 };
 
 // ftlc-style Per-Header Pass-1 Macro-Batch Replay Log (16B uint4 actions, persists across waves!)
@@ -6151,6 +6153,8 @@ __global__ void k_vfs_predecode_dirs(
         if (cln - k >= 4 && dev_streq_cstr(cl + k, 4, "once")) d.kind = DIR_PRAGMA_ONCE;
         else if (cln - k >= 4 && dev_streq_cstr(cl + k, 4, "pack") &&
                  (cln - k == 4 || !is_ident_cont_ch((unsigned char)cl[k + 4]))) d.kind = DIR_PRAGMA_PACK;
+    } else if (kw_l == 5 && dev_streq_cstr(data + kw_s, 5, "error")) {
+        d.kind = DIR_ERROR;
     }
 }
 
@@ -6848,7 +6852,7 @@ __global__ void k_vfs_link_if_and_guards(
 
     for (uint32_t i = ds; i < de; i++) {
         uint8_t k = d_dirs[i].kind;
-        if (k < DIR_IFDEF || k == DIR_PRAGMA_ONCE || k == DIR_PRAGMA_PACK) continue; // Skip #define/#undef/#include/#pragma (~80% of dirs!)
+        if (k < DIR_IFDEF || k == DIR_PRAGMA_ONCE || k == DIR_PRAGMA_PACK || k == DIR_ERROR) continue; // Skip #define/#undef/#include/#pragma (~80% of dirs!)
         d_dirs[i].alt_dir_idx   = de;
         d_dirs[i].endif_dir_idx = de;
         if (k == DIR_IF || k == DIR_IF_0 || k == DIR_IF_1 || k == DIR_IFDEF || k == DIR_IFNDEF) {
@@ -7510,6 +7514,9 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 if (d_file_pure_guard[target]) st.pragma_once[word] |= bit; // promote pure guard to 1-bit!
                 if (rec_ok && inc_sp - 1 == rec_sp) rec_child_inc = true;
                 push_file(target);
+            } else {
+                if (st.err_code == 0) st.err_code = (int32_t)cur_did + 1;
+                rec_ok = false; // never replay a header that has an error
             }
             if (d_p1_prof) t_inc += clock64() - ti0;
             continue;
@@ -7518,6 +7525,11 @@ __device__ __noinline__ void run_pp_skeleton_one(
             uint32_t word = (uint32_t)fr.file_id >> 5;
             uint32_t bit  = 1u << ((uint32_t)fr.file_id & 31);
             st.pragma_once[word] |= bit;
+            continue;
+        }
+        if (dk == DIR_ERROR) {
+            if (st.err_code == 0) st.err_code = (int32_t)cur_did + 1;
+            rec_ok = false;
             continue;
         }
         if (dk == DIR_PRAGMA_PACK) {
@@ -9465,6 +9477,9 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 }
                             }
                             push_file_scalar(target, pre_p1_hit);
+                        } else {
+                            if (lst.err_code == 0) lst.err_code = (int32_t)cur_did + 1;
+                            rec_ok = false; // never replay a header that has an error
                         }
                         if (d_p1_prof) t_inc += clock64() - ti0;
                         continue;
@@ -9472,6 +9487,11 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     if (dk == DIR_PRAGMA_ONCE) {
                         uint32_t word = (uint32_t)fr.file_id >> 5;
                         lst.pragma_once[word] |= (1u << ((uint32_t)fr.file_id & 31));
+                        continue;
+                    }
+                    if (dk == DIR_ERROR) {
+                        if (lst.err_code == 0) lst.err_code = (int32_t)cur_did + 1;
+                        rec_ok = false;
                         continue;
                     }
                     if (dk == DIR_PRAGMA_PACK) {
@@ -12080,6 +12100,48 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
 // ============================================================
 // Main Entry Point: run_gpu_preprocessor
 // ============================================================
+// Prints the first #error, missing include file or macro table overflow of each file.
+inline void pp_report_errors(const GpuVfs& vfs, const PpTuState* d_states, const TuDesc* d_tus, uint32_t num_tus,
+                             const VfsDirEntry* d_dirs, uint32_t total_dirs) {
+    std::vector<PpTuState> states(num_tus);
+    CUDA_CHECK(cudaMemcpy(states.data(), d_states, sizeof(PpTuState) * num_tus, cudaMemcpyDeviceToHost));
+    std::vector<VfsFileEntry> files;
+    std::string paths;
+    for (uint32_t t = 0; t < num_tus; t++) {
+        int32_t code = states[t].err_code;
+        if (code == 0) continue;
+        if (files.empty()) {
+            files.resize(vfs.num_files);
+            paths.resize(vfs.paths_size);
+            CUDA_CHECK(cudaMemcpy(files.data(), vfs.d_files, sizeof(VfsFileEntry) * vfs.num_files, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(&paths[0], vfs.d_paths, vfs.paths_size, cudaMemcpyDeviceToHost));
+        }
+        if (code < 0 || (uint32_t)code > total_dirs) {
+            TuDesc td{};
+            CUDA_CHECK(cudaMemcpy(&td, d_tus + t, sizeof(td), cudaMemcpyDeviceToHost));
+            const VfsFileEntry& f = files[td.vfs_file_id];
+            host_diag::error(paths.substr(f.path_off, f.path_len), "too many macros");
+            continue;
+        }
+        VfsDirEntry dir{};
+        CUDA_CHECK(cudaMemcpy(&dir, d_dirs + (code - 1), sizeof(dir), cudaMemcpyDeviceToHost));
+        for (const VfsFileEntry& f : files) {
+            if (dir.global_start < f.data_off || dir.global_start >= f.data_off + f.data_len) continue;
+            std::string text(f.data_len, '\0');
+            CUDA_CHECK(cudaMemcpy(&text[0], vfs.d_data + f.data_off, f.data_len, cudaMemcpyDeviceToHost));
+            size_t at = dir.global_start - f.data_off;
+            size_t end = text.find('\n', at);
+            if (end == std::string::npos) end = text.size();
+            size_t line = 1 + (size_t)std::count(text.begin(), text.begin() + (ptrdiff_t)at, '\n');
+            size_t hash = text.find('#', at);
+            std::string what = (hash < end) ? text.substr(hash, end - hash) : "";
+            host_diag::error(paths.substr(f.path_off, f.path_len) + ":" + std::to_string(line),
+                             dir.kind == DIR_ERROR ? what : "file not found: " + what);
+            break;
+        }
+    }
+}
+
 inline void run_gpu_preprocessor(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
@@ -12232,6 +12294,7 @@ inline void run_gpu_preprocessor(
             d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
             d_p1_prof, p1h, once_words, iffb, d_fb_tus);
     }
+    pp_report_errors(vfs, d_states, d_tus, num_tus, (const VfsDirEntry*)C.dirs.ptr, C.total_dirs);
     if (save_as_pchs && num_tus > 0) {
         // Persist post-skeleton PCH macro & pragma_once states in VRAM for all subsequent waves!
         uint16_t*   dp_hash   = C.pch_hash.ensure<uint16_t>((size_t)num_tus * hash_cap_per_tu);

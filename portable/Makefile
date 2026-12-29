@@ -1,30 +1,46 @@
-# Builds gpucc without CUDA: any CPU, OpenMP, no GPU toolchain.
+# Builds gpucc without CUDA: any CPU, no GPU toolchain. One executable without companions.
 #   make -f portable/Makefile            -> build-portable/gpucc
 #   make -f portable/Makefile test       -> upstream's torture suites
 CXX      ?= g++
 CC       ?= cc
 OPT      ?= -O2
+# CPU: flags for the instruction set, e.g. CPU=-march=native. The default runs on every processor of its kind.
+CPU      ?=
 B        := build-portable
 GEN      := $(B)/gen
+EXE      ?=
 WARN     := -Wall -Wno-unknown-pragmas -Wno-unused -Wno-sign-compare
-CXXFLAGS := -std=c++17 $(OPT) -g1 -fopenmp -fno-strict-aliasing -ftls-model=local-exec $(WARN)
-ifeq ($(shell uname -m),x86_64)
-CXXFLAGS += -mavx2 -mbmi -mpopcnt -mlzcnt
-endif
+CXXFLAGS := -std=c++17 $(OPT) $(CPU) -g1 -fno-strict-aliasing -fsigned-char -ffp-contract=off $(TLS) $(WARN) $(EXTRA)
+LDFLAGS  ?= -pthread
 INC      := -Iportable/include -I$(GEN)
+# HOSTCC builds the two tools that run during the build.
+HOSTCC   ?= $(CC)
+# MUSL: installed musl headers for x86_64, to embed for machines that have no C library headers for the target.
+MUSL     ?=
 
 HDRS := $(patsubst src/%,$(GEN)/%,$(wildcard src/*.cuh src/*.hpp))
 UNITS := frontend arch_abc arch_d main
-OBJS := $(UNITS:%=$(B)/%.o) $(B)/gpurt.o
-RT   := portable/include/gpurt.h portable/include/cuda_runtime.h portable/include/cub/cub.cuh portable/include/lex_offload.h portable/include/lex_device.h
+OBJS := $(UNITS:%=$(B)/%.o) $(B)/gpurt.o $(B)/lex_opencl.o $(B)/embedded.o
+RT   := portable/include/gpurt.h portable/include/cuda_runtime.h portable/include/cub/cub.cuh portable/include/lex_offload.h portable/include/lex_device.h src/host_os.hpp
+EMBED := $(foreach f,$(wildcard include/*.h),$(f)=$(f)) lexer.spv=portable/spirv/lexer.spv \
+         $(if $(MUSL),$(foreach f,$(shell find $(MUSL) -name '*.h'),$(f:$(MUSL)/%=libc/%)=$(f)))
 
-all: $(B)/gpucc $(B)/gpucc-client
+.DELETE_ON_ERROR:
+all: $(B)/gpucc$(EXE)
 
 $(GEN):
 	mkdir -p $@
 
 $(B)/chevron: portable/tools/chevron.c | $(GEN)
-	$(CC) -std=c99 -O2 -Wall -Wextra $< -o $@
+	$(HOSTCC) -std=c99 -O2 -Wall -Wextra $< -o $@
+$(B)/embed: portable/tools/embed.c | $(GEN)
+	$(HOSTCC) -std=c99 -O2 -Wall -Wextra $< -o $@
+$(B)/embedded.c: $(B)/embed $(wildcard include/*.h) portable/spirv/lexer.spv
+	$(B)/embed $@ $(EMBED)
+$(B)/embedded.o: $(B)/embedded.c
+	$(CC) $(EXTRA) -c $< -o $@
+$(B)/lex_opencl.o: portable/src/lex_opencl.c portable/include/lex_device.h portable/include/cl_dyn.h | $(GEN)
+	$(CC) -std=gnu99 -O2 -Wall $(EXTRA) -Iportable/include -c $< -o $@
 
 $(GEN)/%.cuh: src/%.cuh $(B)/chevron
 	$(B)/chevron $< $@
@@ -36,10 +52,10 @@ $(GEN)/%.cpp: src/%.cu $(B)/chevron
 $(B)/gpurt.o: portable/src/gpurt.cpp $(RT) | $(GEN)
 	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
 $(UNITS:%=$(B)/%.o): $(B)/%.o: $(GEN)/%.cpp $(HDRS) $(RT)
-	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -DGPUCC_EMBEDDED $(INC) -c $< -o $@
 
-$(B)/gpucc: $(OBJS)
-	$(CXX) $(CXXFLAGS) $(OBJS) -o $@ -pthread
+$(B)/gpucc$(EXE): $(OBJS)
+	$(CXX) $(CXXFLAGS) $(OBJS) -o $@ $(LDFLAGS)
 
 $(B)/gpucc-client: src/gpucc_client.c | $(GEN)
 	$(CC) -O2 -Wall -Wextra $< -o $@
@@ -69,7 +85,7 @@ $(B)/lex-pcuda: portable/tests/lex.cu $(PGEN)/common.cuh $(PGEN)/gpu_lexer.cuh $
 	$(ACPP) $(PFLAGS) -Iportable/include-pcuda -I$(PGEN) -x c++ $< -o $@
 $(B)/lex: portable/tests/lex.cu $(HDRS) $(B)/gpurt.o $(RT)
 	$(B)/chevron $< $(GEN)/lex.cpp
-	$(CXX) $(CXXFLAGS) $(INC) $(GEN)/lex.cpp $(B)/gpurt.o -o $@
+	$(CXX) $(CXXFLAGS) $(INC) $(GEN)/lex.cpp $(B)/gpurt.o -o $@ $(LDFLAGS)
 pcuda: $(B)/lex $(B)/lex-pcuda
 
 # ---- MPI: one gpucc per rank
@@ -85,13 +101,9 @@ $(B)/%.spv: portable/kernels/%.cu portable/tools/spirv.sh $(wildcard src/*.cuh p
 $(B)/lex_cl: portable/tests/lex_cl.c | $(GEN)
 	$(CC) -std=gnu99 -O2 -Wall -Wextra $< -lOpenCL -o $@
 
-# ---- OpenCL: the plugin that gpucc loads if GPUCC_OPENCL is set
-opencl: $(B)/gpucc $(B)/gpucc-opencl.so
-$(B)/gpucc-opencl.so: portable/src/lex_opencl.c portable/include/lex_device.h $(B)/lexer.spv
-	$(CC) -std=gnu99 -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden -Iportable/include -DLEXER_SPV='"$(B)/lexer.spv"' $< -lOpenCL -o $@
-
+# ---- OpenCL
 # With one worker gpucc's output is reproducible, so the object files must be identical.
-opencl-test: opencl
+opencl-test: all
 	@for f in portable/tools/chevron.c src/gpucc_client.c tests/c99_torture.c; do \
 	  GPURT_WORKERS=1 GPUCC_OPENCL=0 $(B)/gpucc -c $$f -o $(B)/lex_cpu.o 2>/dev/null || exit 1; \
 	  GPURT_WORKERS=1 GPUCC_OPENCL="$${GPUCC_OPENCL:-1}" $(B)/gpucc -c $$f -o $(B)/lex_dev.o 2>$(B)/lex_dev.log || exit 1; \
@@ -109,4 +121,4 @@ selfhost: $(B)/gpucc $(B)/chevron
 	  $(B)/chevron $$f $(SELF)/a.txt && $(SELF)/chevron $$f $(SELF)/b.txt && cmp $(SELF)/a.txt $(SELF)/b.txt || exit 1; \
 	  n=$$((n+1)); done; echo "selfhost: chevron built by gpucc lowers all $$n sources identically"
 
-.PHONY: pcuda mpi spirv opencl opencl-test selfhost
+.PHONY: pcuda mpi spirv opencl-test selfhost

@@ -1,4 +1,5 @@
 #include "compiler_api.hpp"
+#include "host_diag.hpp"
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
 #include "gpu_decl_pass.cuh"
@@ -11,6 +12,8 @@
 #include "host_elf_merge.hpp"
 #include <cub/cub.cuh>
 #include <chrono>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <unordered_set>
 
@@ -3457,7 +3460,7 @@ __global__ void k_par_stitch(
                 if (fi < PAR_MAX_FUNCS) d_fallback_jids[fi] = jid;
             }
         } else {
-            bool all_ok = true;
+            bool all_ok = (d_jobs[jid].error_code == 0); // the full compilation reports the error
             uint32_t cur_pos = pd.hole_ir_pos;
             int32_t max_fr = pd.skel_frame_used;
             int32_t def_pos = -1;
@@ -3642,9 +3645,11 @@ __global__ void k_par_stitch(
             return UINT32_MAX;
         };
 
+        bool lost_goto = false;
         for (uint32_t g = 0; g < pd.skel_num_gotos; g++) {
             uint32_t tgt = find_lbl(pd.skel_gotos[g]);
-            if (tgt != UINT32_MAX) dst[shift_skel(pd.skel_gotos[g].jmp_disp_at)].imm = tgt;
+            if (tgt == UINT32_MAX) lost_goto = true;
+            else dst[shift_skel(pd.skel_gotos[g].jmp_disp_at)].imm = tgt;
         }
         for (uint32_t c = 0; c < pd.num_chunks; c++) {
             if (s_chunk_drop[c]) continue;
@@ -3652,12 +3657,13 @@ __global__ void k_par_stitch(
             uint32_t cbase = s_chunk_base[c];
             for (uint32_t g = 0; g < cr.num_gotos; g++) {
                 uint32_t tgt = find_lbl(cr.gotos[g]);
-                if (tgt != UINT32_MAX) dst[cbase + cr.gotos[g].jmp_disp_at].imm = tgt;
+                if (tgt == UINT32_MAX) lost_goto = true;
+                else dst[cbase + cr.gotos[g].jmp_disp_at].imm = tgt;
             }
         }
 
         d_meta[jid] = {s_final_ir_off, s_final_len, 0, 0};
-        d_jobs[jid].error_code = 0;
+        d_jobs[jid].error_code = lost_goto ? (int32_t)FE_NO_LABEL : 0;
     }
 }
 
@@ -5213,6 +5219,123 @@ void gpu_release_multi_pch(GpuPchContext& p) {
     p.num_pchs = 0;
 }
 
+// First brace without a partner in each file.
+__global__ void k_find_open_brace(
+    const uint8_t* __restrict__ d_kind, const uint32_t* __restrict__ d_match, const TuDesc* __restrict__ d_tus,
+    uint32_t* __restrict__ d_first)
+{
+    const TuDesc& tu = d_tus[blockIdx.x];
+    for (uint32_t i = threadIdx.x; i < tu.tok_count; i += blockDim.x) {
+        uint32_t t = tu.tok_start + i;
+        if ((d_kind[t] == TK_LBRACE || d_kind[t] == TK_RBRACE) && d_match[t] == UINT32_MAX) {
+            atomicMin(d_first + blockIdx.x, t);
+            break;
+        }
+    }
+}
+
+// Reports what the parser could not compile, with the source line where it is known. Returns false after an error.
+static bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const TuDesc* d_tus,
+                          const TuEnv* d_envs, const FuncJob* d_jobs, uint32_t num_tus, uint32_t total_funcs)
+{
+    std::vector<TuDesc>  tus(num_tus);
+    std::vector<TuEnv>   envs(num_tus);
+    std::vector<FuncJob> jobs(total_funcs);
+    std::vector<uint32_t> brace(num_tus, UINT32_MAX);
+    CUDA_CHECK(cudaMemcpy(tus.data(), d_tus, sizeof(TuDesc) * num_tus, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(envs.data(), d_envs, sizeof(TuEnv) * num_tus, cudaMemcpyDeviceToHost));
+    if (total_funcs) CUDA_CHECK(cudaMemcpy(jobs.data(), d_jobs, sizeof(FuncJob) * total_funcs, cudaMemcpyDeviceToHost));
+    uint32_t* d_brace = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_brace, sizeof(uint32_t) * num_tus));
+    CUDA_CHECK(cudaMemset(d_brace, 0xFF, sizeof(uint32_t) * num_tus));
+    k_find_open_brace<<<num_tus, 256>>>(ts.d_kind, ts.d_match, d_tus, d_brace);
+    CUDA_CHECK(cudaMemcpy(brace.data(), d_brace, sizeof(uint32_t) * num_tus, cudaMemcpyDeviceToHost));
+    cudaFree(d_brace);
+
+    uint32_t before = host_diag::count();
+    std::vector<std::string> pp(num_tus), original(num_tus);
+    auto load = [&](uint32_t t) {
+        if (!pp[t].empty() || tus[t].pp_len == 0) return;
+        pp[t].resize(tus[t].pp_len);
+        CUDA_CHECK(cudaMemcpy(&pp[t][0], ts.d_src + tus[t].pp_off, tus[t].pp_len, cudaMemcpyDeviceToHost));
+        std::ifstream in(host_diag::files()[t], std::ios::binary);
+        original[t].assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    // Reports at a token of the file, or for the file as a whole if `tok` is UINT32_MAX.
+    auto report = [&](uint32_t t, uint32_t tok, const std::string& func, const std::string& msg) {
+        std::string where = host_diag::files()[t];
+        load(t);
+        size_t at = SIZE_MAX;
+        if (tok != UINT32_MAX) {
+            uint32_t off = 0;
+            CUDA_CHECK(cudaMemcpy(&off, ts.d_off + tok, sizeof(off), cudaMemcpyDeviceToHost));
+            at = (size_t)off - tus[t].pp_off;
+            if (at < pp[t].size()) {
+                size_t b = pp[t].rfind('\n', at), e = pp[t].find('\n', at);
+                b = (at == 0 || b == std::string::npos) ? 0 : b + 1;
+                if (e == std::string::npos) e = pp[t].size();
+                if (b <= e) {
+                    size_t from = func.empty() ? 0 : original[t].find(func + "(");
+                    size_t line = host_diag::find_line(original[t], std::string_view(pp[t]).substr(b, e - b),
+                                                       from == std::string::npos ? 0 : from);
+                    if (line) where += ":" + std::to_string(line);
+                }
+            }
+        }
+        host_diag::error(where, (func.empty() ? "" : "in function '" + func + "': ") + msg);
+        if (at != SIZE_MAX) host_diag::show_line(pp[t].data(), pp[t].size(), at);
+    };
+
+    for (uint32_t t = 0; t < num_tus; t++) {
+        if (brace[t] != UINT32_MAX) report(t, brace[t], "", "brace without a partner");
+        const TuEnv& e = envs[t];
+        auto full = [&](const char* what, uint32_t used, uint32_t cap) {
+            if (used > cap) report(t, UINT32_MAX, "", std::string("too many ") + what + " (" + std::to_string(used) + ", the limit is " + std::to_string(cap) + ")");
+        };
+        if (e.decl_full & 1u) report(t, UINT32_MAX, "", "a struct has too many members");
+        if (e.decl_full & 2u) report(t, UINT32_MAX, "", "a function has too many parameters");
+        full("types", e.num_types, e.max_types);
+        full("struct members", e.num_fields, e.max_fields);
+        full("parameters", e.num_params, e.max_params);
+        full("declarations", e.num_syms, e.max_syms);
+        full("bytes of constants", e.rodata_size, e.rodata_cap);
+        full("bytes of initialized data", e.data_size, e.data_cap);
+        full("addresses in initialized data", e.num_data_relocs, e.max_data_relocs);
+        full("bytes of static names", e.synth_used, e.synth_cap);
+        full("sections", e.num_custom_secs, e.max_custom_secs);
+        full("objects in named sections", e.num_cdata_items, e.max_cdata_items);
+        full("bytes of asm", e.asm_text_used, e.asm_text_cap);
+    }
+    for (const FuncJob& j : jobs) {
+        if (j.error_code == 0) continue;
+        if (host_diag::count() - before >= 20) break;
+        SymRec sym{};
+        CUDA_CHECK(cudaMemcpy(&sym, envs[j.tu_id].syms + j.sym_id, sizeof(sym), cudaMemcpyDeviceToHost));
+        std::string name(sym.name_len, '\0');
+        const char* names = (sym.name_off & 0x80000000u) ? envs[j.tu_id].synth_names
+                          : (sym.name_off & 0x40000000u) ? pch_ts.d_src : ts.d_src;
+        if (names && !name.empty()) CUDA_CHECK(cudaMemcpy(&name[0], names + (sym.name_off & 0x3FFFFFFFu), name.size(), cudaMemcpyDeviceToHost));
+        if (j.error_code < 0) {
+            report(j.tu_id, UINT32_MAX, name, "the function is too large");
+            continue;
+        }
+        uint32_t at = (uint32_t)j.error_code >> 8;
+        bool in_pch = (j.func_flags & 256u) != 0;
+        std::string msg = host_diag::text((uint32_t)j.error_code & 0xFFu);
+        uint32_t tok = (at && !in_pch) ? j.body_start + at - 1u : UINT32_MAX;
+        if (tok != UINT32_MAX && ((uint32_t)j.error_code & 0xFFu) <= FE_NO_MEMBER) {
+            uint32_t off = 0, len = 0;
+            CUDA_CHECK(cudaMemcpy(&off, ts.d_off + tok, sizeof(off), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(&len, ts.d_len + tok, sizeof(len), cudaMemcpyDeviceToHost));
+            std::string id(std::min(len, 200u), '\0');
+            if (!id.empty()) CUDA_CHECK(cudaMemcpy(&id[0], ts.d_src + off, id.size(), cudaMemcpyDeviceToHost));
+            msg += " '" + id + "'";
+        }
+        report(j.tu_id, tok, name, msg);
+    }
+    return host_diag::count() == before;
+}
+
 void gpu_run_backend_arch_d(
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
@@ -6193,6 +6316,8 @@ void gpu_run_backend_arch_d(
         fflush(stderr);
     }
 
+    if (!report_errors(ts, pch_ts, d_tus, d_envs, d_jobs, num_tus, total_funcs)) return;
+
     // ========================================================
     // Kernel D2: 32-Lane Warp-Cooperative Peephole + SMEM RegAlloc!
     // ========================================================
@@ -6545,8 +6670,8 @@ void gpu_run_backend_arch_d(
                     return true;
                 }
                 int fd = (sink.dir_fd >= 0 && t < sink.rel_names.size())
-                             ? ::openat(sink.dir_fd, sink.rel_names[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)
-                             : ::open(sink.paths[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                             ? ::openat(sink.dir_fd, sink.rel_names[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)
+                             : ::open(sink.paths[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
                 if (fd < 0) return false;
                 size_t done = 0;
                 while (done < sz) {

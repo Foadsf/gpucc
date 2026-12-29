@@ -1,0 +1,178 @@
+name: build
+
+# One self-contained executable per system and processor. All are cross-built on Linux with zig, tested on the
+# system they are made for, and must produce the same object files. A tag v* publishes them.
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  MUSL: musl-1.2.5
+  MUSL_SHA256: a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
+
+jobs:
+  executable:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64,          target: x86_64-linux-musl,         extra: '-DGPUCC_STATIC', link: '-static -Wl,-z,stack-size=8388608' }
+          - { name: linux-aarch64,         target: aarch64-linux-musl,        extra: '-DGPUCC_STATIC', link: '-static -Wl,-z,stack-size=8388608' }
+          - { name: linux-riscv64,         target: riscv64-linux-musl,        extra: '-DGPUCC_STATIC', link: '-static -Wl,-z,stack-size=8388608' }
+          - { name: linux-ppc64le,         target: powerpc64le-linux-musl,    extra: '-DGPUCC_STATIC', link: '-static -Wl,-z,stack-size=8388608' }
+          - { name: linux-x86_64-opencl,   target: x86_64-linux-gnu.2.28 }
+          - { name: linux-aarch64-opencl,  target: aarch64-linux-gnu.2.28 }
+          - { name: windows-x86_64,        target: x86_64-windows-gnu,        exe: .exe, link: '-Wl,--stack,16777216' }
+          - { name: windows-aarch64,       target: aarch64-windows-gnu,       exe: .exe, link: '-Wl,--stack,16777216' }
+          - { name: macos-x86_64,          target: x86_64-macos.11.0 }
+          - { name: macos-aarch64,         target: aarch64-macos.11.0 }
+          - { name: freebsd-x86_64,        target: x86_64-freebsd.14.0 }
+    steps:
+      - uses: actions/checkout@v7
+      - run: pip install --user --break-system-packages ziglang==0.15.1
+      - name: C library headers for the target of gpucc
+        run: |
+          curl -sSfL "https://musl.libc.org/releases/$MUSL.tar.gz" -o "$RUNNER_TEMP/musl.tar.gz"
+          echo "$MUSL_SHA256  $RUNNER_TEMP/musl.tar.gz" | sha256sum -c
+          tar xf "$RUNNER_TEMP/musl.tar.gz" -C "$RUNNER_TEMP"
+          make -s -C "$RUNNER_TEMP/$MUSL" install-headers ARCH=x86_64 prefix="$RUNNER_TEMP/libc"
+      - name: Build
+        run: |
+          make -j4 -f portable/Makefile HOSTCC=cc MUSL="$RUNNER_TEMP/libc/include" EXE=${{ matrix.exe }} \
+            CC="python3 -m ziglang cc -target ${{ matrix.target }}" CXX="python3 -m ziglang c++ -target ${{ matrix.target }}" \
+            EXTRA="${{ matrix.extra }}" LDFLAGS="-pthread -s ${{ matrix.link }}"
+          mkdir dist && cp build-portable/gpucc${{ matrix.exe }} dist/gpucc-${{ matrix.name }}${{ matrix.exe }}
+          file dist/*; ls -l dist
+      - uses: actions/upload-artifact@v7
+        with: { name: 'bin-${{ matrix.name }}', path: dist/* }
+
+  linux:
+    needs: executable
+    if: ${{ !cancelled() }}
+    name: test linux-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86_64,         os: ubuntu-24.04,     image: 'alpine:3.21',     platform: linux/amd64 }
+          - { name: aarch64,        os: ubuntu-24.04-arm, image: 'alpine:3.21',     platform: linux/arm64 }
+          - { name: x86_64-opencl,  os: ubuntu-24.04,     image: 'debian:10-slim',  platform: linux/amd64 }
+          - { name: aarch64-opencl, os: ubuntu-24.04-arm, image: 'debian:10-slim',  platform: linux/arm64 }
+          - { name: riscv64,        os: ubuntu-24.04,     image: 'alpine:3.21',     platform: linux/riscv64 }
+          - { name: ppc64le,        os: ubuntu-24.04,     image: 'alpine:3.21',     platform: linux/ppc64le }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: 'bin-linux-${{ matrix.name }}', path: dist }
+      - if: matrix.name == 'riscv64' || matrix.name == 'ppc64le'
+        uses: docker/setup-qemu-action@v4
+      - name: Test with nothing else installed
+        run: |
+          chmod +x dist/*
+          docker run --rm --platform ${{ matrix.platform }} -v "$PWD:/w" -w /w ${{ matrix.image }} sh scripts/smoke.sh dist/gpucc-linux-${{ matrix.name }} out
+      - uses: actions/upload-artifact@v7
+        with: { name: 'out-linux-${{ matrix.name }}', path: out }
+
+  desktop:
+    needs: executable
+    if: ${{ !cancelled() }}
+    name: test ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x86_64,  os: windows-2025,   exe: .exe }
+          - { name: windows-aarch64, os: windows-11-arm, exe: .exe }
+          - { name: macos-aarch64,   os: macos-15 }
+          - { name: macos-x86_64,    os: macos-15-intel }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: 'bin-${{ matrix.name }}', path: dist }
+      - shell: bash
+        run: chmod +x dist/* && sh scripts/smoke.sh dist/gpucc-${{ matrix.name }}${{ matrix.exe }} out
+      - uses: actions/upload-artifact@v7
+        with: { name: 'out-${{ matrix.name }}', path: out }
+
+  freebsd:
+    needs: executable
+    if: ${{ !cancelled() }}
+    name: test freebsd-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: bin-freebsd-x86_64, path: dist }
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.4'
+          usesh: true
+          run: chmod +x dist/* && sh scripts/smoke.sh dist/gpucc-freebsd-x86_64 out
+      - uses: actions/upload-artifact@v7
+        with: { name: out-freebsd-x86_64, path: out }
+
+  same-output:
+    needs: [linux, desktop, freebsd]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { pattern: out-*, path: outputs }
+      - run: |
+          sudo apt-get install -qy musl-tools > /dev/null
+          sh scripts/compare.sh outputs/out-linux-x86_64 $(ls -d outputs/* | grep -v 'linux-x86_64$')
+
+  native:
+    name: tests with gcc and glibc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: make -j4 -f portable/Makefile
+      - run: make -f portable/Makefile test
+      - run: make -f portable/Makefile selfhost
+
+  publish:
+    needs: [executable, linux, desktop, freebsd, same-output, native]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { pattern: bin-*, path: dist, merge-multiple: true }
+      - name: Licences of what is inside the executables
+        run: |
+          pip install --user --break-system-packages ziglang==0.15.1
+          lib=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "lib"))')
+          for f in LICENSE "$lib/libc/musl/COPYRIGHT" "$lib/libcxx/LICENSE.TXT" "$lib/libc/mingw/COPYING"; do
+            printf '\n======== %s\n\n' "${f#"$lib/"}"; cat "$f"
+          done > dist/THIRD-PARTY-LICENSES.txt
+      - run: cd dist && sha256sum * | tee /tmp/SHA256SUMS && mv /tmp/SHA256SUMS .
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "gpucc $GITHUB_REF_NAME" --notes-file docs/release-notes.md --verify-tag

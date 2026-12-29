@@ -10,14 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <unistd.h>
-#include <fcntl.h>
-#include <spawn.h>
-#include <sys/wait.h>
+#include "host_os.hpp"
 #include <thread>
 #include <atomic>
 
-extern char** environ;
 
 // ============================================================
 // Hybrid Host GAS `.s` Serializer + Fast posix_spawn `/usr/bin/as` Driver
@@ -751,62 +747,34 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
 
 // Fast posix_spawn + pipe stdin + /dev/shm tmpfs driver (eliminates CUDA UVA fork() & /tmp .s I/O!)
 static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid, std::vector<uint8_t>& out_obj) {
-    static std::atomic<uint32_t> seq_gen{0};
-    uint32_t seq = seq_gen.fetch_add(1);
-    pid_t pid = getpid();
+    (void)uid;
     bool keep_s = (getenv("GPUCC_KEEP_ASM") != nullptr);
 
-    char opath[128];
-    snprintf(opath, sizeof(opath), "/dev/shm/gpucc_as_%d_%u_%u.o", (int)pid, uid, seq);
-
+    std::string opath, spath;
     if (keep_s) {
-        char spath[128];
-        snprintf(spath, sizeof(spath), "/tmp/gpucc_as_%d_%u_%u.s", (int)pid, uid, seq);
-        FILE* fp = fopen(spath, "wb");
-        if (fp) { fwrite(asm_src.data(), 1, asm_src.size(), fp); fclose(fp); }
+        int sfd = host_os::make_temp_file(host_os::temp_root().c_str(), ".s", spath);
+        FILE* fp = (sfd >= 0) ? fdopen(sfd, "wb") : nullptr;
+        if (fp) {
+            fwrite(asm_src.data(), 1, asm_src.size(), fp);
+            fclose(fp);
+            fprintf(stderr, "gpucc: kept %s\n", spath.c_str());
+        }
     }
+    int ofd = host_os::make_temp_file("/dev/shm", ".o", opath);
+    if (ofd < 0) ofd = host_os::make_temp_file(host_os::temp_root().c_str(), ".o", opath);
+    if (ofd < 0) return false;
+    close(ofd);
 
-    int pfd[2];
-    if (pipe2(pfd, O_CLOEXEC) != 0) return false;
-
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, pfd[0], STDIN_FILENO);
-    posix_spawn_file_actions_addclose(&fa, pfd[0]);
-    posix_spawn_file_actions_addclose(&fa, pfd[1]);
-
-    char* argv[] = { (char*)"as", (char*)"--64", (char*)"-o", opath, (char*)"--", nullptr };
-    pid_t cpid = -1;
-    int rc = posix_spawn(&cpid, "/usr/bin/as", &fa, nullptr, argv, environ);
-    posix_spawn_file_actions_destroy(&fa);
-    close(pfd[0]);
-
-    if (rc != 0) {
-        close(pfd[1]);
+    int status = host_os::run_first(host_os::assemblers(), {"--64", "-o", opath, "--"}, &asm_src);
+    if (status != 0) {
+        if (status < 0) fprintf(stderr, "gpucc: this file needs an assembler for x86-64 Linux, and none was found; GPUCC_AS names one\n");
+        else fprintf(stderr, "gpucc: the assembler failed (GPUCC_KEEP_ASM=1 keeps its input)\n");
+        unlink(opath.c_str());
         return false;
     }
 
-    // Stream `.s` directly to `as` stdin (avoids deadlock for any size!)
-    const char* ptr = asm_src.data();
-    size_t rem = asm_src.size();
-    while (rem > 0) {
-        ssize_t nw = write(pfd[1], ptr, rem);
-        if (nw <= 0) break;
-        ptr += nw; rem -= (size_t)nw;
-    }
-    close(pfd[1]);
-
-    int status = 0;
-    waitpid(cpid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fprintf(stderr, "gpucc: /usr/bin/as failed (status=%d) on uid=%u (set GPUCC_KEEP_ASM=1 to inspect)\n",
-                WEXITSTATUS(status), uid);
-        unlink(opath);
-        return false;
-    }
-
-    int fd = open(opath, O_RDONLY);
-    if (fd < 0) { unlink(opath); return false; }
+    int fd = open(opath.c_str(), O_RDONLY);
+    if (fd < 0) { unlink(opath.c_str()); return false; }
     off_t sz = lseek(fd, 0, SEEK_END);
     lseek(fd, 0, SEEK_SET);
     out_obj.resize((size_t)(sz > 0 ? sz : 0));
@@ -818,7 +786,7 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     }
     out_obj.resize(got);
     close(fd);
-    unlink(opath);
+    unlink(opath.c_str());
     return true;
 }
 

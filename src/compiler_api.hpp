@@ -3,9 +3,7 @@
 #include <vector>
 #include <string>
 #include <functional>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/uio.h>
+#include "host_os.hpp"
 
 // Modular compilation unit API so each GPU architecture builds independently in ~15s!
 
@@ -24,7 +22,7 @@ inline bool write_gnu_ar_archive(
     const std::vector<size_t>& sizes,
     bool append = false)
 {
-    int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
+    int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC);
     int fd = ::open(path.c_str(), flags, 0644);
     if (fd < 0) {
         fprintf(stderr, "gpucc: failed to open archive %s\n", path.c_str());

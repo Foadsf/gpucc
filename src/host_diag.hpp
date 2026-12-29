@@ -1,0 +1,77 @@
+#pragma once
+// Error messages for the user. The kernels only record a code and a position; the host turns them into text here.
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "common.cuh"
+
+namespace host_diag {
+
+// Errors reported since the driver last reset the counter. No object file is written when it is not zero.
+inline std::atomic<uint32_t>& count() {
+    static std::atomic<uint32_t> n{0};
+    return n;
+}
+
+// Paths of the files being compiled, by TuDesc::tu_id.
+inline std::vector<std::string>& files() {
+    static std::vector<std::string> v;
+    return v;
+}
+
+inline void error(const std::string& where, const std::string& msg) {
+    count()++;
+    fprintf(stderr, "%s%serror: %s\n", where.empty() ? "gpucc" : where.c_str(), ": ", msg.c_str());
+}
+
+// The source line around `at`, without indentation and shortened, with a caret line below it.
+inline void show_line(const char* src, size_t len, size_t at) {
+    if (at >= len) return;
+    size_t b = at, e = at;
+    while (b > 0 && src[b - 1] != '\n') b--;
+    while (e < len && src[e] != '\n' && src[e] != '\0') e++;
+    while (b < at && (src[b] == ' ' || src[b] == '\t')) b++;
+    size_t skip = (at - b > 60) ? at - b - 60 : 0;
+    std::string line(src + b + skip, std::min<size_t>(e - b - skip, 110));
+    std::string mark;
+    for (size_t i = 0; i < at - b - skip; i++) mark += (line[i] == '\t') ? '\t' : ' ';
+    fprintf(stderr, "    %s\n    %s^\n", line.c_str(), mark.c_str());
+}
+
+// Finds a line of preprocessed text in the original file, at or after `from`. Returns 0 if a macro changed the line.
+inline size_t find_line(const std::string& file, std::string_view line, size_t from) {
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) line.remove_suffix(1);
+    if (line.size() < 2) return 0;
+    size_t at = file.find(line, from);
+    if (at == std::string::npos) at = file.find(line);
+    if (at == std::string::npos) return 0;
+    return 1 + (size_t)std::count(file.begin(), file.begin() + (ptrdiff_t)at, '\n');
+}
+
+inline const char* text(uint32_t code) {
+    switch (code) {
+        case FE_UNDECLARED:  return "undeclared identifier";
+        case FE_NO_MEMBER:   return "no such member";
+        case FE_SEMI:        return "expected ';'";
+        case FE_SYNTAX:      return "syntax error";
+        case FE_NO_LABEL:    return "goto to a label that does not exist";
+        case FE_STRAY_JUMP:  return "'break' outside a loop or switch";
+        case FE_MANY_LOCALS: return "too many local variables or typedefs";
+        case FE_MANY_JUMPS:  return "too many break, continue, goto or return statements";
+        case FE_MANY_LABELS: return "too many labels";
+        case FE_MANY_CASES:  return "too many case values";
+        case FE_MANY_ARGS:   return "too many arguments or parameters";
+        case FE_DEEP:        return "statements or expressions are nested too deeply";
+        case FE_ASM:         return "too many asm operands";
+        case FE_MANY_FIELDS: return "too many struct members";
+        default:             return "cannot compile this function";
+    }
+}
+
+}  // namespace host_diag

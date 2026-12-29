@@ -1,17 +1,15 @@
 // Chooses where the lexer kernels run. GPUCC_OPENCL=1 takes the first OpenCL GPU that accepts SPIR-V,
-// GPUCC_OPENCL=<part of a device name> a specific device; unset or 0 means CPU. The device code is in
-// gpucc-opencl.so next to the executable, so gpucc itself neither links nor needs OpenCL.
+// GPUCC_OPENCL=<part of a device name> a specific device; unset or 0 means CPU. The device code is
+// embedded in the executable and the OpenCL library is loaded on demand (portable/src/lex_opencl.c).
 // Each function returns false if the CPU has to do the stage. After a failure the device is not used again.
 #pragma once
 #include <chrono>
-#include <dlfcn.h>
-#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
-#include <unistd.h>
 #include "lex_device.h"
+#include "host_os.hpp"
 
 namespace lex_offload {
 static const gpucc_lex_device* g_dev = nullptr;
@@ -20,19 +18,13 @@ static inline const gpucc_lex_device* find_device() {
     const char* want = getenv("GPUCC_OPENCL");
     if (!want || !*want || !strcmp(want, "0")) return nullptr;
     if (!strcmp(want, "1")) want = "";
-    char exe[PATH_MAX];
-    const ssize_t len = readlink("/proc/self/exe", exe, sizeof exe);
-    std::string path(exe, len > 0 ? (size_t)len : 0);
-    path = path.substr(0, path.rfind('/') + 1) + "gpucc-opencl.so";
     const char* why = nullptr;
     const gpucc_lex_device* dev = nullptr;
-    if (void* lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL)) {
-        auto open = (gpucc_lex_device_open_fn)dlsym(lib, GPUCC_LEX_DEVICE_OPEN);
-        if (open) dev = open(want, &why);
-        else why = "not a gpucc plugin";
-    } else {
-        why = dlerror();
-    }
+#if defined(GPUCC_EMBEDDED)
+    if (const gpucc_embedded_file* spv = embedded::find("lexer.spv")) dev = gpucc_lex_device_open(want, spv->data, spv->size, &why);
+    else
+#endif
+        why = "this gpucc was built without device code";
     if (!dev) fprintf(stderr, "gpucc: warning: GPUCC_OPENCL: %s; the lexer runs on the CPU\n", why ? why : "unknown error");
     return dev;
 }

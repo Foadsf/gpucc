@@ -75,6 +75,25 @@ struct PreDeclItem {
     uint32_t extra; // tag_tok when is_typedef && has_tag
 };
 
+// Members per struct and parameters per function while they are parsed. More than that is reported as an error.
+#if defined(GPUCC_PORTABLE)
+static constexpr uint32_t DECL_FIELD_STACK  = 65536;
+static constexpr uint32_t DECL_PARAM_STACK  = 4096;
+static constexpr uint32_t DECL_FIELDS_TOP   = 16384;  // depth 0 and 1
+static constexpr uint32_t DECL_FIELDS_INNER = 4096;   // depth 2 and 3
+static constexpr uint32_t DECL_FIELDS_DEEP  = 1024;
+static constexpr uint32_t DECL_PARAMS       = 256;
+static constexpr uint32_t DECL_LOCAL_PARAMS = 256;
+#else
+static constexpr uint32_t DECL_FIELD_STACK  = 2048;
+static constexpr uint32_t DECL_PARAM_STACK  = 256;
+static constexpr uint32_t DECL_FIELDS_TOP   = 256;
+static constexpr uint32_t DECL_FIELDS_INNER = 128;
+static constexpr uint32_t DECL_FIELDS_DEEP  = 64;
+static constexpr uint32_t DECL_PARAMS       = 32;
+static constexpr uint32_t DECL_LOCAL_PARAMS = 24;
+#endif
+
 struct DeclScratchHdr {
     uint32_t           field_sp;
     uint32_t           param_sp;
@@ -103,8 +122,8 @@ struct DeclScratch {
     uint32_t           max_deferred_structs;
     uint32_t           cur_tu_id;
     uint32_t           is_hdr_only;
-    FieldRec           field_stack[2048];
-    FuncParamRec       param_stack[256];
+    FieldRec           field_stack[DECL_FIELD_STACK];
+    FuncParamRec       param_stack[DECL_PARAM_STACK];
 
     __device__ __forceinline__ void init(
         DeferredFuncDecl* def = nullptr,
@@ -114,9 +133,9 @@ struct DeclScratch {
         field_sp             = 0;
         param_sp             = 0;
         pbuf                 = param_stack;
-        param_cap            = 256;
+        param_cap            = DECL_PARAM_STACK;
         fbuf                 = field_stack;
-        field_cap            = 2048;
+        field_cap            = DECL_FIELD_STACK;
         deferred_arr         = def;
         deferred_structs     = dstr;
         deferred_struct_cnt  = dstr_cnt;
@@ -728,10 +747,10 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
                         if (dsh->deferred_arr) {
                             uint32_t didx = (uint32_t)env.syms[sid].val;
                             const DeferredFuncDecl& df = dsh->deferred_arr[didx];
-                            FuncParamRec local_fp[24];
+                            FuncParamRec local_fp[DECL_LOCAL_PARAMS];
                             DeclScratchHdr fdsh{};
                             fdsh.pbuf         = dsh->pbuf ? dsh->pbuf : local_fp;
-                            fdsh.param_cap    = dsh->pbuf ? dsh->param_cap : 24u;
+                            fdsh.param_cap    = dsh->pbuf ? dsh->param_cap : DECL_LOCAL_PARAMS;
                             fdsh.param_sp     = dsh->pbuf ? dsh->param_sp : 0u;
                             fdsh.fbuf         = dsh->fbuf;
                             fdsh.field_cap    = dsh->field_cap;
@@ -2668,9 +2687,9 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
 {
     TokCursor cur{&ts, def.lbrace + 1u, def.rbrace + 1u, ds};
     uint32_t fmark = ds ? ds->field_sp : 0;
-    uint32_t fcap_tot = ds ? (ds->field_cap ? ds->field_cap : (ds->is_hdr_only ? 0u : 2048u)) : 0u;
+    uint32_t fcap_tot = ds ? (ds->field_cap ? ds->field_cap : (ds->is_hdr_only ? 0u : DECL_FIELD_STACK)) : 0u;
     uint32_t fcap  = (ds && fmark < fcap_tot) ? (fcap_tot - fmark) : 0u;
-    uint32_t max_lf = (fcap < 256u) ? fcap : 256u;
+    uint32_t max_lf = (fcap < DECL_FIELDS_TOP) ? fcap : DECL_FIELDS_TOP;
     FieldRec* fbase_ptr = ds ? (ds->fbuf ? ds->fbuf : (ds->is_hdr_only ? nullptr : ((DeclScratch*)ds)->field_stack)) : nullptr;
     FieldRec* lfields = fbase_ptr ? (fbase_ptr + fmark) : nullptr;
     int nf = 0;
@@ -2767,6 +2786,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                     uint32_t nt = p++;
                     uint8_t nk = (p < end_p) ? __ldg(kinds + p) : TK_EOF;
                     if (nk == TK_SEMI) {
+                        if ((uint32_t)nf >= max_lf && lfields) env.decl_full |= 1u;
                         if ((uint32_t)nf < max_lf && lfields) {
                             FieldRec f{};
                             f.type_id   = qtid;
@@ -2783,6 +2803,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                         __ldg(kinds + p + 3) == TK_SEMI) {
                         uint32_t alen = (uint32_t)__ldg(cur.vals + p + 1);
                         uint32_t atid = tu_make_array(env, qtid, alen, true);
+                        if ((uint32_t)nf >= max_lf && lfields) env.decl_full |= 1u;
                         if ((uint32_t)nf < max_lf && lfields) {
                             FieldRec f{};
                             f.type_id   = atid;
@@ -2799,6 +2820,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                     uint32_t fntid = 0, fnnt = UINT32_MAX;
                     if (try_parse_fast_fnptr_field_dev(ts, env, qtid, fp_p, end_p, false, fntid, fnnt) &&
                         fp_p < end_p && __ldg(kinds + fp_p) == TK_SEMI) {
+                        if ((uint32_t)nf >= max_lf && lfields) env.decl_full |= 1u;
                         if ((uint32_t)nf < max_lf && lfields) {
                             FieldRec f{};
                             f.type_id   = fntid;
@@ -2816,6 +2838,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
         uint16_t ff = 0, fa = 0;
         uint32_t base_tid = parse_type_specifiers(cur, env, ff, fa, 2);
         if (cur.match(TK_SEMI)) {
+            if ((uint32_t)nf >= max_lf && lfields) env.decl_full |= 1u;
             if ((env.types[base_tid].kind == TY_STRUCT || env.types[base_tid].kind == TY_UNION) && (uint32_t)nf < max_lf && lfields) {
                 FieldRec f{}; f.type_id = base_tid; f.is_anon = 1;
                 f.offset = fa; f.pad = (ff & SF_PACKED) ? 1 : 0;
@@ -2844,6 +2867,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
             if (ak == TK_ATTRIBUTE || ak == TK_EXTENSION || ak == TK_NORETURN || ak == TK_THREAD || ak == TK_ALIGNAS || ak == TK_ASM) {
                 skip_gnu_attrs(cur, env, dff, dfa);
             }
+            if ((uint32_t)nf >= max_lf && lfields) env.decl_full |= 1u;
             if ((uint32_t)nf < max_lf && lfields) {
                 FieldRec f{};
                 f.type_id = ftid;
@@ -3016,9 +3040,9 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
     // Collect fields in per-worker VRAM scratchpad (zero 8KB stack array!)
     // Adaptive slice sizes support 25+ nested anonymous structs/unions (e.g. Linux `struct slab`) while keeping 256 top-level fields!
     uint32_t fmark = ds ? ds->field_sp : 0;
-    uint32_t fcap_tot = ds ? (ds->field_cap ? ds->field_cap : (ds->is_hdr_only ? 0u : 2048u)) : 0u;
+    uint32_t fcap_tot = ds ? (ds->field_cap ? ds->field_cap : (ds->is_hdr_only ? 0u : DECL_FIELD_STACK)) : 0u;
     uint32_t fcap  = (ds && fmark < fcap_tot) ? (fcap_tot - fmark) : 0u;
-    uint32_t want  = (depth <= 1) ? 256u : ((depth <= 3) ? 128u : 64u);
+    uint32_t want  = (depth <= 1) ? DECL_FIELDS_TOP : ((depth <= 3) ? DECL_FIELDS_INNER : DECL_FIELDS_DEEP);
     uint32_t max_lf = (fcap < want) ? fcap : want;
     FieldRec* fbase_ptr = ds ? (ds->fbuf ? ds->fbuf : (ds->is_hdr_only ? nullptr : ((DeclScratch*)ds)->field_stack)) : nullptr;
     FieldRec* lfields = fbase_ptr ? (fbase_ptr + fmark) : nullptr;
@@ -3117,6 +3141,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                     uint32_t nt = p++;
                     uint8_t nk = (p < end_p) ? __ldg(kinds + p) : TK_EOF;
                     if (nk == TK_SEMI) {
+                        if ((uint32_t)nf >= max_lf && lfields) env.decl_full |= 1u;
                         if ((uint32_t)nf < max_lf && lfields) {
                             FieldRec f{};
                             f.type_id   = qtid;
@@ -3133,6 +3158,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                         __ldg(kinds + p + 3) == TK_SEMI) {
                         uint32_t alen = (uint32_t)__ldg(cur.vals + p + 1);
                         uint32_t atid = tu_make_array(env, qtid, alen, true);
+                        if ((uint32_t)nf >= max_lf && lfields) env.decl_full |= 1u;
                         if ((uint32_t)nf < max_lf && lfields) {
                             FieldRec f{};
                             f.type_id   = atid;
@@ -3149,6 +3175,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                     uint32_t fntid = 0, fnnt = UINT32_MAX;
                     if (try_parse_fast_fnptr_field_dev(*cur.ts, env, qtid, fp_p, end_p, false, fntid, fnnt) &&
                         fp_p < end_p && __ldg(kinds + fp_p) == TK_SEMI) {
+                        if ((uint32_t)nf >= max_lf && lfields) env.decl_full |= 1u;
                         if ((uint32_t)nf < max_lf && lfields) {
                             FieldRec f{};
                             f.type_id   = fntid;
@@ -3167,6 +3194,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
         uint32_t base_tid = parse_type_specifiers(cur, env, ff, fa, depth + 1);
         if (cur.match(TK_SEMI)) {
             // Anonymous struct/union member!
+            if ((uint32_t)nf >= max_lf && lfields) env.decl_full |= 1u;
             if ((env.types[base_tid].kind == TY_STRUCT || env.types[base_tid].kind == TY_UNION) && (uint32_t)nf < max_lf && lfields) {
                 FieldRec f{};
                 f.type_id = base_tid; f.is_anon = 1;
@@ -3202,6 +3230,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                         name_tok = p;
                         cur.pos = p + 1;
                         fast_ok = true;
+                        if ((uint32_t)nf >= max_lf && lfields) env.decl_full |= 1u;
                         if ((uint32_t)nf < max_lf && lfields) {
                             FieldRec f{};
                             f.type_id   = ftid;
@@ -3230,6 +3259,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                 bw = (uint8_t)w;
             }
             skip_gnu_attrs(cur, env, dff, dfa);
+            if ((uint32_t)nf >= max_lf && lfields) env.decl_full |= 1u;
             if ((uint32_t)nf < max_lf && lfields) {
                 FieldRec f{};
                 f.type_id = ftid;
@@ -3590,12 +3620,11 @@ static __device__ __noinline__ uint32_t parse_declarator(
             sf.kind = 2;
             DeclScratchHdr* ds = (DeclScratchHdr*)cur.dscr;
             uint32_t pmark = ds ? ds->param_sp : 0;
-            uint32_t pcap_tot = ds ? (ds->param_cap ? ds->param_cap : (ds->is_hdr_only ? 0u : 256u)) : 0u;
+            uint32_t pcap_tot = ds ? (ds->param_cap ? ds->param_cap : (ds->is_hdr_only ? 0u : DECL_PARAM_STACK)) : 0u;
             uint32_t pcap  = (ds && pmark < pcap_tot) ? (pcap_tot - pmark) : 0u;
-            uint32_t max_lp = (pcap < 32u) ? pcap : 32u;
+            uint32_t max_lp = (pcap < DECL_PARAMS) ? pcap : DECL_PARAMS;
             FuncParamRec* pbase_ptr = ds ? (ds->pbuf ? ds->pbuf : (ds->is_hdr_only ? nullptr : ((DeclScratch*)ds)->param_stack)) : nullptr;
             FuncParamRec* lp = pbase_ptr ? (pbase_ptr + pmark) : nullptr;
-            if (ds) ds->param_sp = pmark + max_lp;
             int np = 0;
             bool variadic = false;
 
@@ -3699,6 +3728,8 @@ static __device__ __noinline__ uint32_t parse_declarator(
                         }
                     }
                     if (!fast_param) {
+                        // Parameter lists inside this parameter use the space behind the entries so far.
+                        if (ds) ds->param_sp = pmark + (uint32_t)np;
                         uint16_t pf = 0, pa = 0;
                         uint32_t pbase = parse_type_specifiers(cur, env, pf, pa, depth + 1);
                         pntok = UINT32_MAX;
@@ -3713,6 +3744,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
                     if (pk == TY_ARRAY) ptid = tu_make_ptr(env, env.types[ptid].base);
                     else if (pk == TY_FUNC) ptid = tu_make_ptr(env, ptid);
                     else if (pk == TY_VA_LIST) ptid = TID_VOIDPTR;
+                    if ((uint32_t)np >= max_lp && lp) env.decl_full |= 2u;
                     if ((uint32_t)np < max_lp && lp) {
                         FuncParamRec pr{};
                         pr.type_id = ptid;
@@ -8683,12 +8715,12 @@ static __device__ __noinline__ void run_deferred_func_decl_slow(
     FuncJob* my_jobs,
     DeferredFuncDecl* all_deferred = nullptr)
 {
-    FuncParamRec local_p[24];
+    FuncParamRec local_p[DECL_LOCAL_PARAMS];
     DeclScratchHdr dsh{};
     dsh.field_sp     = 0;
     dsh.param_sp     = 0;
     dsh.pbuf         = local_p;
-    dsh.param_cap    = 24u;
+    dsh.param_cap    = DECL_LOCAL_PARAMS;
     dsh.deferred_arr = all_deferred;
     dsh.is_hdr_only  = 1u;
     TokCursor cur{&ts, df.start_pos, df.end_pos, &dsh};

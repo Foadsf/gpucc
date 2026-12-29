@@ -1,7 +1,7 @@
 // gpurt: executes the CUDA dialect used by gpucc on any host CPU.
 //
 // Execution model (matches what the kernels rely on, not just the syntax):
-//   grid  -> OpenMP threads, one block at a time per worker, dynamic schedule
+//   grid  -> a pool of threads, one block at a time per worker, dynamic schedule
 //   block -> one cooperative fiber per CUDA thread, all on the same OS thread
 //   warp  -> 32 fibers; shuffles, ballots and barriers are real 32-lane collectives
 //   __shared__ -> static thread_local, valid because a worker runs one block at a time
@@ -38,6 +38,9 @@ struct Block {
     uint32_t n, live, gen, arrived;
     int64_t  acc[2];       // block-wide OR / SUM accumulator
     uint64_t* scratch;     // block-wide scan slots
+    bool     scanned;      // scratch holds the prefix sums for generation scan_gen
+    uint32_t scan_gen;
+    uint64_t scan_total;
 };
 
 struct Tls {
@@ -57,6 +60,8 @@ uint32_t block_barrier();                             // returns the parity that
 void     relax(uint32_t ns);
 uint32_t worker_count();
 uint64_t ticks();
+uint64_t memory_total();
+uint64_t memory_free();
 
 // Arguments are evaluated once by the caller and copied into every CUDA thread, as in CUDA.
 template <class K> struct Launcher {

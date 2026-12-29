@@ -411,6 +411,14 @@ struct TokenStreamSoA {
     uint32_t  cap_tokens;
 };
 
+// Why a function could not be compiled. FuncJob::error_code holds one of these in its low 8 bits and
+// the token's distance from the start of the body plus one in the rest (0: position unknown).
+enum FuncError : uint8_t {
+    FE_NONE = 0,
+    FE_UNDECLARED, FE_NO_MEMBER, FE_SEMI, FE_SYNTAX, FE_NO_LABEL, FE_STRAY_JUMP,
+    FE_MANY_LOCALS, FE_MANY_JUMPS, FE_MANY_LABELS, FE_MANY_CASES, FE_MANY_ARGS, FE_DEEP, FE_ASM, FE_MANY_FIELDS
+};
+
 // ============================================================
 // Function Compilation Job (Phase 3 -> Phase 4/5)
 // ============================================================

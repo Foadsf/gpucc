@@ -27,12 +27,13 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-#include <sys/mman.h>
-#include <unistd.h>
 #if defined(__x86_64__)
 #include <immintrin.h>
 #endif
 #include "gpurt.h"
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 
 #define GPUCC_PORTABLE 1
 #define GPUCC_LEX_OFFLOAD 1  // see lex_offload.h
@@ -160,14 +161,24 @@ enum cudaFuncAttribute { cudaFuncAttributePreferredSharedMemoryCarveout };
 enum { cudaSharedmemCarveoutMaxL1 = 0 };
 
 static inline cudaError_t gpurt_alloc(void** p, size_t n) {
+#if defined(_WIN32)
+    *p = _aligned_malloc(n ? n : 1, 256);
+#elif defined(__SANITIZE_ADDRESS__)
+    if (posix_memalign(p, 256, n ? n : 1)) *p = nullptr;  // exact size, to catch every overflow
+#else
     n = (n + 255) & ~size_t(255);
     *p = aligned_alloc(256, n ? n : 256);
+#endif
     return *p ? cudaSuccess : cudaErrorMemoryAllocation;
 }
 template <class T> static inline cudaError_t cudaMalloc(T** p, size_t n) { return gpurt_alloc((void**)p, n); }
 template <class T> static inline cudaError_t cudaMallocHost(T** p, size_t n) { return gpurt_alloc((void**)p, n); }
+#if defined(_WIN32)
+static inline cudaError_t cudaFree(void* p)     { _aligned_free(p); return cudaSuccess; }
+#else
 static inline cudaError_t cudaFree(void* p)     { free(p); return cudaSuccess; }
-static inline cudaError_t cudaFreeHost(void* p) { free(p); return cudaSuccess; }
+#endif
+static inline cudaError_t cudaFreeHost(void* p) { return cudaFree(p); }
 static inline cudaError_t cudaHostRegister(void*, size_t, unsigned) { return cudaSuccess; }
 static inline cudaError_t cudaHostUnregister(void*) { return cudaSuccess; }
 static inline cudaError_t cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind) { if (n) memmove(d, s, n); return cudaSuccess; }
@@ -199,11 +210,11 @@ static inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp* p, int) {
     snprintf(p->name, sizeof(p->name), "gpurt host (%u workers)", gpurt::worker_count());
     p->multiProcessorCount = (int)gpurt::worker_count();
     p->major = 0; p->minor = 0;
-    p->totalGlobalMem = (size_t)sysconf(_SC_PHYS_PAGES) * (size_t)sysconf(_SC_PAGESIZE);
+    p->totalGlobalMem = (size_t)gpurt::memory_total();
     return cudaSuccess;
 }
 static inline cudaError_t cudaMemGetInfo(size_t* free_b, size_t* total_b) {
-    *free_b  = (size_t)sysconf(_SC_AVPHYS_PAGES) * (size_t)sysconf(_SC_PAGESIZE);
-    *total_b = (size_t)sysconf(_SC_PHYS_PAGES) * (size_t)sysconf(_SC_PAGESIZE);
+    *free_b  = (size_t)gpurt::memory_free();
+    *total_b = (size_t)gpurt::memory_total();
     return cudaSuccess;
 }

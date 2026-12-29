@@ -1,8 +1,9 @@
-/* Interface between gpucc and a plugin that runs the data-parallel lexer on a device. Plain C.
+/* Interface between gpucc and the code that runs the data-parallel lexer on a device. Plain C.
  * Every function returns 0 on success. All pointers are host memory. A stage uses what the stages before
  * it left on the device; what the CPU needs next is copied back at the end of each stage. */
 #ifndef GPUCC_LEX_DEVICE_H
 #define GPUCC_LEX_DEVICE_H
+#include <stddef.h>
 #include <stdint.h>
 
 struct gpucc_lex_device {
@@ -16,8 +17,10 @@ struct gpucc_lex_device {
     const char *(*error)(void);                                                    /* text of the last failure */
 };
 
-/* The one symbol a plugin exports. want: part of a device name, or "" for the first GPU, then any device.
+/* want: part of a device name, or "" for the first GPU, then any device.
  * Returns NULL and sets *why if there is none. */
-#define GPUCC_LEX_DEVICE_OPEN "gpucc_lex_device_open"
-typedef const struct gpucc_lex_device *(*gpucc_lex_device_open_fn)(const char *want, const char **why);
+#ifdef __cplusplus
+extern "C"
+#endif
+const struct gpucc_lex_device *gpucc_lex_device_open(const char *want, const void *spirv, size_t spirv_size, const char **why);
 #endif
