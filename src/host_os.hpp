@@ -35,6 +35,7 @@
 #undef CONST
 #undef VOID
 #undef BOOL
+#undef RC_NONE
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
 #endif

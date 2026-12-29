@@ -255,7 +255,7 @@ struct TuEnv {
     uint8_t         pack_align;     // active #pragma pack(N) alignment cap (0 = natural)
     uint8_t         pack_sp;        // #pragma pack(push/pop) stack depth
     uint8_t         pack_stk[8];
-    uint32_t        decl_full;      // 1: a struct has too many members, 2: a function has too many parameters
+    uint32_t        decl_full;      // 1: a struct has too many members, 2: a function too many parameters, 4: an array is too large, 8: too deep
 };
 
 // ============================================================
@@ -339,6 +339,8 @@ __device__ __forceinline__ uint32_t tu_make_array(TuEnv& env, uint32_t elem, uin
     t.kind = TY_ARRAY; t.is_complete = complete ? 1 : 0;
     t.align = et.align ? et.align : 1;
     t.size  = complete ? (et.size * len) : 0;
+    // Sizes have 32 bits. Lengths just below 2^32 are negative ones, which mark failed compile-time checks.
+    if (complete && (uint64_t)et.size * len > 0x7FFFFFFFull && len < 0xFFFF0000u) { env.decl_full |= 4u; t.size = 0; }
     t.base  = elem;
     t.array_len = len;
     return tu_alloc_type(env, t);
@@ -688,26 +690,43 @@ __device__ inline int32_t tu_add_sym(
     return (int32_t)idx;
 }
 
+// Do n bytes at `off` fit below `cap`? Unlike off + n <= cap this cannot wrap around.
+__device__ __forceinline__ bool span_fits(uint32_t off, uint32_t n, uint32_t cap) {
+    return n <= cap && off <= cap - n;
+}
+// Offset of an array element. One that is out of reach becomes FAR_OFF, which no span_fits accepts, even with
+// the offset of a member added.
+static constexpr uint32_t FAR_OFF = 0x80000000u;
+__device__ __forceinline__ uint32_t elem_off(uint32_t base, uint32_t idx, uint32_t esz) {
+    uint64_t o = (uint64_t)base + (uint64_t)idx * esz;
+    return o < FAR_OFF ? (uint32_t)o : FAR_OFF;
+}
+
 // Allocate aligned bytes in TU's .rodata / .data / .bss (aligns BOTH start offset AND size!)
+// If they do not fit, *size_ptr ends up above cap, which report_errors() turns into a message.
 __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded) {
     if (align == 0) align = 1u;
+    if (bytes > cap || align > cap) {
+        if (single_threaded) *size_ptr = cap + 1u; else atomicMax(size_ptr, cap + 1u);
+        return 0;
+    }
     uint32_t padded = (bytes + align - 1u) & ~(align - 1u);
     if (padded == 0) padded = align;
     if (single_threaded) {
         uint32_t off = (*size_ptr + align - 1u) & ~(align - 1u);
-        if (off + padded > cap) return 0;
+        if (!span_fits(off, padded, cap)) { *size_ptr = cap + 1u; return 0; }
         *size_ptr = off + padded;
         return off;
     }
     if (align <= 1u) {
         uint32_t off = atomicAdd(size_ptr, padded);
-        return (off + padded <= cap) ? off : 0;
+        return span_fits(off, padded, cap) ? off : 0;
     }
     uint32_t old = *size_ptr;
     while (true) {
         uint32_t off = (old + align - 1u) & ~(align - 1u);
         uint32_t nxt = off + padded;
-        if (nxt > cap) return 0;
+        if (!span_fits(off, padded, cap)) { atomicMax(size_ptr, cap + 1u); return 0; }
         uint32_t prev = atomicCAS(size_ptr, old, nxt);
         if (prev == old) return off;
         old = prev;

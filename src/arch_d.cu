@@ -213,9 +213,11 @@ __global__ void k_clone_pch_envs(
     const uint4* ths = (const uint4*)src.tag_hash;
     for (uint32_t i = tid; i < h4; i += bsz) { shd[i] = shs[i]; thd[i] = ths[i]; }
 
-    uint32_t rsz = (src.rodata_size <= dst.rodata_cap) ? src.rodata_size : dst.rodata_cap;
+    uint32_t rsz = (src.rodata_size < src.rodata_cap) ? src.rodata_size : src.rodata_cap;
+    if (rsz > dst.rodata_cap) rsz = dst.rodata_cap;
     for (uint32_t i = tid; i < rsz; i += bsz) dst.rodata[i] = src.rodata[i];
-    uint32_t dsz = (src.data_size <= dst.data_cap) ? src.data_size : dst.data_cap;
+    uint32_t dsz = (src.data_size < src.data_cap) ? src.data_size : src.data_cap;
+    if (dsz > dst.data_cap) dsz = dst.data_cap;
     for (uint32_t i = tid; i < dsz; i += bsz) dst.data[i] = src.data[i];
     block_zero_bytes(dst.data, (size_t)dsz, (size_t)dst.data_cap, tid, bsz);
     uint32_t ndr = (src.num_data_relocs <= dst.max_data_relocs) ? src.num_data_relocs : dst.max_data_relocs;
@@ -244,8 +246,9 @@ __global__ void k_clone_pch_envs(
         dst.num_fields      = nf;
         dst.num_params      = np;
         dst.num_syms        = ns;
-        dst.rodata_size     = rsz;
-        dst.data_size       = dsz;
+        // What did not fit in the shared header stays an error.
+        dst.rodata_size     = src.rodata_size > rsz ? dst.rodata_cap + 1u : rsz;
+        dst.data_size       = src.data_size > dsz ? dst.data_cap + 1u : dsz;
         dst.bss_size        = src.bss_size;
         dst.num_data_relocs = ndr;
         dst.synth_used      = ssz;
@@ -4051,7 +4054,7 @@ __global__ void k_par_local_static_init(
                     atomicOr(&s_fallback, 1u);
                 } else {
                     uint32_t idx = (uint32_t)s_idx[i];
-                    if (idx < it.arr_len && it.doff + (idx + 1u) * esz <= env.data_cap) {
+                    if (idx < it.arr_len && span_fits(elem_off(it.doff, idx, esz), esz, env.data_cap)) {
                         uint8_t* dst = env.data + it.doff + idx * esz;
                         for (uint32_t b = 0; b < esz; b++) dst[b] = (uint8_t)((uv >> (b * 8u)) & 0xFFu);
                     }
@@ -5290,10 +5293,13 @@ static bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts
         if (brace[t] != UINT32_MAX) report(t, brace[t], "", "brace without a partner");
         const TuEnv& e = envs[t];
         auto full = [&](const char* what, uint32_t used, uint32_t cap) {
-            if (used > cap) report(t, UINT32_MAX, "", std::string("too many ") + what + " (" + std::to_string(used) + ", the limit is " + std::to_string(cap) + ")");
+            if (used > cap) report(t, UINT32_MAX, "", std::string("too many ") + what + " (the limit is " + std::to_string(cap) + ")");
         };
         if (e.decl_full & 1u) report(t, UINT32_MAX, "", "a struct has too many members");
         if (e.decl_full & 2u) report(t, UINT32_MAX, "", "a function has too many parameters");
+        if (e.decl_full & 4u) report(t, UINT32_MAX, "", "an array is larger than 2 GB");
+        if (e.decl_full & 8u) report(t, UINT32_MAX, "", "a type or an initializer is nested too deeply");
+        if (e.bss_size > 0x7FFFFFFFu) report(t, UINT32_MAX, "", "more than 2 GB of uninitialized data");
         full("types", e.num_types, e.max_types);
         full("struct members", e.num_fields, e.max_fields);
         full("parameters", e.num_params, e.max_params);
@@ -5360,9 +5366,15 @@ void gpu_run_backend_arch_d(
     const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384));
     const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384));
     const uint32_t MAX_SYMS_TU    = single_giant ? 65536 : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192));
-    const uint32_t MAX_RODATA_TU  = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024));
-    const uint32_t MAX_DATA_TU    = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024));
-    const uint32_t MAX_DRELOC_TU  = single_giant ? 65536 : (heavy_tu ? 16384 : 4096);
+    // The main memory of a computer is larger than that of a GPU, and nothing is reserved for files that do not exist.
+#if defined(GPUCC_PORTABLE)
+    const uint32_t BIG = num_tus <= 8 ? 8 : (num_tus <= 64 ? 4 : 1);
+#else
+    const uint32_t BIG = 1;
+#endif
+    const uint32_t MAX_RODATA_TU  = BIG * (single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024)));
+    const uint32_t MAX_DATA_TU    = BIG * (single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024)));
+    const uint32_t MAX_DRELOC_TU  = BIG * (single_giant ? 65536 : (heavy_tu ? 16384 : 4096));
     const uint32_t MAX_SYNTH_TU   = single_giant ? (1024 * 1024) : (64 * 1024);
     const uint32_t MAX_ASM_TXT_TU = (compile_flags & CF_KERNEL_MODEL) ? (wide_heavy ? (256 * 1024) : (512 * 1024)) : (16 * 1024);
     const uint32_t MAX_JOBS_TU    = wide_heavy ? 20480 : (heavy_tu ? 28672 : 4096);

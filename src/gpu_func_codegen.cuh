@@ -2756,9 +2756,9 @@ struct FuncCompilerT {
                 const SymRec& fs = env->syms[func_sym_id];
                 const char* fnm_p = tu_str_ptr(*env, cur.ts->d_src, fs.name_off);
                 uint32_t roff = tu_alloc_rodata(*env, fs.name_len + 1, 1);
-                for (uint32_t i = 0; i < fs.name_len && roff + i < env->rodata_cap; i++)
+                for (uint32_t i = 0; i < fs.name_len && span_fits(roff, i + 1u, env->rodata_cap); i++)
                     env->rodata[roff + i] = (uint8_t)fnm_p[i];
-                if (roff + fs.name_len < env->rodata_cap) env->rodata[roff + fs.name_len] = 0;
+                if (span_fits(roff, fs.name_len + 1u, env->rodata_cap)) env->rodata[roff + fs.name_len] = 0;
                 a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
                 return {tu_make_array(*env, TID_I8, fs.name_len + 1, true), true, 0, 0};
             }
@@ -5256,9 +5256,11 @@ struct FuncCompilerT {
         bool     save_ovf  = a.overflow;
 
         ExprVal lhs = gen_binop(1, depth + 1);
-        if (cur.kind() == TK_QUEST) lhs = gen_cond_tail(lhs, save_pos, save_code, save_rel, save_ovf, depth);
+        const bool cond = cur.kind() == TK_QUEST;
+        if (cond) lhs = gen_cond_tail(lhs, save_pos, save_code, save_rel, save_ovf, depth);
         uint8_t op = cur.kind();
         if (op < TK_ASSIGN || op > TK_OR_ASSIGN) return lhs;
+        if (cond) { fail(FE_ASSIGN); return lhs; }  // a ? b : c = d
 
         // Zero-rewind Arch D fast-path: pop trailing load `[RAX+0]` (or keep agg addr in RAX) -> 0 double-parsing!
         ExprVal lv = lhs;
@@ -5454,7 +5456,7 @@ struct FuncCompilerT {
                     if (range_hi != UINT32_MAX && range_hi >= idx) {
                         uint32_t save_v = cur.pos, after_v = save_v;
                         uint32_t lim = (range_hi < t.array_len) ? range_hi : (t.array_len ? t.array_len - 1 : 0);
-                        for (uint32_t ri = idx; ri <= lim && ri < idx + 256u; ri++) {
+                        for (uint32_t ri = idx; ri <= lim && ri < idx + 256u * FC_SCALE * 32u; ri++) {
                             cur.pos = save_v;
                             gen_local_init(t.base, base_rbp_off + (int32_t)(ri * esz), true, depth + 1);
                             after_v = cur.pos;
@@ -5808,7 +5810,7 @@ struct FuncCompilerT {
                 if (is_bool) ev = (ev != 0) ? 1 : 0;
                 uv = (uint64_t)ev;
             }
-            if (cur_idx < arr_len && doff + (cur_idx + 1u) * esz <= env->data_cap) {
+            if (cur_idx < arr_len && span_fits(elem_off(doff, cur_idx, esz), esz, env->data_cap)) {
                 uint8_t* dst = env->data + doff + cur_idx * esz;
                 for (uint32_t b = 0; b < esz; b++) dst[b] = (uint8_t)((uv >> (b * 8u)) & 0xFFu);
             }
