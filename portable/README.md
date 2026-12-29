@@ -32,7 +32,8 @@ byte for byte the same object files, and CI compares them.
 
 ```bash
 make -j4 -f portable/Makefile            # the whole compiler on any CPU: a C++17 compiler, nothing else
-make -f portable/Makefile test           # upstream's torture suites
+make -f portable/Makefile test           # all tests: C99, asm, atomics, threads, OpenMP, wrong programs
+make -f portable/Makefile hpc            # MPI, OpenCL, Vulkan and OpenGL programs on this computer's devices
 make -f portable/Makefile mpi            # gpucc-mpi, one gpucc per rank
 make -f portable/Makefile opencl-test    # same object files with the lexer on the device and on the CPU?
 make -f portable/Makefile spirv          # lexer kernels as SPIR-V, and an OpenCL program that runs them
@@ -48,7 +49,7 @@ run `make spirv` and copy `build-portable/lexer.spv` there. `CPU=-march=native` 
 
 | Backend | Scope | State |
 |---|---|---|
-| CPU, any number of threads | **the whole compiler** | all three torture suites pass; Lua and SQLite behave like builds by gcc |
+| CPU, any number of threads | **the whole compiler** | all test suites pass; Lua and SQLite behave like builds by gcc |
 | MPI | the whole compiler, files spread over ranks | works; needs a common file system |
 | OpenCL with SPIR-V | 4 of 5 lexer kernels, **used by the compiler** | same object files as with the CPU backend on Intel HD 4400 and Mesa llvmpipe |
 | SYCL compiler (AdaptiveCpp PCUDA) | the same 4 kernels | same results on its CPU device and, through PTX, on a GeForce GT 735M; not on Intel |
@@ -79,6 +80,35 @@ daemon opens it only once.
 
 The other device backend, AdaptiveCpp, runs kernels only in a test program.
 
+## Compiling programs for parallel machines
+
+gpucc compiles C programs that use these interfaces. CI runs such programs with the released executable.
+
+| Interface | How | Tested with |
+|---|---|---|
+| OpenMP 4.5, exceptions below | `-fopenmp`; linking needs GCC's `libgomp` | `tests/openmp.c` in all code generators; random programs compared with gcc |
+| Threads | C11 atomics, `__atomic` and `__sync` functions, `_Thread_local` | `tests/portable/atomics.c`; `tests/tls.c`, half compiled by gcc |
+| MPI | headers and libraries of the MPI at hand | Open MPI, 1 and 3 processes with 2 threads each |
+| OpenCL | `CL/cl.h`, `-lOpenCL` | Intel HD 4400 (Beignet), PoCL, Mesa llvmpipe |
+| Vulkan with SPIR-V | `vulkan/vulkan.h`, `-lvulkan` | Intel HD 4400, Mesa llvmpipe |
+| OpenGL 4.3 compute | EGL, no window needed | Intel HD 4400, Mesa llvmpipe |
+
+```bash
+gpucc -fopenmp program.c -o program
+gpucc -fopenmp program.c -o program $(mpicc --showme:compile) $(mpicc --showme:link)
+```
+
+**These are host programs.** The code for the device is written in OpenCL C, GLSL or SPIR-V, and the driver or another
+compiler translates it. gpucc does not generate SPIR-V. SYCL is C++, which gpucc does not compile.
+
+What OpenMP cannot do yet:
+
+* `target` and `teams` regions run on the CPU.
+* These are refused with a message: `declare reduction`, `task_reduction`, `ordered` with `depend`, `atomic compare`,
+  `detach`, loops that `collapse` with bounds that depend on each other, iterators, and `lastprivate(conditional:)`.
+* `default(none)` is accepted, but gpucc does not check it.
+* `simd` is accepted, but gpucc generates no vector instructions for it.
+
 ## Errors and limits
 
 Upstream compiles many wrong programs without a word, and leaves out what does not fit in its tables. Here a
@@ -94,6 +124,10 @@ This covers undeclared names, missing semicolons, members, labels and headers, `
 too deep, and every table that is full. The tables are much larger than in the CUDA build. Still open:
 
 * Not every error is found. In particular, gpucc hardly checks types, so use another compiler to check a program.
+  Outside functions it hardly checks the syntax either: `int x = 1 2;` is accepted.
+* `--arch=A`, `B` and `C` select upstream's older code generators. They compile only the `asm` statements that gpucc can
+  encode itself, and refuse the others. The default, `D`, takes all of them.
+* An atomic parameter of a function is an ordinary variable inside it.
 * `long double` is calculated as `double`. Arrays are limited to 2 GB.
 * `-E`, `-S` and `-M` are not supported. The optimization options are accepted and ignored.
 * A string literal of several megabytes takes very long.

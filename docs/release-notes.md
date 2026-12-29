@@ -1,5 +1,21 @@
-The first release of gpucc that needs no CUDA and no particular hardware. gpucc is a C compiler written as GPU kernels;
-here the same kernels run on any CPU, and four of the lexer kernels also on OpenCL devices.
+gpucc is a C compiler written as GPU kernels. Here the same kernels run on any CPU, and four of the lexer kernels also on
+OpenCL devices. This release compiles parallel C programs, and **fixes wrong code that 0.1.0 generated: please update.**
+
+**New**
+
+* OpenMP 4.5, with the exceptions below: `-fopenmp` (linking needs GCC's `libgomp`). `target` regions run on the CPU.
+* C11 atomics and the `__atomic` and `__sync` functions are really atomic. In 0.1.0 they were ordinary reads and writes.
+* `_Thread_local` and `__thread` variables exist once per thread. In 0.1.0 all threads shared one.
+* Programs that use MPI, OpenCL, Vulkan or OpenGL compile and are tested with the released executable. gpucc compiles the
+  host program; it does not generate code for the device.
+
+**Wrong code fixed**
+
+* A variable that changed through its address was still taken for its old constant: `unsigned n = 0; if (f(&n) || !n)` was always
+  true.
+* In a file with more than 32 functions, `asm` statements could disappear.
+* `--arch=A`, `B` and `C` left out `asm` statements and accepted wrong programs without a word. Now they report them.
+* A damaged source file could crash the compiler.
 
 **Download one file, make it executable, run it.** Everything it needs is inside.
 
@@ -24,11 +40,8 @@ chmod +x gpucc-linux-x86_64
   never run on a Mac. Reports are welcome.
 * gpucc does not optimize much, hardly checks types, and calculates `long double` as `double`. `-E`, `-S` and `-M` are
   not supported.
-* **C11 atomics are not atomic between threads yet**: `stdatomic.h` compiles to ordinary reads and writes, without a
-  warning. Do not use it for data that threads share. OpenMP pragmas are ignored.
-* Vulkan, OpenGL and SYCL are not used by these executables. The CUDA build needs `nvcc` and is not included.
-
-Compared with upstream, this version also reports errors instead of leaving code out silently, has much larger tables,
-and fixes a number of wrong results in constants, bit-fields, `&&`/`||`, floating-point literals and structs.
+* Syntax errors outside functions are mostly not noticed.
+* OpenMP: no user-defined reductions, no `task_reduction`, no `ordered` with `depend`. gpucc says so when it meets them.
+* SYCL is C++ and does not compile. The CUDA build needs `nvcc` and is not included.
 
 More in [portable/README.md](https://github.com/Foadsf/gpucc/blob/portable/portable/README.md).

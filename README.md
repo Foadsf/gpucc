@@ -20,7 +20,8 @@
 ---
 
 > **This fork** runs gpucc without CUDA: the whole compiler on any CPU, and the first kernels on GPUs of
-> other vendors through SPIR-V. [Releases](https://github.com/Foadsf/gpucc/releases) have one self-contained
+> other vendors through SPIR-V. It also compiles C programs with OpenMP, atomics, MPI, OpenCL, Vulkan and OpenGL.
+> [Releases](https://github.com/Foadsf/gpucc/releases) have one self-contained
 > executable each for Linux, Windows, macOS and FreeBSD. What works and what does not:
 > [portable/README.md](portable/README.md).
 > Everything below describes the original and its measurements.
