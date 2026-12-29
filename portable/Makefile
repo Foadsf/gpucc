@@ -54,3 +54,21 @@ clean:
 
 .PHONY: all test clean
 .SECONDARY:
+
+# ---- PCUDA: the same kernels through AdaptiveCpp's generic compiler (SPIR-V, PTX, GCN, host).
+# Unrolling is off, and "#pragma unroll", which overrides the flag, is dropped: loops that the
+# run-time compiler unrolls end in SPIR-V with two loop headers on one merge block, which is invalid.
+ACPP     ?= acpp
+PGEN     := $(B)/gen-pcuda
+PFLAGS   := -O2 -std=c++17 --acpp-targets=generic --acpp-pcuda --acpp-pcuda-chevron-launch -fno-unroll-loops -w
+
+$(PGEN)/%: src/%
+	@mkdir -p $(PGEN)
+	sed 's/^[[:space:]]*#pragma unroll.*//' $< > $@
+$(B)/lex-pcuda: portable/tests/lex.cu $(PGEN)/common.cuh $(PGEN)/gpu_lexer.cuh $(wildcard portable/include-pcuda/*.h portable/include-pcuda/cub/*)
+	$(ACPP) $(PFLAGS) -Iportable/include-pcuda -I$(PGEN) -x c++ $< -o $@
+$(B)/lex: portable/tests/lex.cu $(HDRS) $(B)/gpurt.o $(RT)
+	$(B)/chevron $< $(GEN)/lex.cpp
+	$(CXX) $(CXXFLAGS) $(INC) $(GEN)/lex.cpp $(B)/gpurt.o -o $@
+pcuda: $(B)/lex $(B)/lex-pcuda
+.PHONY: pcuda

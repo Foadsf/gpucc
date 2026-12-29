@@ -905,6 +905,7 @@ __global__ void k_lex_emit_chunks(
     }
 }
 
+#if !defined(GPUCC_NO_FP64)  // the only lexer kernel that computes with doubles
 // Pass 3: 48-warp/SM parallel classifier (skips 57% non-ident/int/char BEFORE reading d_off/d_len,
 // 1-cycle single-digit int fast path, 1-cycle first-char keyword bitmask + conditional d_kind write!)
 __global__ void k_lex_classify_tokens(
@@ -966,6 +967,9 @@ __global__ void k_lex_classify_tokens(
     }
 }
 
+#endif
+
+#if !defined(GPUCC_DEVICE_ONLY)  // host side: buffers and launches
 struct LexDevBuf {
     void*  ptr = nullptr;
     size_t cap = 0;
@@ -1112,3 +1116,4 @@ inline void run_gpu_data_parallel_lexer(
     out_dfa_ms = ms1;
     out_tok_ms = ms2;
 }
+#endif
