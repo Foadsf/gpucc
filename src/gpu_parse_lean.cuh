@@ -278,7 +278,9 @@ struct LeanCompiler {
 
     __device__ __forceinline__ void emit_sym_addr(uint8_t reg, uint32_t sid) {
         const SymRec& s = env->syms[sid];
-        if (is_kern) {
+        if (s.is_tls) {
+            a.mov_rip_got(reg, sid, true);
+        } else if (is_kern) {
             a.mov_sym_32s(reg, sid);
         } else if (s.linkage == LINK_STATIC || (s.is_defined && s.section != SEC_UNDEF)) {
             a.lea_rip_reloc(reg, sid, 0, REL_SYM);

@@ -45,6 +45,7 @@ struct CliOpts {
     std::vector<std::string> inputs;
     std::vector<std::string> link_inputs;
     std::vector<std::string> link_flags;
+    bool openmp = false;
     std::vector<std::string> inc_dirs;
     std::vector<std::string> defines;
     std::vector<std::string> force_includes;
@@ -197,6 +198,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
         else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; }
         else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
+        else if (a == "-fopenmp") { opt.openmp = true; opt.link_flags.push_back(a); }
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
         else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") { opt.is_c11 = true; }
@@ -461,7 +463,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     HostVfsBuilder vfs_b;
     GpuVfs vfs{};
     MultiPchPlan pch_plan;
-    bool enable_pch = (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
+    bool enable_pch = (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr && !opt.openmp);
+    host_omp::enabled() = opt.openmp;
     uint32_t max_pchs = 0u;
     if (enable_pch) {
         bool high_vram = daemon ? (gpu_dev_info().vram_bytes >= (20ULL << 30)) : true;
@@ -487,6 +490,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         env_key.append(opt.sysroot);
         env_key.push_back('\0');
         env_key.push_back(opt.nostdinc ? '1' : '0');
+        env_key.push_back(opt.openmp ? '1' : '0');
         env_key.push_back('\0');
         env_key.append(opt.builtin_inc); env_key.push_back('\0');
         for (const auto& s : opt.inc_dirs) { env_key.append("I:"); env_key.append(s); env_key.push_back('\0'); }

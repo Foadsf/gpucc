@@ -40,6 +40,7 @@ enum ElfRelocType : uint8_t {
     R_X86_64_PLT32     = 4,
     R_X86_64_GOTPCREL  = 9,
     R_X86_64_32        = 10,
+    R_X86_64_GOTTPOFF  = 22,
     R_X86_64_32S       = 11,
     R_X86_64_REX_GOTPCRELX = 42
 };
@@ -249,10 +250,13 @@ struct X64Asm {
         emit32(0);
     }
     // RIP-relative GOT load (PIE-safe address of external symbol!)
-    __device__ __forceinline__ void mov_rip_got(uint8_t dst, uint32_t sym_id) {
+    __device__ __forceinline__ void mov_rip_got(uint8_t dst, uint32_t sym_id, bool tls = false) {
         rex(true, dst, 0, 0); emit8(0x8B); modrm(0, dst, 5);
-        add_reloc(pos, sym_id, -4, R_X86_64_GOTPCREL, REL_SYM);
+        add_reloc(pos, sym_id, -4, tls ? R_X86_64_GOTTPOFF : R_X86_64_GOTPCREL, REL_SYM);
         emit32(0);
+        if (!tls) return;
+        // The offset of a thread's variable from the thread pointer, which is at fs:0
+        emit8(0x64); rex(true, dst, 0, 0); emit8(0x03); modrm(0, dst, 4); emit8(0x25); emit32(0); // add dst, fs:[0]
     }
     // -mcmodel=kernel absolute sign-extended 32-bit symbol address: `movq $sym, %dst` (R_X86_64_32S)
     __device__ __forceinline__ void mov_sym_32s(uint8_t dst, uint32_t sym_id) {

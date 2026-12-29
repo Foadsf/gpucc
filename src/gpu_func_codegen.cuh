@@ -1892,7 +1892,9 @@ struct FuncCompilerT {
     // Emit symbol address into `dst_reg` (PIE-safe GOTPCREL for userspace, direct PC32 under -mcmodel=kernel/-fno-PIE!)
     __device__ __noinline__ void emit_sym_addr(uint8_t dst_reg, uint32_t sid) {
         const SymRec& s = env->syms[sid];
-        if (is_kernel_model()) {
+        if (s.is_tls) {
+            a.mov_rip_got(dst_reg, sid, true);
+        } else if (is_kernel_model()) {
             // -mcmodel=kernel: sign-extended 32-bit absolute virtual address (`movq $sym, %dst`, R_X86_64_32S)!
             // Required by early boot (.head.text __startup_64) where RIP is physical while _text/_end are virtual!
             a.mov_sym_32s(dst_reg, sid);
@@ -3922,6 +3924,7 @@ struct FuncCompilerT {
     //   0 load; 1 exchange with a value; 2 fence; 3 compare with *expected and exchange, writes to *expected;
     //   4 and 5 compare with a value and exchange, giving the old value or whether it was equal;
     //   6 store of a value, with the memory order behind it;
+    //   7 not atomic: the address of the first element that is no array, for the reductions of host_omp.hpp;
     //   10..21 update with + - & | ^ nand, twice each: giving the old value or the new one. Pointers count in bytes here,
     //   as gcc's functions do; 22..33 are the same with pointers that count in elements, as in stdatomic.h.
     __device__ __noinline__ ExprVal gen_atomic_op(int depth) {
@@ -3937,6 +3940,12 @@ struct FuncCompilerT {
         if (!cur.match(TK_COMMA)) { fail(FE_SYNTAX); return {TID_I32, false, 0, 0}; }
         const uint32_t ptid = ty_decay(*env, gen_assign(depth + 1).type_id);
         if (env->types[ptid].kind != TY_PTR) { fail(FE_ATOMIC); return {TID_I32, false, 0, 0}; }
+        if (op == 7) {
+            uint32_t elem = env->types[ptid].base;
+            while (env->types[elem].kind == TY_ARRAY) elem = env->types[elem].base;
+            cur.match(TK_RPAREN);
+            return {tu_make_ptr(*env, elem), false, 0, 0};
+        }
         const uint32_t tid = plain_type(env->types[ptid].base);
         const uint8_t size = atomic_size(tid);
         if (err_code) return {TID_I32, false, 0, 0};
@@ -5694,6 +5703,19 @@ struct FuncCompilerT {
             return;
         }
 
+        // An array from an array, which C does not have, for the copies that host_omp.hpp makes
+        if (t.kind == TY_ARRAY && cur.kind() != TK_LBRACE) {
+            const ExprVal from = cur.kind() == TK_IDENT ? gen_addr(depth + 1) : ExprVal{TID_I32, false, 0, 0};
+            if (env->types[from.type_id].kind != TY_ARRAY || env->types[from.type_id].size != t.size) { fail(FE_ARRAY_INIT); return; }
+            a.push(RDI); a.push(RSI); a.push(RCX);
+            a.mov_rr64(RSI, RAX);
+            a.lea(RDI, RBP, base_rbp_off, t.size ? t.size : 8);
+            a.mov_ri64(RCX, t.size);
+            a.rep_movsb();
+            a.pop(RCX); a.pop(RSI); a.pop(RDI);
+            return;
+        }
+
         if (cur.kind() == TK_LBRACE) {
             if (!zero_done && t.size > 0) emit_zero_stack(base_rbp_off, t.size);
             cur.pos++;
@@ -6206,6 +6228,7 @@ struct FuncCompilerT {
                         sr.type_id = decl_tid;
                         sr.kind = (env->types[decl_tid].kind == TY_FUNC) ? SYM_FUNC : SYM_VAR;
                         sr.linkage = LINK_EXTERN; sr.section = SEC_UNDEF;
+                        sr.is_tls = ((flags | dflags) & SF_THREAD) ? 1 : 0;
                         tu_add_sym(*env, env->sym_hash, sr);
                     }
                 } else if (flags & SF_STATIC) {
@@ -6251,6 +6274,7 @@ struct FuncCompilerT {
                     sr.kind      = SYM_VAR;
                     sr.linkage   = LINK_STATIC;
                     sr.is_defined = 1;
+                    if ((flags | dflags) & SF_THREAD) { sr.is_tls = 1; use_tls_section(*env, dattr); }
 
                     if (has_init) {
                         uint32_t sec_off_t = tag_cur_off(dattr.sec_off);
@@ -7767,18 +7791,30 @@ struct FuncCompilerT {
     }
 
     // `__gpucc_parallel(threads) { ... }`: all threads of a team run the block. 0 threads means the default number.
+    // `__gpucc_task(if, flags, depend, priority : a b : c d) { ... }`: a thread of the team runs the block, now or later.
+    // The arguments are those of GOMP_task. Behind them are the names of shared variables and of those to copy.
     //
     // The block becomes a function in the middle of this one, with a frame of its own of the same layout, and
-    // GOMP_parallel calls it. Variables declared outside of the block belong to the frame of the thread that started
-    // the team. Their addresses are passed in an array, and inside they are variables of kind 5: the slot holds the
-    // address. Everything else about OpenMP is ordinary C written by host_omp.hpp.
-    __device__ __noinline__ void gen_parallel(int depth) {
+    // libgomp calls it. Variables declared outside of the block belong to the frame of the thread that came to it.
+    // Their addresses are passed in an array, and inside they are variables of kind 5: the slot holds the
+    // address. A task gets copies of the variables that its team does not share: they follow the addresses in the
+    // array, which libgomp keeps for as long as the task lives. Everything else about OpenMP is ordinary C, see
+    // host_omp.hpp.
+    __device__ __noinline__ void gen_outlined(int depth) {
+        const bool task = cur.tok_len() == 12;
         cur.pos++;
         if (!cur.match(TK_LPAREN)) { fail(FE_SYNTAX); return; }
-        const ExprVal threads = gen_expr(depth + 1);
-        emit_cast(threads.type_id, TID_U32);
-        const int32_t threads_slot = alloc_stack(8, 8);
-        a.mov_mr64(RBP, threads_slot, RAX);
+        int32_t args[4];
+        for (int i = 0; i < (task ? 4 : 1); i++) {
+            if (i > 0 && !cur.match(TK_COMMA)) { fail(FE_SYNTAX); return; }
+            const uint32_t tid = ty_decay(*env, gen_assign(depth + 1).type_id);
+            emit_cast(tid, i == 2 ? TID_I64 : TID_I32);
+            args[i] = alloc_stack(8, 8);
+            a.mov_mr64(RBP, args[i], RAX);
+        }
+        const uint32_t names = cur.pos;  // `: shared : copied`
+        while (cur.kind() == TK_COLON || cur.kind() == TK_IDENT) cur.pos++;
+        const uint32_t names_end = cur.pos;
         if (!cur.match(TK_RPAREN) || cur.kind() != TK_LBRACE || !cur.ts->d_match || num_regions >= FC_MAX_REGIONS) { fail(FE_SYNTAX); return; }
         const uint32_t body = cur.pos, end = __ldg(cur.ts->d_match + body);
         if (end == UINT32_MAX || end >= cur.end) { fail(FE_SYNTAX); return; }
@@ -7786,8 +7822,9 @@ struct FuncCompilerT {
 
         // Which variables does the block name? One that is declared again inside is passed for nothing.
         int16_t captured[FC_MAX_CAPTURES];
+        uint8_t copied[FC_MAX_CAPTURES];
         uint32_t n = 0;
-        for (uint32_t p = body + 1; p < end; p++) {
+        for (uint32_t p = names; p < end; p++) {
             if (__ldg(cur.kinds + p) != TK_IDENT) continue;
             const uint8_t before = __ldg(cur.kinds + p - 1);
             if (before == TK_DOT || before == TK_ARROW) continue;
@@ -7797,20 +7834,56 @@ struct FuncCompilerT {
             while (i < n && captured[i] != li) i++;
             if (i < n) continue;
             if (n == FC_MAX_CAPTURES) { fail(FE_PARALLEL); return; }
+            const LocalVar& lv = sc->locals[li];
+            bool copy = task && !(lv.kind != 0 && lv.enum_val == 1);
+            for (uint32_t q = names, list = 0; q < names_end; q++) {
+                if (__ldg(cur.kinds + q) == TK_COLON) list++;
+                else if (task && __ldg(cur.vals + q) == __ldg(cur.vals + p)) copy = list == 2;
+            }
+            if (copy && lv.kind == 4) { fail(FE_TASK_VLA); return; }
+            copied[n] = copy ? 1 : 0;
             captured[n++] = (int16_t)li;
         }
 
-        const int32_t array = alloc_stack(n * 8u, 8);
+        uint32_t bytes = n * 8u, align = 8;
         for (uint32_t i = 0; i < n; i++) {
-            const LocalVar& lv = sc->locals[captured[i]];
+            if (!copied[i]) continue;
+            const TypeRec& t = env->types[sc->locals[captured[i]].type_id];
+            const uint32_t al = t.align > 8 ? t.align : 8;
+            if (al > align) align = al;
+            bytes = ((bytes + al - 1) & ~(al - 1)) + t.size;
+        }
+        const int32_t array = alloc_stack(bytes ? bytes : 8, align);
+        uint32_t at = n * 8u;
+        for (uint32_t i = 0; i < n; i++) {
+            LocalVar& lv = sc->locals[captured[i]];
+            const uint32_t size = env->types[lv.type_id].size;
             if (lv.kind == 0) {
-                sc->locals[captured[i]].known_kind = lv.known_kind == 1 ? 0 : lv.known_kind;
-                a.lea(RAX, RBP, lv.rbp_off, env->types[lv.type_id].size ? env->types[lv.type_id].size : 8);
+                if (!copied[i] && lv.known_kind == 1) { lv.known_kind = 0; const_memo_epoch++; }
+                a.lea(RAX, RBP, lv.rbp_off, size ? size : 8);
             } else {
                 a.mov_rm64(RAX, RBP, lv.rbp_off);  // already an address
             }
-            a.lea(RCX, RBP, array, n * 8u);
-            a.mov_mr64(RCX, (int32_t)(i * 8u), RAX);
+            if (!copied[i]) {
+                a.lea(RCX, RBP, array, bytes);
+                a.mov_mr64(RCX, (int32_t)(i * 8u), RAX);
+                continue;
+            }
+            const uint32_t al = env->types[lv.type_id].align > 8 ? env->types[lv.type_id].align : 8;
+            at = (at + al - 1) & ~(al - 1);
+            if (size == 1 || size == 2 || size == 4 || size == 8) {
+                emit_load_bits((uint8_t)size, RAX);
+                a.lea(RCX, RBP, array, bytes);
+                if (size == 1) a.mov_mr8(RCX, (int32_t)at, RAX); else if (size == 2) a.mov_mr16(RCX, (int32_t)at, RAX);
+                else if (size == 4) a.mov_mr32(RCX, (int32_t)at, RAX); else a.mov_mr64(RCX, (int32_t)at, RAX);
+            } else if (size > 0) {
+                a.mov_rr64(RSI, RAX);
+                a.lea(RDI, RBP, array, bytes);
+                a.add_ri64(RDI, (int32_t)at);
+                a.mov_ri64(RCX, size);
+                a.rep_movsb();
+            }
+            at += size;
         }
         const uint32_t over = a.jmp_rel32();
 
@@ -7822,13 +7895,23 @@ struct FuncCompilerT {
         a.emit32(0);
         push_scope();
         const uint32_t outer = num_locals;
+        at = n * 8u;
         for (uint32_t i = 0; i < n; i++) {
-            const int32_t slot = alloc_stack(8, 8);
-            a.mov_rm64(RAX, RDI, (int32_t)(i * 8u));
-            a.mov_mr64(RBP, slot, RAX);
             const LocalVar lv = sc->locals[captured[i]];
+            const int32_t slot = alloc_stack(8, 8);
+            if (copied[i]) {
+                const TypeRec& t = env->types[lv.type_id];
+                const uint32_t al = t.align > 8 ? t.align : 8;
+                at = (at + al - 1) & ~(al - 1);
+                a.mov_rr64(RAX, RDI);
+                a.add_ri64(RAX, (int32_t)at);
+                at += t.size;
+            } else {
+                a.mov_rm64(RAX, RDI, (int32_t)(i * 8u));
+            }
+            a.mov_mr64(RBP, slot, RAX);
             if (num_locals < FC_MAX_LOCALS) {
-                add_local(lv.name_hash, 0, lv.name_len, lv.type_id, slot, lv.kind == 4 ? 4 : 5);
+                add_local(lv.name_hash, 0, lv.name_len, lv.type_id, slot, lv.kind == 4 ? 4 : 5, copied[i] ? 0 : 1);
                 sc->locals[num_locals - 1].name_off = lv.name_off;
             } else fail(FE_MANY_LOCALS);
         }
@@ -7842,16 +7925,34 @@ struct FuncCompilerT {
         a.ret();
 
         a.patch_branch(over, a.pos);
-        a.lea(RSI, RBP, array, n * 8u);
-        a.mov_rm64(RDX, RBP, threads_slot);
-        a.xor_rr32(RCX, RCX);
         a.mov_rr64(R11, RSP);
-        a.sub_ri64(RSP, 16);
+        a.sub_ri64(RSP, task ? 48 : 16);
         a.and_ri64(RSP, -16);
-        a.mov_mr64(RSP, 0, R11);
+        a.mov_mr64(RSP, task ? 32 : 0, R11);
+        if (task) {
+            a.mov_rm64(RAX, RBP, args[1]);
+            a.mov_mr64(RSP, 0, RAX);                    // flags
+            a.mov_rm64(RAX, RBP, args[2]);
+            a.mov_mr64(RSP, 8, RAX);                    // depend
+            a.mov_rm64(RAX, RBP, args[3]);
+            a.mov_mr64(RSP, 16, RAX);                   // priority
+            a.xor_rr32(RAX, RAX);
+            a.mov_mr64(RSP, 24, RAX);                   // detach
+            a.mov_rm64(R9, RBP, args[0]);
+            a.test_rr32(R9, R9);
+            a.setcc(CC_NE, RAX);
+            a.mov_rr64(R9, RAX);                        // if
+            a.xor_rr32(RDX, RDX);                       // no function to copy with
+            a.mov_ri32(RCX, bytes ? bytes : 8);
+            a.mov_ri32(R8, align);
+        } else {
+            a.mov_rm64(RDX, RBP, args[0]);
+            a.xor_rr32(RCX, RCX);
+        }
+        a.lea(RSI, RBP, array, bytes ? bytes : 8);
         a.patch_branch(a.lea_label(RDI), entry);
-        a.call_sym((uint32_t)find_or_add_extern_func("GOMP_parallel", 13, TID_VOID));
-        a.mov_rm64(RSP, RSP, 0);
+        a.call_sym((uint32_t)(task ? find_or_add_extern_func("GOMP_task", 9, TID_VOID) : find_or_add_extern_func("GOMP_parallel", 13, TID_VOID)));
+        a.mov_rm64(RSP, RSP, task ? 32 : 0);
         stmt_terminated = false;
     }
 
@@ -7865,7 +7966,7 @@ struct FuncCompilerT {
         if (k == TK_STATIC_ASSERT) {
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN); cur.match(TK_SEMI); return;
         }
-        if (k == TK_PARALLEL) { gen_parallel(depth + 1); return; }
+        if (k == TK_PARALLEL) { gen_outlined(depth + 1); return; }
         if (k == TK_ASM) {
             if constexpr (ENABLE_INLINE_ASM) {
                 uint64_t pt_asm0 = prof ? clock64() : 0ULL;

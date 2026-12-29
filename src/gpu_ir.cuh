@@ -37,7 +37,7 @@ enum IrOpcode : uint8_t {
     IR_MOVSXD_RR,
     IR_LEA,
     IR_LEA_RIP_RELOC,
-    IR_MOV_RIP_GOT,
+    IR_MOV_RIP_GOT,  // r2 = 1: address of a __thread variable
     IR_MOV_SYM_32S,
     IR_ADD_RR64, IR_SUB_RR64, IR_AND_RR64, IR_OR_RR64, IR_XOR_RR64, IR_CMP_RR64, IR_TEST_RR64,
     IR_ADD_RR32, IR_SUB_RR32, IR_AND_RR32, IR_OR_RR32, IR_XOR_RR32, IR_CMP_RR32, IR_TEST_RR32,
@@ -189,7 +189,7 @@ struct X64IrRec {
     __device__ __forceinline__ void lea_rip_reloc(uint8_t d, uint32_t tid, int32_t addend, uint8_t tkind) {
         emit_ir(IR_LEA_RIP_RELOC, d, tkind, tid, (uint32_t)addend);
     }
-    __device__ __forceinline__ void mov_rip_got(uint8_t d, uint32_t sym_id) { emit_ir(IR_MOV_RIP_GOT, d, 0, sym_id); }
+    __device__ __forceinline__ void mov_rip_got(uint8_t d, uint32_t sym_id, bool tls = false) { emit_ir(IR_MOV_RIP_GOT, d, tls ? 1 : 0, sym_id); }
     __device__ __forceinline__ void mov_sym_32s(uint8_t d, uint32_t sym_id) { emit_ir(IR_MOV_SYM_32S, d, 0, sym_id); }
 
     __device__ __forceinline__ void add_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_ADD_RR64, d, s); }
@@ -1070,7 +1070,7 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_MOVSXD_RR:  a.movsxd_rr(o.r1, o.r2); break;
             case IR_LEA:        a.lea(o.r1, o.r2, (int32_t)(int64_t)o.imm); break;
             case IR_LEA_RIP_RELOC: a.lea_rip_reloc(o.r1, (uint32_t)o.imm, (int32_t)o.aux, o.r2); break;
-            case IR_MOV_RIP_GOT:   a.mov_rip_got(o.r1, (uint32_t)o.imm); break;
+            case IR_MOV_RIP_GOT:   a.mov_rip_got(o.r1, (uint32_t)o.imm, o.r2 != 0); break;
             case IR_MOV_SYM_32S:   a.mov_sym_32s(o.r1, (uint32_t)o.imm); break;
             case IR_ADD_RR64: a.add_rr64(o.r1, o.r2); break;
             case IR_SUB_RR64: a.sub_rr64(o.r1, o.r2); break;

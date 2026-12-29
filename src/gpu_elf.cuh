@@ -798,6 +798,7 @@ static __global__ void k_elf_emit_tus(
             const CustomSecRec& cs = env.custom_secs[c];
             uint32_t shtype  = cs.is_nobits ? 8u : 1u;
             uint64_t shflags = cs.is_exec ? 6ULL : (cs.is_write ? 3ULL : 2ULL);
+            if (cs.is_tls) shflags |= 0x400ULL; // SHF_TLS
             uint64_t shalign = cs.align ? (uint64_t)cs.align : 1ULL;
             sh[5u + c] = {s_csec_shname[c], shtype, shflags, 0, s_csec_off[c], cs.size, 0, 0, shalign, 0};
         }
@@ -888,6 +889,7 @@ static __global__ void k_elf_emit_tus(
                 uint8_t sec     = __ldg(&s.section);
                 uint8_t bind = is_local ? 0u : (is_weak ? 2u : 1u);
                 uint8_t stt  = is_def ? ((kind == SYM_FUNC) ? 2u : 1u) : 0u;
+                if (__ldg(&s.is_tls)) stt = 6u; // STT_TLS
                 uint16_t shndx = ELF_SHN_UNDEF;
                 if (is_def) {
                     if (sec >= 1u && sec <= 4u) shndx = sec;

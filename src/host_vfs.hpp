@@ -13,6 +13,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <functional>
+#include "host_omp.hpp"
 #include "host_os.hpp"
 #include <dirent.h>
 #include <time.h>
@@ -869,6 +870,7 @@ struct HostVfsBuilder {
         buf.data()[rd] = '\n';
         buf.data()[rd + 1] = '\0';
 
+        if (host_omp::enabled()) host_omp::rewrite_pragmas(buf.data(), rd);
         std::vector<VfsIncReq> incs;
         scan_cr_and_includes_avx2(buf.data(), rd, incs);
 
@@ -1734,7 +1736,7 @@ struct HostVfsBuilder {
         DaemonVfsCache* dcache = nullptr,
         const std::string& sysroot = "")
     {
-        daemon_cache = dcache;
+        daemon_cache = host_omp::enabled() ? nullptr : dcache;  // it keeps files as they are on the disk
         close_inc_dir_fds();
         cur_data_off = 0;
         payloads.clear();
@@ -1815,7 +1817,6 @@ struct HostVfsBuilder {
             "#define __UINT16_TYPE__ unsigned short\n"
             "#define __UINT32_TYPE__ unsigned int\n"
             "#define __UINT64_TYPE__ unsigned long\n"
-            "#define _Pragma(x)\n"
             "#define static_assert _Static_assert\n";
         {
             // SOURCE_DATE_EPOCH: https://reproducible-builds.org/specs/source-date-epoch/
@@ -1829,6 +1830,8 @@ struct HostVfsBuilder {
             else snprintf(line, sizeof(line), "#define __DATE__ \"??? ?? ????\"\n#define __TIME__ \"??:??:??\"\n");
             pd += line;
         }
+        // With OpenMP, host_omp.hpp reads the operator, whose argument can be made by a macro.
+        pd += host_omp::enabled() ? "#define _OPENMP 201511\n" : "#define _Pragma(x)\n";
         // Atomic operations of gcc, by the one operation that the code generator knows, see gen_atomic_op.
         pd +=
             "#define __atomic_load_n(p,m) __gpucc_atomic(0,p)\n"

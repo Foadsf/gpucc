@@ -127,7 +127,7 @@ struct CustomSecRec {
     uint8_t  is_exec;    // SHF_ALLOC | SHF_EXECINSTR
     uint8_t  is_write;   // SHF_WRITE (0 => read-only SHF_ALLOC)
     uint8_t  is_nobits;  // SHT_NOBITS (.bss*)
-    uint8_t  pad;
+    uint8_t  is_tls;     // SHF_TLS (.tdata)
     uint32_t align;      // max alignment of items in this section
     uint32_t size;       // computed in k_elf_layout_tus
     uint32_t reloc_cnt;  // computed in k_elf_layout_tus
@@ -156,6 +156,7 @@ struct SymRec {
     uint8_t  is_weak;       // __attribute__((weak)) -> STB_WEAK
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
+    uint8_t  is_tls;        // __thread: every thread has its own
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
     uint32_t asm_name_off;  // optional __asm__("...") override in d_src (0 if none)
@@ -800,7 +801,8 @@ __device__ inline uint8_t tu_get_or_add_custom_sec(
 
     uint64_t h = fnv1a_hash(nm, name_len);
     // Determine write flag: writable unless exec or const-without-.data-prefix
-    bool force_write = (name_len >= 5 && dev_streq_cstr(nm, 5, ".data")) ||
+    bool force_write = (name_len == 6 && dev_streq_cstr(nm, 6, ".tdata")) ||
+                       (name_len >= 5 && dev_streq_cstr(nm, 5, ".data")) ||
                        (name_len >= 4 && dev_streq_cstr(nm, 4, ".bss")) ||
                        (name_len >= 10 && dev_streq_cstr(nm, 10, ".init.data")) ||
                        (name_len >= 11 && dev_streq_cstr(nm, 11, ".init.setup")) ||
@@ -829,7 +831,7 @@ __device__ inline uint8_t tu_get_or_add_custom_sec(
     cs.is_exec   = is_exec ? 1 : 0;
     cs.is_write  = want_write ? 1 : 0;
     cs.is_nobits = force_nobits ? 1 : 0;
-    cs.pad       = 0;
+    cs.is_tls    = (name_len == 6 && dev_streq_cstr(nm, 6, ".tdata")) ? 1 : 0;
     cs.align     = align ? align : 1;
     cs.size      = 0;
     cs.reloc_cnt = 0;

@@ -240,7 +240,7 @@ enum TokKind : uint8_t {
     TK_BUILTIN_CHOOSE_EXPR, // __builtin_choose_expr
     TK_BUILTIN_TYPES_COMPAT,// __builtin_types_compatible_p
     TK_BUILTIN_TRAP,        // __builtin_trap
-    TK_PARALLEL,            // __gpucc_parallel, see host_omp.hpp
+    TK_PARALLEL,            // __gpucc_parallel and __gpucc_task, see gen_outlined
     TK_ATOMIC_OP,           // __gpucc_atomic, see gen_atomic_op
     TK_BUILTIN_PREFETCH,    // __builtin_prefetch
     TK_BUILTIN_EXTRACT_RET, // __builtin_extract_return_addr
@@ -419,7 +419,7 @@ enum FuncError : uint8_t {
     FE_NONE = 0,
     FE_UNDECLARED, FE_NO_MEMBER, FE_SEMI, FE_SYNTAX, FE_NO_LABEL, FE_STRAY_JUMP,
     FE_MANY_LOCALS, FE_MANY_JUMPS, FE_MANY_LABELS, FE_MANY_CASES, FE_MANY_ARGS, FE_DEEP, FE_ASM, FE_MANY_FIELDS, FE_ASSIGN,
-    FE_PARALLEL, FE_ATOMIC
+    FE_PARALLEL, FE_ATOMIC, FE_TASK_VLA, FE_ARRAY_INIT
 };
 
 // ============================================================

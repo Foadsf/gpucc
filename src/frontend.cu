@@ -2,6 +2,36 @@
 #include "gpu_preprocess.cuh"
 #include "gpu_lexer.cuh"
 #include "gpu_struct_index.cuh"
+#include "host_omp.hpp"
+
+// Replaces the preprocessed text of files with OpenMP directives by plain C.
+static void lower_openmp(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus) {
+    std::vector<TuDesc> tus(num_tus);
+    std::string all(ts.src_size, '\0'), out;
+    CUDA_CHECK(cudaMemcpy(tus.data(), d_tus, sizeof(TuDesc) * num_tus, cudaMemcpyDeviceToHost));
+    if (ts.src_size) CUDA_CHECK(cudaMemcpy(&all[0], ts.d_src, ts.src_size, cudaMemcpyDeviceToHost));
+    if (!host_omp::Lowering::needed(all)) return;
+    out.reserve(all.size() + all.size() / 4);
+    for (uint32_t t = 0; t < num_tus; t++) {
+        std::string_view text = std::string_view(all).substr(tus[t].pp_off, tus[t].pp_len);
+        const uint32_t at = (uint32_t)out.size();
+        const size_t end = text.find('\0') == std::string_view::npos ? text.size() : text.find('\0');  // the lexer stops there
+        if (host_omp::Lowering::needed(text)) out += host_omp::Lowering(text.substr(0, end), host_diag::files()[t]).run();
+        else out += text.substr(0, end);
+        out += text.substr(end);
+        tus[t].pp_off = at;
+        tus[t].pp_len = (uint32_t)(out.size() - at);
+    }
+    if (out.size() + 64 > ts.src_cap) {
+        cudaFree(ts.d_src);
+        ts.src_cap = (uint32_t)(out.size() + out.size() / 8 + 65536);
+        CUDA_CHECK(cudaMalloc(&ts.d_src, ts.src_cap));
+    }
+    ts.src_size = (uint32_t)out.size();
+    CUDA_CHECK(cudaMemcpy(ts.d_src, out.data(), out.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_tus, tus.data(), sizeof(TuDesc) * num_tus, cudaMemcpyHostToDevice));
+    if (getenv("GPUCC_TRACE_OPENMP")) fprintf(stderr, "%s\n", out.c_str());
+}
 
 void gpu_run_frontend(
     const GpuVfs& vfs,
@@ -13,6 +43,7 @@ void gpu_run_frontend(
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
     if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
     run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id);
+    if (host_omp::enabled()) lower_openmp(ts, d_tus, num_tus);
     prof.total_pp_bytes = ts.src_size;
     if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
     run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms);

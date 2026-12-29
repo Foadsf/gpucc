@@ -224,6 +224,7 @@ enum SpecFlags : uint16_t {
     SF_SEG_GS   = 1 << 10,
     SF_SEG_FS   = 1 << 11,
     SF_ATOMIC   = 1 << 12,
+    SF_THREAD   = 1 << 13,
 };
 
 struct DeclAttrInfo {
@@ -254,7 +255,8 @@ struct LocalVar {
     uint32_t name_len;
     uint32_t type_id;
     int32_t  rbp_off;     // negative offset from rbp (or sym_id if is_static/is_enum/is_typedef)
-    uint8_t  kind;        // 0=stack local, 1=static local (sym_id in rbp_off), 2=local typedef, 3=local enumval, 4=VLA ptr at [rbp+rbp_off]
+    uint8_t  kind;        // 0=stack local, 1=static local (sym_id in rbp_off), 2=local typedef, 3=local enumval, 4=VLA ptr at [rbp+rbp_off],
+                          // 5=address of the variable at [rbp+rbp_off]; for 4 and 5, enum_val is 1 if a parallel region shares it
     uint8_t  known_kind;  // 0=runtime, 1=known compile-time int (enum_val), 2=known global sym+off (known_sym_id, enum_val)
     int16_t  prev_local;  // previous local index in local_hash bucket (-1 = none)
     int32_t  known_sym_id;
@@ -372,6 +374,7 @@ __device__ inline void skip_gnu_attrs(
     while (cur.pos < cur.end) {
         uint8_t k = cur.kind();
         if (k == TK_EXTENSION || k == TK_NORETURN || k == TK_THREAD) {
+            if (k == TK_THREAD) flags |= SF_THREAD;
             cur.pos++;
             continue;
         }
@@ -554,6 +557,18 @@ __device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, con
 
 static __device__ __noinline__ int64_t eval_const_expr_lt(
     TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth);
+
+// Variables with __thread are in the section .tdata, which every thread gets a copy of. That includes those that start
+// with zeros.
+static __device__ __noinline__ void use_tls_section(TuEnv& env, DeclAttrInfo& attr) {
+    if (attr.sec_len > 0) return;
+    static constexpr char NAME[] = ".tdata";
+    const uint32_t off = atomicAdd(&env.synth_used, (uint32_t)sizeof(NAME));
+    if (off + sizeof(NAME) > env.synth_cap) return;
+    for (uint32_t i = 0; i < sizeof(NAME); i++) env.synth_names[off + i] = NAME[i];
+    attr.sec_off = 0x80000000u | off;
+    attr.sec_len = sizeof(NAME) - 1;
+}
 
 static __device__ __noinline__ uint32_t resolve_expr_type_id(TokCursor tc, TuEnv& env, const LocalTypedefTable* ltabs, int depth);
 
@@ -828,7 +843,11 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
                 TokCursor asub{tc.ts, sub_s, sub_e, tc.dscr};
                 const uint32_t pt = resolve_expr_type_id(asub, env, ltabs, depth + 1);
                 res_tid = UINT32_MAX;
-                if (pt < env.max_types && (env.types[pt].kind == TY_PTR || env.types[pt].kind == TY_ARRAY)) res_tid = tu_plain_type(env, env.types[pt].base);
+                if (pt < env.max_types && (env.types[pt].kind == TY_PTR || env.types[pt].kind == TY_ARRAY)) {
+                    res_tid = tu_plain_type(env, env.types[pt].base);
+                    while (op == 7 && env.types[res_tid].kind == TY_ARRAY) res_tid = env.types[res_tid].base;
+                    if (op == 7) res_tid = tu_make_ptr(env, res_tid);
+                }
             }
             break;
         }
@@ -3755,7 +3774,8 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
     while (pos < end) {
         uint8_t k = __ldg(kinds + pos);
         switch (k) {
-            case TK_EXTENSION: case TK_NORETURN: case TK_THREAD:
+            case TK_THREAD: fl |= SF_THREAD; pos++; continue;
+            case TK_EXTENSION: case TK_NORETURN:
                 pos++; continue;
             case TK_ATTRIBUTE: case TK_ALIGNAS: case TK_ASM:
                 cur.pos = pos;
@@ -5509,6 +5529,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         if (asm_len > 0) { env.syms[sid].asm_name_off = asm_off; env.syms[sid].asm_name_len = asm_len; }
                     }
 
+                    if ((dflags & SF_THREAD) && sid >= 0) { env.syms[sid].is_tls = 1; use_tls_section(env, dattr); }
                     if (has_init && sid >= 0) {
                         const TypeRec& vt = env.types[decl_tid];
                         uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
@@ -7849,7 +7870,8 @@ __device__ inline bool try_exec_fast_extern_var_dev(
     auto skip_benign_attrs = [&](uint32_t& pos) -> bool {
         while (pos < semi_p) {
             uint8_t ak = __ldg(kinds + pos);
-            if (ak == TK_EXTENSION || ak == TK_THREAD || ak == TK_NORETURN) { pos++; continue; }
+            if (ak == TK_THREAD) return false;
+            if (ak == TK_EXTENSION || ak == TK_NORETURN) { pos++; continue; }
             if (ak == TK_ATTRIBUTE) {
                 pos++;
                 if (pos >= semi_p || __ldg(kinds + pos) != TK_LPAREN) continue;
@@ -7881,7 +7903,8 @@ __device__ inline bool try_exec_fast_extern_var_dev(
     uint32_t ctid = UINT32_MAX;
     while (p < semi_p) {
         uint8_t pk = __ldg(kinds + p);
-        if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT || pk == TK_EXTENSION || pk == TK_THREAD) { p++; continue; }
+        if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT || pk == TK_EXTENSION) { p++; continue; }
+        if (pk == TK_THREAD) return false;
         if (pk == TK_ATTRIBUTE) { if (!skip_benign_attrs(p)) return false; continue; }
         if (pk == TK_VOID) { hv = true; p++; continue; }
         if (pk == TK_BOOL) { hb = true; p++; continue; }
@@ -10750,6 +10773,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 if (asm_len > 0) { env.syms[sid].asm_name_off = asm_off; env.syms[sid].asm_name_len = asm_len; }
                             }
 
+                            if ((dflags & SF_THREAD) && sid >= 0) { env.syms[sid].is_tls = 1; use_tls_section(env, dattr); }
                             if (has_init && sid >= 0) {
                                 ensure_type_complete(env, &ts, decl_tid, (DeclScratchHdr*)dscr, 0);
                                 const TypeRec& vt = env.types[decl_tid];

@@ -90,6 +90,7 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("_Generic"):              return (len == 8)  ? TK_GENERIC : TK_IDENT;
         case lex_kw_hash("__gpucc_atomic"):        return (len == 14) ? TK_ATOMIC_OP : TK_IDENT;
         case lex_kw_hash("__gpucc_parallel"):      return (len == 16) ? TK_PARALLEL : TK_IDENT;
+        case lex_kw_hash("__gpucc_task"):          return (len == 12) ? TK_PARALLEL : TK_IDENT;
         case lex_kw_hash("__auto_type"):           return (len == 11) ? TK_AUTO_TYPE : TK_IDENT;
         case lex_kw_hash("_Complex"):              return (len == 8)  ? TK_COMPLEX : TK_IDENT;
         case lex_kw_hash("_Alignof"):              return (len == 8)  ? TK_ALIGNOF : TK_IDENT;
