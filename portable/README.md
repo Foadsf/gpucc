@@ -52,11 +52,11 @@ run `make spirv` and copy `build-portable/lexer.spv` there. `CPU=-march=native` 
 | MPI | the whole compiler, files spread over ranks | works; needs a common file system |
 | OpenCL with SPIR-V | 4 of 5 lexer kernels, **used by the compiler** | same object files as with the CPU backend on Intel HD 4400 and Mesa llvmpipe |
 | SYCL compiler (AdaptiveCpp PCUDA) | the same 4 kernels | same results on its CPU device and, through PTX, on a GeForce GT 735M; not on Intel |
-| CUDA (`nvcc`) | the whole compiler | NVCC_STATE |
+| CUDA (`nvcc`) | the whole compiler | compiles with nvcc 11.8 for `sm_80`; not linked or run, for lack of such a GPU |
 | Vulkan, OpenGL | nothing | see below |
 
 SQLite 3.50.4, one file of 262,916 lines, on an i7-4500U laptop from 2013 (2 cores, 4 threads): gpucc
-0.8 to 1.6 s from run to run, `gcc -O0` 7.7 to 8.3 s. The lexer kernels in the test programs, on the same
+0.9 to 1.3 s from run to run, `gcc -O0` 8.4 s. The lexer kernels in the test programs, on the same
 file without preprocessing (9 MB), about: CPU 0.41 s, HD 4400 0.44 s, GT 735M
 0.26 s. The two GPU times include scans on the CPU and copies.
 

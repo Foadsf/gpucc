@@ -50,6 +50,7 @@ template <class T> __device__ __forceinline__ T __ldg(const T* p) { return *p; }
 __device__ __forceinline__ int __popc(uint32_t v) { return __builtin_popcount(v); }
 __device__ __forceinline__ int __ffs(int v)       { return v ? __builtin_ctz((unsigned)v) + 1 : 0; }
 __device__ __forceinline__ int __clz(uint32_t v)  { return v ? __builtin_clz(v) : 32; }
+__device__ __forceinline__ int __clzll(uint64_t v) { return v ? __builtin_clzll(v) : 64; }
 
 extern "C" __device__ __attribute__((const)) double _Z5ldexpdi(double, int);
 extern "C" __device__ __attribute__((const)) double _Z3powdd(double, double);
