@@ -56,6 +56,7 @@ inline size_t find_line(const std::string& file, std::string_view line, size_t f
 
 inline const char* text(uint32_t code) {
     switch (code) {
+        case FE_ASM_TEXT:    return "this code generator cannot compile this asm statement; use --arch=D";
         case FE_ATOMIC:      return "no atomic access to objects of this type";
         case FE_TASK_VLA:    return "a task cannot copy an array of variable length; name it in a shared clause";
         case FE_ARRAY_INIT:  return "an array needs a list or a string to start with";

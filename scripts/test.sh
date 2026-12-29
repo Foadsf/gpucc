@@ -1,0 +1,58 @@
+#!/bin/sh
+# All tests that need a Linux machine with a C compiler and its libraries:  sh scripts/test.sh GPUCC [OUTPUT_DIR]
+# CC links with gpucc's objects, so both must agree on calls, thread-local variables and OpenMP.
+gpucc=$1
+out=${2:-test-out}
+cc=${CC:-cc}
+[ -x "$gpucc" ] || { echo "usage: sh scripts/test.sh GPUCC [OUTPUT_DIR]"; exit 2; }
+mkdir -p "$out"
+rm -f "$out"/*.failed
+
+# check NAME COMMAND...: runs the command and shows the last line of its output, or all of it after an error
+check() {
+  name=$1; shift
+  if "$@" > "$out/$name.log" 2>&1; then echo "ok      $name: $(tail -n 1 "$out/$name.log" | cut -c 1-100)"
+  else echo "FAILED  $name"; tail -n 20 "$out/$name.log"; : > "$out/$name.failed"; fi
+}
+# program NAME ARGUMENTS...: compiles, links and runs
+program() { p=$1; shift; "$gpucc" "$@" -lm -pthread -o "$out/$p" && "$out/$p"; }
+threads() { for n in 1 2 4 13; do OMP_NUM_THREADS=$n "$1" || return 1; done; }
+openmp() { "$gpucc" "--arch=$1" -fopenmp tests/openmp.c -o "$out/openmp$1" && threads "$out/openmp$1"; }
+# Half of the program by gpucc and half by CC, both ways, with addresses that are fixed and that are not.
+tls() {
+  "$gpucc" "--arch=$1" -c -DOTHER tests/tls.c -o "$out/tls$1a.o" && "$gpucc" "--arch=$1" -c tests/tls.c -o "$out/tls$1b.o" &&
+  "$cc" -w -c -DOTHER tests/tls.c -o "$out/tls$1c.o" && "$cc" -w -c tests/tls.c -o "$out/tls$1d.o" || return 1
+  for pair in "a b" "a d" "c b"; do for how in -pie -no-pie; do
+    "$cc" $how "$out/tls$1${pair% *}.o" "$out/tls$1${pair#* }.o" -pthread -o "$out/tls$1" && "$out/tls$1" || return 1
+  done; done
+}
+refused() {
+  n=0
+  for f in tests/errors/*.c tests/errors/openmp/*.c; do
+    case $f in */openmp/*) flag=-fopenmp ;; *) flag= ;; esac
+    # Syntax errors outside functions are only noticed by --arch=D.
+    case $1$f in [ABC]*/junk.c) continue ;; [ABC]*/errors/asm.c) want="asm statements outside functions" ;;
+      *) want=$(sed -n 's,^// ERROR: ,,p' "$f") ;; esac
+    if "$gpucc" "--arch=$1" $flag -c "$f" -o "$out/bad$1.o" 2> "$out/bad$1.txt"; then echo "$f: accepted"; return 1; fi
+    grep -qF "$want" "$out/bad$1.txt" || { echo "$f: expected: $want"; cat "$out/bad$1.txt"; return 1; }
+    n=$((n + 1))
+  done
+  echo "$n wrong programs refused"
+}
+
+check c99 program c99 tests/c99_torture.c &
+check kernel_features program kernel_features -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c &
+check asm program asm tests/asm_torture.c &
+check asm_file_scope program asm_file_scope tests/asm_file_scope.c &
+wait
+for a in A B C D; do
+  asm=-DNO_ASM; [ $a = D ] && asm=
+  check "known-$a" program "known-$a" --arch=$a $asm tests/portable/known.c &
+  check "atomics-$a" program "atomics-$a" --arch=$a tests/portable/atomics.c &
+  check "tls-$a" tls $a &
+  check "refused-$a" refused $a &
+  wait
+  check "openmp-$a" openmp $a
+done
+if ls "$out"/*.failed > /dev/null 2>&1; then echo "some tests failed"; exit 1; fi
+echo "all tests passed"

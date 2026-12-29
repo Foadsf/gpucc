@@ -4671,8 +4671,9 @@ __global__ void k_mini_gas_count(
     if (tid == 0u) {
         uint32_t top_b = 0u;
         for (uint32_t k = 0; k < env.num_top_asms && k < MAX_TOP_ASMS; k++) top_b += env.top_asm_lens[k];
-        s_tot[5] = top_b;
-        s_tot[4] = top_b;
+        // Added, not stored: another warp may have added its own bytes already.
+        atomicAdd(&s_tot[5], top_b);
+        atomicAdd(&s_tot[4], top_b);
     }
 
     const TuDesc& td = d_tus[tu];
@@ -5242,16 +5243,15 @@ __global__ void k_find_open_brace(
 }
 
 // Reports what the parser could not compile, with the source line where it is known. Returns false after an error.
-static bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const TuDesc* d_tus,
-                          const TuEnv* d_envs, const FuncJob* d_jobs, uint32_t num_tus, uint32_t total_funcs)
+// The other code generators call it too.
+bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const TuDesc* d_tus,
+                   const TuEnv* d_envs, uint32_t num_tus, const std::vector<FuncJob>& jobs)
 {
     std::vector<TuDesc>  tus(num_tus);
     std::vector<TuEnv>   envs(num_tus);
-    std::vector<FuncJob> jobs(total_funcs);
     std::vector<uint32_t> brace(num_tus, UINT32_MAX);
     CUDA_CHECK(cudaMemcpy(tus.data(), d_tus, sizeof(TuDesc) * num_tus, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(envs.data(), d_envs, sizeof(TuEnv) * num_tus, cudaMemcpyDeviceToHost));
-    if (total_funcs) CUDA_CHECK(cudaMemcpy(jobs.data(), d_jobs, sizeof(FuncJob) * total_funcs, cudaMemcpyDeviceToHost));
     uint32_t* d_brace = nullptr;
     CUDA_CHECK(cudaMalloc(&d_brace, sizeof(uint32_t) * num_tus));
     CUDA_CHECK(cudaMemset(d_brace, 0xFF, sizeof(uint32_t) * num_tus));
@@ -5304,6 +5304,8 @@ static bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts
         if (e.decl_full & 4u) report(t, UINT32_MAX, "", "an array is larger than 2 GB");
         if (e.decl_full & 8u) report(t, UINT32_MAX, "", "a type or an initializer is nested too deeply");
         if (e.decl_full & 16u) report(t, UINT32_MAX, "", "too many asm statements outside functions");
+        if (e.decl_full & 32u) report(t, UINT32_MAX, "", "this code generator cannot compile asm statements outside functions; use --arch=D");
+        if (e.decl_full & 64u) report(t, UINT32_MAX, "", "too many functions");
         if (e.bss_size > 0x7FFFFFFFu) report(t, UINT32_MAX, "", "more than 2 GB of uninitialized data");
         full("types", e.num_types, e.max_types);
         full("struct members", e.num_fields, e.max_fields);
@@ -6338,7 +6340,11 @@ void gpu_run_backend_arch_d(
         fflush(stderr);
     }
 
-    if (!report_errors(ts, pch_ts, d_tus, d_envs, d_jobs, num_tus, total_funcs)) return;
+    {
+        std::vector<FuncJob> h_jobs(total_funcs);
+        if (total_funcs) CUDA_CHECK(cudaMemcpy(h_jobs.data(), d_jobs, sizeof(FuncJob) * total_funcs, cudaMemcpyDeviceToHost));
+        if (!report_errors(ts, pch_ts, d_tus, d_envs, num_tus, h_jobs)) return;
+    }
 
     // ========================================================
     // Kernel D2: 32-Lane Warp-Cooperative Peephole + SMEM RegAlloc!

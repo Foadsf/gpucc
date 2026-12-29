@@ -223,9 +223,28 @@ jobs:
       - run: make -j4 -f portable/Makefile
       - run: make -f portable/Makefile test
       - run: make -f portable/Makefile selfhost
+      - name: Random OpenMP programs, compared with gcc
+        run: python3 scripts/fuzz_openmp.py build-portable/gpucc 1 60 fuzz
+
+  hpc:
+    name: OpenMP, MPI, OpenCL, Vulkan and OpenGL programs
+    needs: executable
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: bin-linux-x86_64, path: dist }
+      - name: Interfaces and the devices that Mesa and PoCL make of the processor
+        run: |
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -qy openmpi-bin libopenmpi-dev opencl-c-headers ocl-icd-opencl-dev pocl-opencl-icd \
+            libvulkan-dev mesa-vulkan-drivers libegl-dev libegl-mesa0 libgl-dev libgl1-mesa-dri > /dev/null
+      - run: chmod +x dist/* && sh scripts/test.sh dist/gpucc-linux-x86_64
+      - run: sh scripts/hpc.sh dist/gpucc-linux-x86_64 need
 
   publish:
-    needs: [executable, linux, windows, macos, freebsd, same-output, native]
+    needs: [executable, linux, windows, macos, freebsd, same-output, native, hpc]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15

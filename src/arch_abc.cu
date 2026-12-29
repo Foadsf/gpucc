@@ -6,6 +6,11 @@
 #include "gpu_elf.cuh"
 #include <cub/cub.cuh>
 #include <chrono>
+#include <vector>
+
+// In arch_d.cu: reports what could not be compiled and returns false after an error.
+bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const TuDesc* d_tus,
+                   const TuEnv* d_envs, uint32_t num_tus, const std::vector<FuncJob>& jobs);
 
 __global__ void k_compact_func_jobs_c(
     const FuncJob* __restrict__ d_raw_jobs,
@@ -206,6 +211,20 @@ void gpu_run_backend_arch_c(
     uint32_t*      d_elf_szs  = nullptr;
     uint32_t*      d_elf_offs = nullptr;
     uint32_t*      d_sym_map  = nullptr;
+    uint8_t*       d_elf_buf  = nullptr;
+    auto release = [&] {
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+        cudaFree(d_all_types); cudaFree(d_all_fields); cudaFree(d_all_params);
+        cudaFree(d_all_syms); cudaFree(d_all_shash); cudaFree(d_all_thash);
+        cudaFree(d_all_rodata); cudaFree(d_all_data); cudaFree(d_all_drelocs); cudaFree(d_all_synth); cudaFree(d_all_csecs); cudaFree(d_all_cdata);
+        cudaFree(d_envs); cudaFree(d_jobs); cudaFree(d_code_arena); cudaFree(d_reloc_arena);
+        cudaFree(d_bumps); cudaFree(d_elf_out); cudaFree(d_elf_szs); cudaFree(d_elf_offs);
+        cudaFree(d_sym_map); cudaFree(d_elf_buf);
+    };
+    std::vector<FuncJob> h_jobs(total_funcs);
+    if (total_funcs) CUDA_CHECK(cudaMemcpy(h_jobs.data(), d_jobs, sizeof(FuncJob) * total_funcs, cudaMemcpyDeviceToHost));
+    if (!report_errors(ts, TokenStreamSoA{}, d_tus, d_envs, num_tus, h_jobs)) { release(); return; }
+
     CUDA_CHECK(cudaMalloc(&d_elf_out,  sizeof(ElfOutputDesc) * num_tus));
     CUDA_CHECK(cudaMalloc(&d_elf_szs,  sizeof(uint32_t) * (num_tus + 1)));
     CUDA_CHECK(cudaMalloc(&d_elf_offs, sizeof(uint32_t) * (num_tus + 1)));
@@ -223,7 +242,6 @@ void gpu_run_backend_arch_c(
     CUDA_CHECK(cudaMemcpy(&total_elf_bytes, d_elf_offs + num_tus, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     cudaFree(d_tmp);
 
-    uint8_t* d_elf_buf = nullptr;
     CUDA_CHECK(cudaMalloc(&d_elf_buf, total_elf_bytes + 64));
     if (total_elf_bytes > 0) CUDA_CHECK(cudaMemsetAsync(d_elf_buf, 0, total_elf_bytes));
     k_elf_emit_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, d_code_arena, d_reloc_arena,
@@ -262,13 +280,7 @@ void gpu_run_backend_arch_c(
     }
     prof.total_code_bytes = code_sum;
 
-    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-    cudaFree(d_all_types); cudaFree(d_all_fields); cudaFree(d_all_params);
-    cudaFree(d_all_syms); cudaFree(d_all_shash); cudaFree(d_all_thash);
-    cudaFree(d_all_rodata); cudaFree(d_all_data); cudaFree(d_all_drelocs); cudaFree(d_all_synth); cudaFree(d_all_csecs); cudaFree(d_all_cdata);
-    cudaFree(d_envs); cudaFree(d_jobs); cudaFree(d_code_arena); cudaFree(d_reloc_arena);
-    cudaFree(d_bumps); cudaFree(d_elf_out); cudaFree(d_elf_szs); cudaFree(d_elf_offs);
-    cudaFree(d_sym_map); cudaFree(d_elf_buf);
+    release();
 }
 #include <chrono>
 
@@ -533,6 +545,24 @@ static void run_arch_ab_common(
     uint32_t*      d_elf_szs  = nullptr;
     uint32_t*      d_elf_offs = nullptr;
     uint32_t*      d_sym_map  = nullptr;
+    uint8_t*       d_elf_buf  = nullptr;
+    auto release = [&] {
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+        cudaFree(d_all_types); cudaFree(d_all_fields); cudaFree(d_all_params);
+        cudaFree(d_all_syms); cudaFree(d_all_shash); cudaFree(d_all_thash);
+        cudaFree(d_all_rodata); cudaFree(d_all_data); cudaFree(d_all_drelocs); cudaFree(d_all_synth); cudaFree(d_all_csecs); cudaFree(d_all_cdata);
+        cudaFree(d_envs); cudaFree(d_raw_jobs); cudaFree(d_code_arena); cudaFree(d_reloc_arena);
+        cudaFree(d_bumps); cudaFree(d_elf_out); cudaFree(d_elf_szs); cudaFree(d_elf_offs);
+        cudaFree(d_sym_map); cudaFree(d_elf_buf);
+    };
+    std::vector<FuncJob> h_jobs;
+    for (const TuDesc& tu : h_tus) {
+        size_t at = h_jobs.size();
+        h_jobs.resize(at + tu.func_count);
+        if (tu.func_count) CUDA_CHECK(cudaMemcpy(&h_jobs[at], d_raw_jobs + tu.func_start, sizeof(FuncJob) * tu.func_count, cudaMemcpyDeviceToHost));
+    }
+    if (!report_errors(ts, TokenStreamSoA{}, d_tus, d_envs, num_tus, h_jobs)) { release(); return; }
+
     CUDA_CHECK(cudaMalloc(&d_elf_out,  sizeof(ElfOutputDesc) * num_tus));
     CUDA_CHECK(cudaMalloc(&d_elf_szs,  sizeof(uint32_t) * (num_tus + 1)));
     CUDA_CHECK(cudaMalloc(&d_elf_offs, sizeof(uint32_t) * (num_tus + 1)));
@@ -550,7 +580,6 @@ static void run_arch_ab_common(
     CUDA_CHECK(cudaMemcpy(&total_elf_bytes, d_elf_offs + num_tus, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     cudaFree(d_tmp);
 
-    uint8_t* d_elf_buf = nullptr;
     CUDA_CHECK(cudaMalloc(&d_elf_buf, total_elf_bytes + 64));
     if (total_elf_bytes > 0) CUDA_CHECK(cudaMemsetAsync(d_elf_buf, 0, total_elf_bytes));
     k_elf_emit_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_raw_jobs, d_code_arena, d_reloc_arena,
@@ -580,13 +609,7 @@ static void run_arch_ab_common(
     }
     prof.total_code_bytes = code_sum;
 
-    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-    cudaFree(d_all_types); cudaFree(d_all_fields); cudaFree(d_all_params);
-    cudaFree(d_all_syms); cudaFree(d_all_shash); cudaFree(d_all_thash);
-    cudaFree(d_all_rodata); cudaFree(d_all_data); cudaFree(d_all_drelocs); cudaFree(d_all_synth); cudaFree(d_all_csecs); cudaFree(d_all_cdata);
-    cudaFree(d_envs); cudaFree(d_raw_jobs); cudaFree(d_code_arena); cudaFree(d_reloc_arena);
-    cudaFree(d_bumps); cudaFree(d_elf_out); cudaFree(d_elf_szs); cudaFree(d_elf_offs);
-    cudaFree(d_sym_map); cudaFree(d_elf_buf);
+    release();
 }
 
 void gpu_run_backend_arch_a(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, CompileProfile& prof, CompiledObjResult& out) {

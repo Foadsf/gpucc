@@ -5269,6 +5269,7 @@ __device__ inline void run_tu_decl_pass_dev(
             if (cur.kind() == TK_LPAREN) {
                 uint32_t save_p = cur.pos;
                 cur.pos++; // consume '('
+                if (!env.asm_text) env.decl_full |= 32u;
                 if (cur.kind() == TK_STR && env.asm_text) {
                     // Decode concatenated file-scope asm("..." "...") string(s) into env.asm_text!
                     uint32_t a_s = cur.pos;
@@ -5285,6 +5286,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         cur.pos++;
                     }
                     if (dec_len > 0 && env.num_top_asms >= MAX_TOP_ASMS) env.decl_full |= 16u;
+                    else if (dec_len > 0 && !env.asm_text) env.decl_full |= 32u;
                     else if (dec_len > 0) {
                         uint32_t aoff = tu_alloc_asm_text(env, dec_len + 2);
                         if (aoff != UINT32_MAX) {
@@ -5460,7 +5462,7 @@ __device__ inline void run_tu_decl_pass_dev(
                             fj.func_flags = (is_si ? 1u : 0u) |
                                             ((dflags & SF_USED) ? 32u : 0u) |
                                             (is_static_cand ? 128u : 0u);
-                        }
+                        } else if (!is_si) env.decl_full |= 64u;
                     }
                     goto next_top_decl;
                 } else if (env.types[decl_tid].kind == TY_FUNC) {
@@ -7381,7 +7383,7 @@ __device__ inline void warp_flush_func_batch_inline(
                                     fj.code_off = 0; fj.code_len = 0; fj.reloc_off = 0; fj.reloc_count = 0;
                                     fj.text_sec_off = 0; fj.error_code = 0;
                                     fj.func_flags = (is_si ? 1u : 0u) | ((qf & SF_USED) ? 32u : 0u) | (is_sc ? 128u : 0u);
-                                }
+                                } else if (!is_si) env.decl_full |= 64u;
                                 deferred_arr[didx] = {tu_id, ws.fb_start[i], bs, be, (uint32_t)s, jslot, 1, 0, qf};
                             } else deferred_arr[didx].skip = 1;
                         }
@@ -7679,7 +7681,8 @@ __device__ inline bool try_exec_addressable_dev(
 __device__ inline void exec_top_asm_fast_dev(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t first_str, uint32_t after_last_str)
 {
-    if (!env.asm_text || first_str >= after_last_str) return;
+    if (first_str >= after_last_str) return;
+    if (!env.asm_text) { env.decl_full |= 32u; return; }
     // If we already hit the cap, peek ONLY at the first 48 bytes to see if it's `.export_symbol` or `.initcall`!
     bool at_cap = (env.num_top_asms >= MAX_TOP_ASMS);
     if (at_cap) {
@@ -10553,7 +10556,8 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                         if (cur.kind() == TK_LPAREN) {
                             uint32_t save_p = cur.pos;
                             cur.pos++;
-                            if (cur.kind() == TK_STR && env.asm_text) {
+                            if (!env.asm_text) env.decl_full |= 32u;
+                if (cur.kind() == TK_STR && env.asm_text) {
                                 uint32_t a_s = cur.pos;
                                 while (cur.kind() == TK_STR) cur.pos++;
                                 exec_top_asm_fast_dev(ts, env, a_s, cur.pos);

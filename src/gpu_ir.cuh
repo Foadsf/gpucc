@@ -90,6 +90,7 @@ struct alignas(16) IrOp {
 // X64IrRec: Drop-in IR Recorder matching X64Asm's API for Kernel D1
 // ============================================================
 struct X64IrRec {
+    static constexpr bool TEXT_ASM = true;  // an assembler sees the statements that have no known encoding
     IrOp*    ops;
     uint32_t pos;        // current IR instruction count
     uint32_t cap;

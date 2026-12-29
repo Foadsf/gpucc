@@ -263,6 +263,7 @@ struct ParFuncDesc {
     uint32_t snap_scope_depth;
     uint32_t snap_num_const_locals;
     int32_t  snap_branch_depth;
+    uint32_t body_s, body_e;
 
     LocalVar          snap_locals[FC_MAX_LOCALS];
     int16_t           snap_local_hash[256];
@@ -323,6 +324,10 @@ struct FuncCompilerT {
     bool         has_any_cleanup;     // O(1) guard for has_cleanup_in!
     uint32_t     num_const_locals;    // tracked known_kind==1 locals in sc->const_local_list
     uint64_t     const_local_bloom;   // 64-bit bloom filter of known_kind==1 local name_hashes!
+    uint32_t     body_s, body_e;      // tokens of the current function or inlined helper
+    const TokenStreamSoA* shared_ts[2]; // what shared_names is made of: [0] for the function, [1] for an inlined helper
+    uint32_t     shared_s[2];
+    uint64_t     shared_names[2][4];  // names of variables that can change without being named, by hash
     uint32_t     tu_id;
     uint32_t     const_local_gen;     // bumped when a new known_kind==1 local is added
     uint32_t     last_inval_gen;      // const_local_gen at last scan
@@ -370,9 +375,68 @@ struct FuncCompilerT {
     __device__ __forceinline__ void bump_const_memo() {
         const_memo_epoch++;
     }
+    // Does the name at token p get a new value, or can it get one through its address?
+    __device__ __noinline__ bool name_changes(uint32_t p, uint32_t s, uint32_t e, bool only_address = false) const {
+        uint32_t b = p, f = p + 1;
+        while (b > s && __ldg(cur.kinds + b - 1) == TK_LPAREN && f < e && __ldg(cur.kinds + f) == TK_RPAREN) { b--; f++; }  // (n)
+        const uint8_t nk = (f < e) ? __ldg(cur.kinds + f) : 0;
+        if (!only_address && (nk == TK_INC || nk == TK_DEC || (nk >= TK_ASSIGN && nk <= TK_OR_ASSIGN))) return true;
+        if (b <= s) return false;
+        const uint8_t pk = __ldg(cur.kinds + b - 1);
+        if (!only_address && (pk == TK_INC || pk == TK_DEC)) return true;
+        if (pk == TK_AMP) {
+            const uint8_t ppk = (b > s + 1) ? __ldg(cur.kinds + b - 2) : 0;
+            return ppk != TK_IDENT && ppk != TK_INT && ppk != TK_CHAR && ppk != TK_RBRACK;  // otherwise `a & n`. After `)` it can be both.
+        }
+        if (!only_address && pk == TK_STR && b < p) {  // "=r"(n) in an asm statement
+            const char* q = cur.src + __ldg(cur.offs + b - 1);
+            return __ldg(cur.lens + b - 1) >= 2u && (q[1] == '=' || q[1] == '+');
+        }
+        return false;
+    }
+    __device__ __forceinline__ bool is_known(uint32_t li) const { return sc->locals[li].kind == 0 && (sc->locals[li].known_kind == 1 || sc->locals[li].known_kind == 2); }
+    __device__ __forceinline__ void forget(int32_t li) {
+        if (li >= 0 && is_known((uint32_t)li)) { sc->locals[li].known_kind = 0; const_memo_epoch++; }
+    }
+    // Forget the variables that change somewhere in [s, e)
+    __device__ __noinline__ void forget_changed(uint32_t s, uint32_t e) {
+        if (!has_any_const_local) return;
+        for (uint32_t p = s; p < e; p++) {
+            if (__ldg(cur.kinds + p) != TK_IDENT) continue;
+            const uint64_t h = __ldg(cur.vals + p);
+            if (((const_local_bloom >> (h & 63u)) & 1ULL) && name_changes(p, s, e)) forget(find_local(h, cur.src + __ldg(cur.offs + p), __ldg(cur.lens + p)));
+        }
+    }
+    // Is the address of a variable with this name taken anywhere in the function, or is it volatile? Then nothing can be
+    // known after an assignment: `p = &n; n = 0; *p = 1;`
+    __device__ __noinline__ bool may_change_unseen(uint64_t name_hash) {
+        const uint32_t w = inline_depth > 0 ? 1u : 0u;
+        if (shared_ts[w] != cur.ts || shared_s[w] != body_s) {
+            shared_ts[w] = cur.ts; shared_s[w] = body_s;
+            for (int i = 0; i < 4; i++) shared_names[w][i] = 0ULL;
+            bool is_volatile = false;
+            for (uint32_t p = body_s; p < body_e; p++) {
+                const uint8_t k = __ldg(cur.kinds + p);
+                if (k == TK_VOLATILE) is_volatile = true;
+                else if (k == TK_SEMI || k == TK_LBRACE) is_volatile = false;
+                else if (k == TK_IDENT && (is_volatile || name_changes(p, body_s, body_e, true))) {
+                    const uint64_t h = __ldg(cur.vals + p);
+                    shared_names[w][(h >> 6) & 3u] |= 1ULL << (h & 63u);
+                }
+            }
+        }
+        return (shared_names[w][(name_hash >> 6) & 3u] >> (name_hash & 63u)) & 1ULL;
+    }
+    // After an assignment of a known value to a variable
+    __device__ __forceinline__ void now_known(int32_t li, int64_t value) {
+        if (may_change_unseen(sc->locals[li].name_hash)) return;
+        sc->locals[li].known_kind = 1;
+        sc->locals[li].enum_val   = value;
+        register_const_local((uint32_t)li);
+    }
     __device__ __forceinline__ void register_const_local(uint32_t idx) {
         // The known value is what the variable holds: the initializer converted to its type.
-        {
+        if (sc->locals[idx].known_kind == 1) {
             LocalVar& lv = sc->locals[idx];
             const TypeRec& t = env->types[lv.type_id];
             if (ty_is_float(t)) { lv.known_kind = 0; return; }
@@ -399,11 +463,11 @@ struct FuncCompilerT {
             if (num_const_locals <= 64u) {
                 for (uint32_t i = 0; i < num_const_locals; i++) {
                     uint32_t li = sc->const_local_list[i];
-                    if (li < num_locals && sc->locals[li].known_kind == 1) sc->locals[li].known_kind = 0;
+                    if (li < num_locals && is_known(li)) sc->locals[li].known_kind = 0;
                 }
             } else {
                 for (uint32_t i = 0; i < num_locals; i++) {
-                    if (sc->locals[i].known_kind == 1) sc->locals[i].known_kind = 0;
+                    if (is_known(i)) sc->locals[i].known_kind = 0;
                 }
             }
             num_const_locals = 0;
@@ -421,7 +485,7 @@ struct FuncCompilerT {
             uint32_t w = 0;
             for (uint32_t i = 0; i < num_const_locals; i++) {
                 uint32_t li = sc->const_local_list[i];
-                if (li < num_locals && sc->locals[li].known_kind == 1) {
+                if (li < num_locals && is_known(li)) {
                     sc->const_local_list[w++] = (uint16_t)li;
                     cl_bloom |= (1ULL << (sc->locals[li].name_hash & 63u));
                     any_k1 = true;
@@ -430,7 +494,7 @@ struct FuncCompilerT {
             num_const_locals = w;
         } else {
             for (uint32_t i = 0; i < num_locals; i++) {
-                if (sc->locals[i].known_kind == 1) {
+                if (is_known(i)) {
                     cl_bloom |= (1ULL << (sc->locals[i].name_hash & 63u));
                     any_k1 = true;
                 }
@@ -442,7 +506,7 @@ struct FuncCompilerT {
             return;
         }
         // Amortized O(N) scan: skip tokens already scanned for this exact const_local_gen!
-        uint32_t lim = (e - s > 4096u) ? (s + 4096u) : e;
+        uint32_t lim = e;
         uint32_t scan_s = s;
         if (last_inval_gen == const_local_gen && last_inval_end > s) {
             if (last_inval_end >= lim) {
@@ -457,15 +521,11 @@ struct FuncCompilerT {
         bool any_cleared = false;
         for (uint32_t p = scan_s; p < lim; p++) {
             if (__ldg(cur.kinds + p) == TK_IDENT) {
-                uint8_t pk = (p > s) ? __ldg(cur.kinds + p - 1) : 0;
-                uint8_t nk = (p + 1 < lim) ? __ldg(cur.kinds + p + 1) : 0;
-                bool mut = (pk == TK_AMP || pk == TK_INC || pk == TK_DEC) ||
-                           (nk == TK_INC || nk == TK_DEC || (nk >= TK_ASSIGN && nk <= TK_OR_ASSIGN));
+                const bool mut = ((cl_bloom >> (__ldg(cur.vals + p) & 63u)) & 1ULL) && name_changes(p, s, lim);
                 if (mut) {
                     uint64_t vh = __ldg(cur.vals + p);
-                    if (((cl_bloom >> (vh & 63u)) & 1ULL) == 0ULL) continue;
                     int32_t li = find_local(vh, cur.src + __ldg(cur.offs + p), __ldg(cur.lens + p));
-                    if (li >= 0 && sc->locals[li].known_kind == 1) {
+                    if (li >= 0 && is_known((uint32_t)li)) {
                         sc->locals[li].known_kind = 0;
                         any_cleared = true;
                     }
@@ -506,7 +566,7 @@ struct FuncCompilerT {
             lv.prev_local   = local_hash_ptr[b];
             lv.known_sym_id = known_sym_id;
             lv.enum_val     = eval;
-            if (known_kind == 1) register_const_local(idx);
+            if (kind == 0 && (known_kind == 1 || known_kind == 2)) register_const_local(idx);
             local_hash_ptr[b] = (int16_t)idx;
         } else fail(FE_MANY_LOCALS);
     }
@@ -1161,6 +1221,7 @@ struct FuncCompilerT {
     __device__ __noinline__ bool is_range_const_bool(uint32_t s, uint32_t e, int64_t& out_val, int bdep = 0, bool* out_has_se = nullptr) {
         ConstProfGuard _pg(prof);
         if (bdep > 48 || s >= e || e - s > 16384) return false;
+        if (bdep == 0 && e - s > 1) forget_changed(s, e);  // `f(&n) || !n`
         uint32_t orig_s = s, orig_e = e;
         if (orig_e - orig_s >= 6u) {
             const ConstMemoEntry& me = sc->const_memo[memo_idx(orig_s, orig_e)];
@@ -2194,6 +2255,8 @@ struct FuncCompilerT {
                     }
                 }
                 inline_depth++;
+                const uint32_t saved_body_s = body_s, saved_body_e = body_e;
+                body_s = bs_raw; body_e = hs.body_end + 1;
 
                 if (callee_in_pch && pch_ts) {
                     cur = TokCursor{pch_ts, bs_raw, hs.body_end + 1, cur.dscr};
@@ -2210,6 +2273,7 @@ struct FuncCompilerT {
                 const_local_gen++;
 
                 inline_depth--;
+                body_s = saved_body_s; body_e = saved_body_e;
                 uint32_t inline_end = a.pos;
                 for (uint32_t ri = saved_ret_base; ri < num_rets; ri++) {
                     a.patch_branch(sc->ret_patches[ri], inline_end);
@@ -2602,7 +2666,7 @@ struct FuncCompilerT {
             if (li >= 0) {
                 LocalVar& lv = sc->locals[li];
                 if (lv.kind == 0) {
-                    if (lv.known_kind == 1) { lv.known_kind = 0; const_memo_epoch++; } // address taken / mutated via pointer!
+                    forget(li); // address taken / mutated via pointer!
                     uint32_t lsz = env->types[lv.type_id].size ? env->types[lv.type_id].size : 8;
                     a.lea(RAX, RBP, lv.rbp_off, lsz);
                     return {lv.type_id, true, 0, 0};
@@ -3425,7 +3489,7 @@ struct FuncCompilerT {
                 const TypeRec& lt = env->types[ltid];
                 if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
                     lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt)) {
-                    if (sc->locals[li].known_kind == 1) { sc->locals[li].known_kind = 0; const_memo_epoch++; }
+                    forget(li);
                     bool is_inc = (cur.kind(1) == TK_INC);
                     int32_t slot = sc->locals[li].rbp_off;
                     cur.pos += 2;
@@ -3763,7 +3827,7 @@ struct FuncCompilerT {
                         const TypeRec& lt = env->types[ltid];
                         if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
                             lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt)) {
-                            if (sc->locals[li].known_kind == 1) { sc->locals[li].known_kind = 0; const_memo_epoch++; }
+                            forget(li);
                             int32_t slot = sc->locals[li].rbp_off;
                             cur.pos += 2;
                             emit_load(ltid, RBP, slot);
@@ -5130,7 +5194,9 @@ struct FuncCompilerT {
                     uint32_t j_false = emit_branch_cond(ltid, true);
                     clause_tok_s = cur.pos;
                     clause_after_and = true;
+                    branch_depth++;
                     ExprVal rhs = gen_binop(prec + 1, depth + 1);
+                    branch_depth--;
                     uint32_t j_false2 = emit_branch_cond(ty_decay(*env, rhs.type_id), true);
                     a.mov_ri32(RAX, 1);
                     uint32_t j_end = a.jmp_rel32();
@@ -5189,7 +5255,9 @@ struct FuncCompilerT {
                     uint32_t j_true = emit_branch_cond(ltid, false);
                     clause_tok_s = cur.pos;
                     clause_after_and = false;
+                    branch_depth++;
                     ExprVal rhs = gen_binop(prec + 1, depth + 1);
+                    branch_depth--;
                     uint32_t j_true2 = emit_branch_cond(ty_decay(*env, rhs.type_id), false);
                     a.mov_ri32(RAX, 0);
                     uint32_t j_end = a.jmp_rel32();
@@ -5361,14 +5429,18 @@ struct FuncCompilerT {
         if (cur.kind() == TK_COLON) {
             tv = c;
         } else {
+            branch_depth++;
             tv = gen_expr(depth + 1);
+            branch_depth--;
         }
         uint32_t ttid = ty_decay(*env, tv.type_id);
         cur.match(TK_COLON);
 
         uint32_t j_end = a.jmp_rel32();
         a.patch_branch(j_false, a.pos);
+        branch_depth++;
         ExprVal fv = gen_cond(depth + 1);
+        branch_depth--;
         uint32_t ftid = ty_decay(*env, fv.type_id);
 
         uint32_t res_tid = ttid;
@@ -5457,17 +5529,11 @@ struct FuncCompilerT {
                             if (branch_depth == 0 && !ty_is_float(lt)) {
                                 int64_t rcv = 0;
                                 if (fast_imm) {
-                                    sc->locals[li].known_kind = 1;
-                                    sc->locals[li].enum_val   = r_iv;
-                                    register_const_local((uint32_t)li);
+                                    now_known(li, r_iv);
                                 } else if (!fast_loc && a.try_get_single_imm(rhs_ir_s, rcv)) {
-                                    sc->locals[li].known_kind = 1;
-                                    sc->locals[li].enum_val   = rcv;
-                                    register_const_local((uint32_t)li);
+                                    now_known(li, rcv);
                                 } else if (!fast_loc && (re - rs <= 48u) && is_kernel_model() && is_range_const_bool(rs, re, rcv)) {
-                                    sc->locals[li].known_kind = 1;
-                                    sc->locals[li].enum_val   = rcv;
-                                    register_const_local((uint32_t)li);
+                                    now_known(li, rcv);
                                 }
                             }
                             uint32_t rtid = ty_decay(*env, rhs.type_id);
@@ -5499,9 +5565,7 @@ struct FuncCompilerT {
                                     try_emit_binary_op_imm_ni(binop, ltid, rval_f, rtid_f, res_tid_f)) {
                                     cur.pos = imm_next;
                                     if (op == TK_AND_ASSIGN && branch_depth == 0 && rval_f == 0) {
-                                        sc->locals[li].known_kind = 1;
-                                        sc->locals[li].enum_val   = 0;
-                                        register_const_local((uint32_t)li);
+                                        now_known(li, 0);
                                     }
                                     emit_cast(res_tid_f, ltid);
                                     emit_store(ltid, RBP, slot);
@@ -5531,9 +5595,7 @@ struct FuncCompilerT {
                         if (op == TK_AND_ASSIGN && branch_depth == 0 && !lfloat && is_kernel_model()) {
                             int64_t rcv = 0;
                             if (is_range_const_bool(rs, re, rcv) && rcv == 0) {
-                                sc->locals[li].known_kind = 1;
-                                sc->locals[li].enum_val   = 0;
-                                register_const_local((uint32_t)li);
+                                now_known(li, 0);
                             }
                         }
                         uint32_t rtid = ty_decay(*env, rhs.type_id);
@@ -6475,6 +6537,7 @@ struct FuncCompilerT {
     // ---- Full GNU Extended Inline Assembly (`asm` / `asm volatile` / `asm goto`) ----
     __device__ __noinline__ void gen_inline_asm(int depth) {
         if constexpr (!ENABLE_INLINE_ASM) {
+            fail(FE_ASM_TEXT);
             cur.pos++;
             while (cur.kind() == TK_VOLATILE || cur.kind() == TK_CONST || cur.kind() == TK_INLINE || cur.kind() == TK_GOTO) cur.pos++;
             cur.skip_balanced(TK_LPAREN, TK_RPAREN);
@@ -6805,6 +6868,13 @@ struct FuncCompilerT {
                     }
                 }
             }
+        }
+
+        for (int i = 0; i < n_ops; i++) {
+            uint32_t os = ops[i].expr_s, oe = ops[i].expr_e;
+            if (!ops[i].is_output || os >= oe) continue;
+            peel_outer_parens(os, oe);
+            if (os + 1 == oe && cur.kinds[os] == TK_IDENT) forget(find_local(cur.vals[os], cur.src + cur.offs[os], cur.lens[os]));
         }
 
         // 3. Classify operands & allocate registers cleanly (avoiding conflicts + clobbers!)
@@ -7465,6 +7535,8 @@ struct FuncCompilerT {
         uint8_t raw_b[16]; uint8_t raw_len = 0;
         if (!is_goto && try_encode_simple_asm(inst, ipos, raw_b, raw_len)) {
             if (raw_len > 0) a.raw_bytes(raw_b, raw_len);
+        } else if (!AsmT::TEXT_ASM) {
+            fail(FE_ASM_TEXT);
         } else {
             uint32_t aoff = tu_alloc_asm_text(*env, ipos + 1);
             if (aoff != UINT32_MAX) {
@@ -7973,6 +8045,7 @@ struct FuncCompilerT {
                 gen_inline_asm(depth + 1);
                 if (prof) { prof->clk_asm += (clock64() - pt_asm0); prof->cnt_asm++; }
             } else {
+                fail(FE_ASM_TEXT);
                 cur.pos++;
                 while (cur.pos < cur.end && (cur.kind() == TK_VOLATILE || cur.kind() == TK_INLINE || cur.kind() == TK_GOTO)) cur.pos++;
                 if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
@@ -8164,6 +8237,7 @@ struct FuncCompilerT {
 #endif
             uint32_t jmp_base = sc->if_jmp_sp;
             int n_end_jmps = 0;
+            const int32_t branch_depth0 = branch_depth;  // the conditions after `else` are in a branch, too
             while (cur.pos < cur.end) {
                 cur.pos++; // consume 'if'
                 if (cur.kind() == TK_LPAREN) {
@@ -8286,7 +8360,6 @@ struct FuncCompilerT {
                         || (is_par_if && par_ifchain_has_more)
 #endif
                     )) {
-                        branch_depth--;
                         continue; // iterate instead of recursing!
                     }
                     gen_stmt(depth + 1);
@@ -8307,6 +8380,7 @@ struct FuncCompilerT {
                     break;
                 }
             }
+            branch_depth = branch_depth0;
             for (int i = 0; i < n_end_jmps; i++) a.patch_branch(sc->if_end_jmps[jmp_base + (uint32_t)i], a.pos);
             sc->if_jmp_sp = jmp_base;
             return;
@@ -8439,6 +8513,8 @@ struct FuncCompilerT {
         if (k == TK_BREAK) {
 #ifdef GPUCC_ARCH_D_ONLY
             if (loop_depth == 0 && !par_in_chunk) fail(FE_STRAY_JUMP);
+#else
+            if (loop_depth == 0) fail(FE_STRAY_JUMP);
 #endif
             cur.pos++; need_semi();
             if (loop_depth > 0 && has_cleanup_in(sc->loops[loop_depth - 1].local_base)) {
@@ -8598,6 +8674,8 @@ struct FuncCompilerT {
         err_code = 0;
         err_base = cur.pos;
         err_ts   = cur.ts;
+        body_s = cur.pos; body_e = cur.end;
+        shared_ts[0] = shared_ts[1] = nullptr;
         if (!local_hash_ptr)  local_hash_ptr = sc->local_hash;
         if (!sym_cache_ptr)   { sym_cache_ptr = sc->sym_cache; sym_cache_mask = 63u; }
         if (!field_cache_ptr) { field_cache_ptr = sc->field_cache; field_cache_mask = 63u; }
@@ -8733,6 +8811,8 @@ struct FuncCompilerT {
 #ifdef GPUCC_ARCH_D_ONLY
             // The skeleton of a split function may jump into a part that is compiled elsewhere.
             if (!found && !(par_desc && par_desc->skel_ok)) fail(FE_NO_LABEL);
+#else
+            if (!found) fail(FE_NO_LABEL);
 #endif
         }
 
@@ -8811,6 +8891,8 @@ struct FuncCompilerT {
         pd.snap_num_const_locals = num_const_locals;
         pd.has_const_local       = has_any_const_local ? 1u : 0u;
         pd.snap_branch_depth     = branch_depth;
+        pd.body_s                = body_s;
+        pd.body_e                = body_e;
         for (uint32_t i = 0; i < num_locals; i++) pd.snap_locals[i] = sc->locals[i];
         for (uint32_t b = 0; b < 256u; b++) pd.snap_local_hash[b] = local_hash_ptr[b];
         for (uint32_t i = 0; i < num_ltypedefs; i++) pd.snap_ltypedefs[i] = sc->ltypedefs[i];
@@ -8867,6 +8949,9 @@ struct FuncCompilerT {
         err_code              = 0;
         err_base              = cur.pos;
         err_ts                = cur.ts;
+        body_s                = pd.body_s;
+        body_e                = pd.body_e;
+        shared_ts[0] = shared_ts[1] = nullptr;
         par_desc              = nullptr;
         par_chunk_res         = &res;
         par_root_scope_depth  = scope_depth;
@@ -9005,7 +9090,7 @@ struct FuncCompilerT {
 };
 
 #ifndef GPUCC_ARCH_D_ONLY
-using FuncCompiler = FuncCompilerT<X64Asm>;
+using FuncCompiler = FuncCompilerT<X64Asm, true>;
 
 // ============================================================
 // Arch C Persistent Work-Stealing Function Codegen Kernel

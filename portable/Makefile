@@ -61,15 +61,15 @@ $(B)/gpucc-client: src/gpucc_client.c | $(GEN)
 	$(CC) -O2 -Wall -Wextra $< -o $@
 
 test: all
-	./$(B)/gpucc tests/c99_torture.c -lm -o $(B)/test_c99_torture && ./$(B)/test_c99_torture
-	./$(B)/gpucc -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c -o $(B)/test_kernel_features && ./$(B)/test_kernel_features
-	./$(B)/gpucc tests/asm_torture.c -o $(B)/test_asm_torture && ./$(B)/test_asm_torture
-	./$(B)/gpucc tests/asm_file_scope.c -o $(B)/test_asm_file_scope && ./$(B)/test_asm_file_scope
+	sh scripts/test.sh $(B)/gpucc $(B)/test
+# On the devices of this computer; with NEED=need everything has to be there.
+hpc: all
+	sh scripts/hpc.sh $(B)/gpucc $(NEED)
 
 clean:
 	rm -rf $(B)
 
-.PHONY: all test clean
+.PHONY: all test hpc clean
 .SECONDARY:
 
 # ---- PCUDA: the same kernels through AdaptiveCpp's generic compiler (SPIR-V, PTX, GCN, host).

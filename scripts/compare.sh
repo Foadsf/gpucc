@@ -4,12 +4,12 @@
 set -e
 first=$1
 for d in "$@"; do
-  for f in "$first"/*.o; do cmp "$f" "$d/$(basename "$f")"; done
+  for f in "$first"/*.o "$first"/*.obj; do cmp "$f" "$d/$(basename "$f")"; done
   echo "$d: same as $first"
 done
 if [ "$(uname -sm)" = "Linux x86_64" ]; then
-  for o in "$first"/*.o; do ${CC:-musl-gcc} -static "$o" -o "${o%.o}"; done
-  for p in run big init params values many; do "$first/$p"; done
+  for o in "$first"/*.o; do ${CC:-musl-gcc} -static -pthread "$o" -o "${o%.o}"; done
+  for p in run big init params values many atomics known; do "$first/$p"; done
   "$first/chevron" src/main.cu "$first/main.cpp"
   test -s "$first/main.cpp"
   echo "the programs in $first work"

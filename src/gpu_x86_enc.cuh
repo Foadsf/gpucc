@@ -64,6 +64,7 @@ struct RelocRec {
 };
 
 struct X64Asm {
+    static constexpr bool TEXT_ASM = false; // asm statements only as machine code, see try_encode_simple_asm()
     uint8_t*  buf;
     uint32_t  pos;
     uint32_t  cap;
