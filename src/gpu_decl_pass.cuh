@@ -1336,6 +1336,7 @@ struct ConstEval {
                 return v;
             }
             int64_t v = eval_cond();
+            while (cur.match(TK_COMMA)) v = eval_cond(); // comma operator, a GNU extension here
             cur.match(TK_RPAREN);
             return v;
         }
@@ -2245,6 +2246,7 @@ struct MixedConst {
                 if (!failed && !num_cast(v, env.types[tid].kind, env.types[tid].size)) failed = true;
             } else {
                 v = eval_cond();
+                while (!failed && cur.match(TK_COMMA)) v = eval_cond();
                 if (!cur.match(TK_RPAREN)) failed = true;
             }
             depth--;

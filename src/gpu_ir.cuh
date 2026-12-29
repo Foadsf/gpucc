@@ -345,6 +345,7 @@ struct OptWarpSmem {
     int32_t  lea_span[128];
     uint32_t n_leas;
     uint32_t lea_ovf;
+    uint32_t acc_ovf;       // an access is missing in ht_disp
     uint32_t ht_count;
 };
 
@@ -375,7 +376,7 @@ __device__ inline void opt_regalloc_warp(
         ws.ht_state[s]    = 0u;
         ws.ht_lea_span[s] = 0;
     }
-    if (lane == 0) { ws.n_leas = 0u; ws.lea_ovf = 0u; ws.ht_count = 0u; }
+    if (lane == 0) { ws.n_leas = 0u; ws.lea_ovf = 0u; ws.acc_ovf = 0u; ws.ht_count = 0u; }
 
     // Step 0a (32-lane coalesced): clear flags, detect inline-asm/barrier AND setjmp!
     const TuEnv& env = d_envs[d_jobs[jid].tu_id];
@@ -592,6 +593,12 @@ __device__ inline void opt_regalloc_warp(
         return -1;
     };
 
+    // Bytes accessed at a slot, from its state
+    auto ht_width = [](uint32_t st) -> uint32_t {
+        const uint32_t k = st >> 24, u = st & 0x00FFFFFFu;
+        return (k == 0u) ? 0u : (k == 255u) ? (u < 8u ? u : 8u) : (k == 1u) ? 8u : 4u;
+    };
+
     for (uint32_t i = lane; i < n; i += 32u) {
         IrOp o = ops[i];
         uint8_t op = o.op;
@@ -599,27 +606,31 @@ __device__ inline void opt_regalloc_warp(
         int32_t d = (int32_t)(int64_t)o.imm;
         if (d >= 0) continue;
         uint8_t req_k = 0;
+        uint32_t wid = 8; // bytes accessed
         int32_t lea_sp = 0;
         if (op == IR_LEA && o.r2 == RBP) {
             req_k = 255;
             lea_sp = o.aux ? (int32_t)o.aux : 1024;
         } else if (op == IR_MOV_RM64 && o.r2 == RBP) req_k = 1;
         else if (op == IR_MOV_MR64 && o.r1 == RBP) req_k = 1;
-        else if (op == IR_MOVSXD_RM && o.r2 == RBP) req_k = 2;
-        else if (op == IR_MOV_RM32 && o.r2 == RBP) req_k = 3;
-        else if (op == IR_MOV_MR32 && o.r1 == RBP) req_k = 4;
+        else if (op == IR_MOVSXD_RM && o.r2 == RBP) { req_k = 2; wid = 4; }
+        else if (op == IR_MOV_RM32 && o.r2 == RBP) { req_k = 3; wid = 4; }
+        else if (op == IR_MOV_MR32 && o.r1 == RBP) { req_k = 4; wid = 4; }
         else if ((op == IR_MOVSX_RM8 || op == IR_MOVZX_RM8 || op == IR_MOVSX_RM16 || op == IR_MOVZX_RM16 ||
                   op == IR_MOVSD_XM || op == IR_MOVSS_XM) && o.r2 == RBP) req_k = 255;
         else if ((op == IR_MOV_MR8 || op == IR_MOV_MR16 || op == IR_MOVSD_MX || op == IR_MOVSS_MX) &&
                  o.r1 == RBP) req_k = 255;
         else continue;
+        if (op == IR_MOVSS_XM || op == IR_MOVSS_MX) wid = 4;
+        else if (op == IR_MOVSX_RM16 || op == IR_MOVZX_RM16 || op == IR_MOV_MR16) wid = 2;
+        else if (op == IR_MOVSX_RM8 || op == IR_MOVZX_RM8 || op == IR_MOV_MR8) wid = 1;
 
         int slot = ht_find_or_add(d, lea_sp == 0);
         if (lea_sp > 0) {
             if (slot >= 0) {
                 // Deduplicate identical LEAs directly in SMEM hash slot!
                 if (ws.ht_lea_span[slot] < lea_sp) atomicMax(&ws.ht_lea_span[slot], lea_sp);
-                if ((ws.ht_state[slot] >> 24) != 255u) atomicOr(&ws.ht_state[slot], 255u << 24);
+                atomicOr(&ws.ht_state[slot], (255u << 24) | 8u);
             } else {
                 // LEA for a slot not in candidate table: still record deduplicated in lea_disp[128]!
                 uint32_t nl = ws.n_leas;
@@ -635,7 +646,7 @@ __device__ inline void opt_regalloc_warp(
             }
             continue;
         }
-        if (slot < 0) continue;
+        if (slot < 0) { ws.acc_ovf = 1u; continue; }
         uint32_t b = i >> 6;
         uint32_t w = (b < 2048u && (ws.loop_bits[b >> 5] & (1u << (b & 31u)))) ? 8u : 1u;
         uint32_t old = ws.ht_state[slot];
@@ -648,7 +659,11 @@ __device__ inline void opt_regalloc_warp(
             else if (cur_k == 4u && (req_k == 2u || req_k == 3u)) new_k = req_k;
             else if (req_k == 4u && (cur_k == 2u || cur_k == 3u)) new_k = cur_k;
             else if (cur_k != req_k) new_k = 255u;
-            uint32_t new_u = (new_k == 255u) ? 0u : ((cur_u + w > 65000u) ? 65000u : (cur_u + w));
+            uint32_t new_u;
+            if (new_k == 255u) { // not a candidate: keeps the largest access instead of the number of uses
+                new_u = ht_width(old);
+                if (new_u < wid) new_u = wid;
+            } else new_u = (cur_u + w > 65000u) ? 65000u : (cur_u + w);
             uint32_t nv = ((uint32_t)new_k << 24) | new_u;
             if (nv == old) break;
             uint32_t prev = atomicCAS(&ws.ht_state[slot], old, nv);
@@ -659,6 +674,45 @@ __device__ inline void opt_regalloc_warp(
     __syncwarp();
 
     uint64_t t_s2lea = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
+    // Step 2A': a slot that another access overlaps in part (as in `struct { float f; int i; }`, which is stored as
+    // 8 bytes and read by field) stays in memory. All lanes read first and write afterwards, so the result does not
+    // depend on their order.
+    {
+        uint32_t clash = 0u; // bit s / 32 for slot s
+        for (uint32_t s = lane; s < 256u; s += 32u) {
+            const int32_t  d  = ws.ht_disp[s];
+            const uint32_t st = ws.ht_state[s];
+            if (d >= 0 || st == 0u || (st >> 24) == 255u) continue;
+            const int32_t w = (int32_t)ht_width(st);
+            for (int32_t o = -7; o < w; o++) {
+                if (o == 0 || d + o >= 0) continue;
+                const int t = ht_find_or_add(d + o, false);
+                if (t >= 0 && (o > 0 ? ht_width(ws.ht_state[t]) != 0u : (int32_t)ht_width(ws.ht_state[t]) > -o)) { clash |= 1u << (s >> 5); break; }
+            }
+        }
+        __syncwarp();
+        for (uint32_t s = lane; s < 256u; s += 32u)
+            if (clash & (1u << (s >> 5))) ws.ht_state[s] = (255u << 24) | 8u;
+        __syncwarp();
+        if (ws.acc_ovf != 0u) {
+            // Too many slots for the table: look for clashes with every access that is not in it.
+            for (uint32_t i = lane; i < n; i += 32u) {
+                const IrOp o = ops[i];
+                const bool load  = o.op == IR_MOV_RM64 || o.op == IR_MOVSXD_RM || o.op == IR_MOV_RM32 || o.op == IR_MOVSX_RM8 ||
+                                   o.op == IR_MOVZX_RM8 || o.op == IR_MOVSX_RM16 || o.op == IR_MOVZX_RM16 || o.op == IR_MOVSD_XM || o.op == IR_MOVSS_XM;
+                const bool store = o.op == IR_MOV_MR64 || o.op == IR_MOV_MR32 || o.op == IR_MOV_MR8 || o.op == IR_MOV_MR16 ||
+                                   o.op == IR_MOVSD_MX || o.op == IR_MOVSS_MX;
+                const int32_t d = (int32_t)(int64_t)o.imm;
+                if (!((load && o.r2 == RBP) || (store && o.r1 == RBP)) || (o.flags & 0x30u) != 0 || d >= 0) continue;
+                if (ht_find_or_add(d, false) >= 0) continue;
+                for (int32_t q = -7; q < 8; q++) {
+                    const int t = (d + q < 0) ? ht_find_or_add(d + q, false) : -1;
+                    if (t >= 0) atomicOr(&ws.ht_state[t], (255u << 24) | 8u);
+                }
+            }
+            __syncwarp();
+        }
+    }
     // Step 2B (32-lane parallel): Compact unique deduplicated LEAs from ht_lea_span[256] & check overlap!
     if (ws.lea_ovf == 0u) {
         for (uint32_t s = lane; s < 256u; s += 32u) {
@@ -682,7 +736,7 @@ __device__ inline void opt_regalloc_warp(
                     if (cd < 0 && (ws.ht_state[s] >> 24) != 255u) {
                         for (uint32_t l = 0; l < nleas; l++) {
                             if (cd < ws.lea_disp[l] + ws.lea_span[l] && cd + 8 > ws.lea_disp[l]) {
-                                ws.ht_state[s] = (255u << 24);
+                                ws.ht_state[s] = (255u << 24) | 8u;
                                 break;
                             }
                         }

@@ -367,6 +367,18 @@ struct FuncCompilerT {
         const_memo_epoch++;
     }
     __device__ __forceinline__ void register_const_local(uint32_t idx) {
+        // The known value is what the variable holds: the initializer converted to its type.
+        {
+            LocalVar& lv = sc->locals[idx];
+            const TypeRec& t = env->types[lv.type_id];
+            if (ty_is_float(t)) { lv.known_kind = 0; return; }
+            if (t.kind == TY_BOOL) lv.enum_val = lv.enum_val != 0;
+            else if (ty_is_int(t) && t.size < 8) {
+                const uint32_t sh = 64u - t.size * 8u;
+                const uint64_t up = (uint64_t)lv.enum_val << sh;
+                lv.enum_val = t.is_unsigned ? (int64_t)(up >> sh) : ((int64_t)up >> sh);
+            }
+        }
         has_any_const_local = true;
         const_local_gen++;
         const_memo_epoch++;
@@ -486,11 +498,11 @@ struct FuncCompilerT {
             lv.rbp_off      = rbp_off;
             lv.kind         = kind;
             lv.known_kind   = known_kind;
-            if (known_kind == 1) register_const_local(idx);
             if (kind == 0 && known_kind == 4 && known_sym_id >= 0) has_any_cleanup = true;
             lv.prev_local   = local_hash_ptr[b];
             lv.known_sym_id = known_sym_id;
             lv.enum_val     = eval;
+            if (known_kind == 1) register_const_local(idx);
             local_hash_ptr[b] = (int16_t)idx;
         } else fail(FE_MANY_LOCALS);
     }
@@ -3680,9 +3692,12 @@ struct FuncCompilerT {
             ExprVal v = gen_unary(depth + 1);
             uint32_t dt = ty_decay(*env, v.type_id);
             if (ty_is_float(env->types[dt])) {
-                a.pxor_xx(XMM1, XMM1);
-                if (env->types[dt].kind == TY_F32) { a.subss(XMM1, XMM0); a.movss_rr(XMM0, XMM1); }
-                else { a.subsd(XMM1, XMM0); a.movsd_rr(XMM0, XMM1); }
+                // Flip the sign bit: 0 - x would turn 0 into 0 instead of -0.
+                const bool f32 = env->types[dt].kind == TY_F32;
+                if (f32) a.movd_rx(RAX, XMM0); else a.movq_rx(RAX, XMM0);
+                a.mov_ri64(RCX, f32 ? 0x80000000ULL : 0x8000000000000000ULL);
+                a.xor_rr64(RAX, RCX);
+                if (f32) a.movd_xr(XMM0, RAX); else a.movq_xr(XMM0, RAX);
             } else {
                 uint32_t pt = ty_int_promote(*env, dt);
                 emit_cast(dt, pt);
@@ -4523,6 +4538,7 @@ struct FuncCompilerT {
         int sp = 0;
         uint32_t lhs_tok_s = cur.pos;
         uint32_t clause_tok_s = cur.pos;
+        bool     clause_after_and = false; // the clause is the right operand of a &&
         uint32_t lhs_ir_s  = a.pos;
         uint32_t lhs_rel_s = a.num_relocs;
         bool     lhs_ovf_s = a.overflow;
@@ -4854,7 +4870,10 @@ struct FuncCompilerT {
                             cur_imm_ir = a.pos;
                             a.mov_ri32(RAX, 0);
                             cur_is_imm = true; cur_imm = 0;
-                        } else cur_is_imm = false;
+                        } else {
+                            a.mov_ri32(RAX, 0); // the operand itself may be in RAX
+                            cur_is_imm = false;
+                        }
                         skip_logical_rhs(TK_LAND);
                         lhs = {TID_I32, false, 0, 0};
                         lhs_known_bool = 0;
@@ -4876,6 +4895,7 @@ struct FuncCompilerT {
                     need_bool_norm = false;
                     uint32_t j_false = emit_branch_cond(ltid, true);
                     clause_tok_s = cur.pos;
+                    clause_after_and = true;
                     ExprVal rhs = gen_binop(prec + 1, depth + 1);
                     uint32_t j_false2 = emit_branch_cond(ty_decay(*env, rhs.type_id), true);
                     a.mov_ri32(RAX, 1);
@@ -4901,13 +4921,18 @@ struct FuncCompilerT {
                     else if ((!has_runtime_lhs || is_kernel_model() || (lhs_tok_e - clause_tok_s <= 4u)) &&
                              if_cond_maybe_const(clause_tok_s, lhs_tok_e) &&
                              is_range_const_bool(clause_tok_s, lhs_tok_e, lcv)) lknown = true;
+                    // In `x && 1 || y` the clause is only a part of the left side, which it cannot make true.
+                    if (lknown && lcv != 0 && has_runtime_lhs && clause_after_and) lknown = false;
                     if (lknown && lcv != 0) {
                         if (!has_runtime_lhs) {
                             a.pos = lhs_ir_s; a.num_relocs = lhs_rel_s; a.overflow = lhs_ovf_s;
                             cur_imm_ir = a.pos;
                             a.mov_ri32(RAX, 1);
                             cur_is_imm = true; cur_imm = 1;
-                        } else cur_is_imm = false;
+                        } else {
+                            a.mov_ri32(RAX, 1); // the operand itself may be in RAX
+                            cur_is_imm = false;
+                        }
                         skip_logical_rhs(TK_LOR);
                         lhs = {TID_I32, false, 0, 0};
                         lhs_known_bool = 1;
@@ -4929,6 +4954,7 @@ struct FuncCompilerT {
                     need_bool_norm = false;
                     uint32_t j_true = emit_branch_cond(ltid, false);
                     clause_tok_s = cur.pos;
+                    clause_after_and = false;
                     ExprVal rhs = gen_binop(prec + 1, depth + 1);
                     uint32_t j_true2 = emit_branch_cond(ty_decay(*env, rhs.type_id), false);
                     a.mov_ri32(RAX, 0);
