@@ -1641,6 +1641,12 @@ struct FuncCompilerT {
         emit_store_slow(tid, base_reg, disp, seg);
     }
 
+    // Type of the value of a bit-field: one that fits into int becomes int, also if it is unsigned (C99 6.3.1.1).
+    __device__ __forceinline__ uint32_t bitfield_type(uint32_t tid, uint8_t bit_width) {
+        if (bit_width == 0 || bit_width > 32) return tid;
+        return (bit_width == 32 && env->types[tid].is_unsigned) ? TID_U32 : TID_I32;
+    }
+
     // Extract bitfield after loading storage unit into RAX
     __device__ __noinline__ void emit_bitfield_extract(uint32_t tid, uint8_t bit_off, uint8_t bit_width) {
         if (bit_width == 0 || bit_width >= 64) return;
@@ -3449,7 +3455,7 @@ struct FuncCompilerT {
                                 emit_load(f.type_id, RAX, 0, new_as);
                                 if (f.bit_width > 0) emit_bitfield_extract(f.type_id, f.bit_offset, f.bit_width);
                             }
-                            v = {f.type_id, true, f.bit_offset, f.bit_width, new_as};
+                            v = {bitfield_type(f.type_id, f.bit_width), true, f.bit_offset, f.bit_width, new_as};
                         } else break;
                     }
                     return v;
@@ -3516,7 +3522,7 @@ struct FuncCompilerT {
                     emit_load(f.type_id, RAX, 0, new_as);
                     if (f.bit_width > 0) emit_bitfield_extract(f.type_id, f.bit_offset, f.bit_width);
                 }
-                v = {f.type_id, true, f.bit_offset, f.bit_width, new_as};
+                v = {bitfield_type(f.type_id, f.bit_width), true, f.bit_offset, f.bit_width, new_as};
             } else if (k == TK_LPAREN) {
                 // Indirect call (function pointer or computed callee in RAX)
                 uint32_t ftid = v.type_id;
@@ -3567,7 +3573,7 @@ struct FuncCompilerT {
                     else emit_store(lv.type_id, RCX, 0, lv.addr_space);
                     a.pop(RAX); // return OLD value!
                 }
-                v = {lv.type_id, false, 0, 0};
+                v = {bitfield_type(lv.type_id, lv.bit_width), false, 0, 0};
                 break;
             } else {
                 break;
@@ -3770,7 +3776,7 @@ struct FuncCompilerT {
                 if (lv.bit_width > 0) emit_bitfield_store(lv.type_id, RCX, lv.bit_off, lv.bit_width, lv.addr_space);
                 else emit_store(lv.type_id, RCX, 0, lv.addr_space);
             }
-            return {lv.type_id, false, 0, 0};
+            return {bitfield_type(lv.type_id, lv.bit_width), false, 0, 0};
         }
         return gen_postfix(depth + 1);
     }
@@ -5294,7 +5300,7 @@ struct FuncCompilerT {
             if (lv.bit_width > 0) emit_bitfield_store(lv.type_id, RCX, lv.bit_off, lv.bit_width, lv.addr_space);
             else emit_store(lv.type_id, RCX, 0, lv.addr_space);
             if (ty_is_agg(env->types[lv.type_id])) a.mov_rr64(RAX, RCX);
-            return {lv.type_id, false, 0, 0};
+            return {bitfield_type(lv.type_id, lv.bit_width), false, 0, 0};
         }
 
         // Compound assignment: += -= *= /= %= <<= >>= &= ^= |=
@@ -5326,12 +5332,13 @@ struct FuncCompilerT {
             case TK_XOR_ASSIGN: binop = TK_CARET; break;
             case TK_OR_ASSIGN:  binop = TK_PIPE; break;
         }
-        uint32_t res_tid = emit_binary_op(binop, lv.type_id, rtid);
+        const uint32_t val_tid = bitfield_type(lv.type_id, lv.bit_width);
+        uint32_t res_tid = emit_binary_op(binop, val_tid, rtid);
         emit_cast(res_tid, lv.type_id);
         a.pop(RCX); // lvalue addr
         if (lv.bit_width > 0) emit_bitfield_store(lv.type_id, RCX, lv.bit_off, lv.bit_width, lv.addr_space);
         else emit_store(lv.type_id, RCX, 0, lv.addr_space);
-        return {lv.type_id, false, 0, 0};
+        return {val_tid, false, 0, 0};
     }
 
     __device__ __forceinline__ ExprVal gen_expr(int depth) {
@@ -8327,6 +8334,12 @@ struct FuncCompilerT {
             // The skeleton of a split function may jump into a part that is compiled elsewhere.
             if (!found && !(par_desc && par_desc->skel_ok)) fail(FE_NO_LABEL);
 #endif
+        }
+
+        // C99 5.1.2.2.3: main returns 0 if it ends without a return statement.
+        {
+            const SymRec& self = env->syms[func_sym_id];
+            if (self.name_len == 4 && dev_streq_cstr(tu_str_ptr(*env, cur.ts->d_src, self.name_off), 4, "main")) a.mov_ri32(RAX, 0);
         }
 
         // Epilogue (all return statements jump here!)

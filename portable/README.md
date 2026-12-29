@@ -4,26 +4,55 @@ This directory runs gpucc's kernels on hardware from any vendor. The CUDA dialec
 single source: every backend compiles the same kernels, and the original `make` with `nvcc` uses the
 same files.
 
+## Ready-made executables
+
+The [releases](https://github.com/Foadsf/gpucc/releases) have one file per system. It needs nothing else: the
+headers, C library headers for the target, and the OpenCL device code are inside.
+
+| System | Processors | Tested in CI on |
+|---|---|---|
+| Linux, static, any distribution | x86-64, AArch64, RISC-V 64, POWER little-endian | Alpine; RISC-V and POWER in QEMU |
+| Linux with OpenCL, glibc 2.28 or newer | x86-64, AArch64 | Debian 10 |
+| Windows | x86-64, AArch64 | Windows Server 2025, Windows 11 |
+| macOS 11 or newer | AArch64, x86-64 | macOS 15 |
+| FreeBSD 14 | x86-64 | FreeBSD 14.4 |
+
+**gpucc always generates code for x86-64 Linux.** Elsewhere it is a cross-compiler. All of them must write
+byte for byte the same object files, and CI compares them.
+
+* `-c` works everywhere. Linking needs a C compiler for the target: `cc`, `gcc` or `clang` on x86-64 Linux, and
+  `x86_64-linux-gnu-gcc` or similar elsewhere. `GPUCC_CC` names another one, `GPUCC_AS` another assembler, which
+  only unusual inline assembly needs.
+* C library headers come from `--sysroot=DIR`, else from the machine if it is x86-64 Linux, else from musl 1.2.5
+  inside the executable. `-nostdinc "-I<gpucc>/libc"` asks for the latter.
+* The files are not signed. macOS and Windows may ask before they start a downloaded program.
+* The daemon needs Unix sockets and is not available on Windows. CI does not test it.
+
+## Build
+
 ```bash
-make -j4 -f portable/Makefile            # the whole compiler on any CPU: g++ and OpenMP, nothing else
+make -j4 -f portable/Makefile            # the whole compiler on any CPU: a C++17 compiler, nothing else
 make -f portable/Makefile test           # upstream's torture suites
 make -f portable/Makefile mpi            # gpucc-mpi, one gpucc per rank
-make -f portable/Makefile opencl         # the plugin that lets gpucc run its lexer on an OpenCL device
 make -f portable/Makefile opencl-test    # same object files with the lexer on the device and on the CPU?
 make -f portable/Makefile spirv          # lexer kernels as SPIR-V, and an OpenCL program that runs them
 make -f portable/Makefile pcuda ACPP=... # lexer kernels through AdaptiveCpp
 make -f portable/Makefile selfhost       # gpucc compiles its own C sources
 ```
 
+`portable/spirv/lexer.spv` is checked in, so that only a change of the lexer kernels needs clang and `llvm-spirv`:
+run `make spirv` and copy `build-portable/lexer.spv` there. `CPU=-march=native` tunes for the machine at hand.
+`.github/workflows/release.yml` shows how the executables are cross-built.
+
 ## What works
 
 | Backend | Scope | State |
 |---|---|---|
-| CPU, OpenMP | **the whole compiler** | all three torture suites pass; Lua and SQLite behave like builds by gcc |
+| CPU, any number of threads | **the whole compiler** | all three torture suites pass; Lua and SQLite behave like builds by gcc |
 | MPI | the whole compiler, files spread over ranks | works; needs a common file system |
 | OpenCL with SPIR-V | 4 of 5 lexer kernels, **used by the compiler** | same object files as with the CPU backend on Intel HD 4400 and Mesa llvmpipe |
 | SYCL compiler (AdaptiveCpp PCUDA) | the same 4 kernels | same results on its CPU device and, through PTX, on a GeForce GT 735M; not on Intel |
-| CUDA (`nvcc`) | the whole compiler | `frontend.cu` and `arch_d.cu` still give the same PTX as upstream's (`nvcc` 11.8, `sm_80`, generated names aside); **not linked or run after the changes here**, and `arch_abc.cu` and `main.cu` not compiled |
+| CUDA (`nvcc`) | the whole compiler | NVCC_STATE |
 | Vulkan, OpenGL | nothing | see below |
 
 SQLite 3.50.4, one file of 262,916 lines, on an i7-4500U laptop from 2013 (2 cores, 4 threads): gpucc
@@ -50,16 +79,38 @@ daemon opens it only once.
 
 The other device backend, AdaptiveCpp, runs kernels only in a test program.
 
+## Errors and limits
+
+Upstream compiles many wrong programs without a word, and leaves out what does not fit in its tables. Here a
+program that gpucc cannot compile correctly should give a message and no object file:
+
+```
+wrong.c:4: error: in function 'main': undeclared identifier 'missing'
+    return missing;
+           ^
+```
+
+This covers undeclared names, missing semicolons, members, labels and headers, `#error`, braces, nesting that is
+too deep, and every table that is full. The tables are much larger than in the CUDA build. Still open:
+
+* Not every error is found. In particular, gpucc hardly checks types, so use another compiler to check a program.
+* `long double` is calculated as `double`. Arrays are limited to 2 GB.
+* `-E`, `-S` and `-M` are not supported. The optimization options are accepted and ignored.
+* A string literal of several megabytes takes very long.
+
+`tests/errors` has a program for each message, `tests/portable` programs with large tables.
+
 ## How it works
 
-* `include/gpurt.h`, `src/gpurt.cpp`: the CPU runtime. Blocks go to OpenMP threads. Each CUDA thread of
+* `include/gpurt.h`, `src/gpurt.cpp`: the CPU runtime. Blocks go to a pool of threads. Each CUDA thread of
   a block is a small fiber, and 32 of them form a real warp, because gpucc's kernels depend on warp
   shuffles and ballots.
 * `include/cuda_runtime.h`, `include/cub/cub.cuh`: the part of CUDA and CUB that gpucc uses.
 * `tools/chevron.c`: turns `kernel<<<grid, block>>>(args)` into plain C++.
 * `include-spirv/`, `tools/spirv.sh`: clang and `llvm-spirv` make one SPIR-V module, checked by `spirv-val`.
-* `include/lex_offload.h`, `include/lex_device.h`, `src/lex_opencl.c`: the lexer on an OpenCL device. gpucc
-  loads `gpucc-opencl.so`, which contains the SPIR-V module, so gpucc itself does not need OpenCL.
+* `include/lex_offload.h`, `include/lex_device.h`, `src/lex_opencl.c`: the lexer on an OpenCL device. The
+  SPIR-V module is in the executable. `include/cl_dyn.h` loads the OpenCL library when it is needed.
+* `../src/host_os.hpp`: everything that depends on the operating system. `tools/embed.c` puts files into the executable.
 * `include-pcuda/`: what AdaptiveCpp's portable CUDA lacks.
 
 **Lanes run in lockstep order.** Kernels read shared state after a barrier, and lane 0 then changes it.

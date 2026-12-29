@@ -20,7 +20,9 @@
 ---
 
 > **This fork** runs gpucc without CUDA: the whole compiler on any CPU, and the first kernels on GPUs of
-> other vendors through SPIR-V. What works and what does not: [portable/README.md](portable/README.md).
+> other vendors through SPIR-V. [Releases](https://github.com/Foadsf/gpucc/releases) have one self-contained
+> executable each for Linux, Windows, macOS and FreeBSD. What works and what does not:
+> [portable/README.md](portable/README.md).
 > Everything below describes the original and its measurements.
 
 **`gpucc`** is an end-to-end C compiler written in CUDA where **preprocessing, lexing, structural indexing, type/declaration analysis, parsing, IR optimization, register allocation, x86-64 code generation, and ELF64 `.o` emission** all execute directly on the GPU.

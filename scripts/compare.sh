@@ -8,11 +8,9 @@ for d in "$@"; do
   echo "$d: same as $first"
 done
 if [ "$(uname -sm)" = "Linux x86_64" ]; then
-  ${CC:-musl-gcc} -static "$first/run.o" -o "$first/run"
-  "$first/run"
-  ${CC:-musl-gcc} -static "$first/chevron.o" -o "$first/chevron"
+  for o in "$first"/*.o; do ${CC:-musl-gcc} -static "$o" -o "${o%.o}"; done
+  for p in run big init params; do "$first/$p"; done
   "$first/chevron" src/main.cu "$first/main.cpp"
   test -s "$first/main.cpp"
-  ${CC:-musl-gcc} -static "$first/big.o" -o "$first/big"
-  "$first/big"
+  echo "the programs in $first work"
 fi

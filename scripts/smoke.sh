@@ -9,7 +9,7 @@ mkdir -p "$out"
 "$bin" --version
 
 # With one worker the output is reproducible. The headers are the ones inside the executable.
-for f in portable/tools/chevron.c tests/portable/run.c tests/portable/big.c; do
+for f in portable/tools/chevron.c tests/portable/*.c; do
   o=$out/$(basename "$f" .c).o
   GPURT_WORKERS=1 "$bin" -c -nostdinc "-I<gpucc>/libc" "$f" -o "$o"
   "$bin" -c -nostdinc "-I<gpucc>/libc" "$f" -o "$out/parallel.tmp"   # all processors
