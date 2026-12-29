@@ -256,7 +256,7 @@ __global__ void k_clone_pch_envs(
         dst.num_cdata_items = ncd;
         dst.asm_text_used   = asz;
         dst.num_top_asms    = src.num_top_asms;
-        for (uint32_t i = 0; i < src.num_top_asms && i < 64u; i++) {
+        for (uint32_t i = 0; i < src.num_top_asms && i < MAX_TOP_ASMS; i++) {
             dst.top_asm_offs[i] = src.top_asm_offs[i];
             dst.top_asm_lens[i] = src.top_asm_lens[i];
         }
@@ -4458,7 +4458,8 @@ __global__ void k_post_ir_seed(
         return;
     }
     uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
-    for (uint32_t k = tid; k < env.num_data_relocs; k += blockDim.x) {
+    const uint32_t ndr = tu_used(env.num_data_relocs, env.max_data_relocs);
+    for (uint32_t k = tid; k < ndr; k += blockDim.x) {
         const RelocRec& rr = env.data_relocs[k];
         if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
             atomicOr((uint32_t*)&env.syms[rr.target_id].is_referenced, 4u);
@@ -4666,7 +4667,7 @@ __global__ void k_mini_gas_count(
 
     if (tid == 0u) {
         uint32_t top_b = 0u;
-        for (uint32_t k = 0; k < env.num_top_asms && k < 64u; k++) top_b += env.top_asm_lens[k];
+        for (uint32_t k = 0; k < env.num_top_asms && k < MAX_TOP_ASMS; k++) top_b += env.top_asm_lens[k];
         s_tot[5] = top_b;
         s_tot[4] = top_b;
     }
@@ -4774,7 +4775,7 @@ __global__ void k_mini_gas_pack(
         s_pos[3] = d_offs[tu].n_str_bytes;
         uint32_t mpos = d_offs[tu].n_asm_bytes;
         // Pack file-scope top_asms (e.g. .static_call.text) at start of this TU's asm slice!
-        for (uint32_t k = 0; k < env.num_top_asms && k < 64u; k++) {
+        for (uint32_t k = 0; k < env.num_top_asms && k < MAX_TOP_ASMS; k++) {
             uint32_t aoff = env.top_asm_offs[k];
             uint32_t alen = env.top_asm_lens[k];
             if (aoff + alen <= env.asm_text_cap) {
@@ -5299,6 +5300,7 @@ static bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts
         if (e.decl_full & 2u) report(t, UINT32_MAX, "", "a function has too many parameters");
         if (e.decl_full & 4u) report(t, UINT32_MAX, "", "an array is larger than 2 GB");
         if (e.decl_full & 8u) report(t, UINT32_MAX, "", "a type or an initializer is nested too deeply");
+        if (e.decl_full & 16u) report(t, UINT32_MAX, "", "too many asm statements outside functions");
         if (e.bss_size > 0x7FFFFFFFu) report(t, UINT32_MAX, "", "more than 2 GB of uninitialized data");
         full("types", e.num_types, e.max_types);
         full("struct members", e.num_fields, e.max_fields);
@@ -5376,7 +5378,11 @@ void gpu_run_backend_arch_d(
     const uint32_t MAX_DATA_TU    = BIG * (single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024)));
     const uint32_t MAX_DRELOC_TU  = BIG * (single_giant ? 65536 : (heavy_tu ? 16384 : 4096));
     const uint32_t MAX_SYNTH_TU   = single_giant ? (1024 * 1024) : (64 * 1024);
+#if defined(GPUCC_PORTABLE)
+    const uint32_t MAX_ASM_TXT_TU = 1024 * 1024;
+#else
     const uint32_t MAX_ASM_TXT_TU = (compile_flags & CF_KERNEL_MODEL) ? (wide_heavy ? (256 * 1024) : (512 * 1024)) : (16 * 1024);
+#endif
     const uint32_t MAX_JOBS_TU    = wide_heavy ? 20480 : (heavy_tu ? 28672 : 4096);
 
     TypeRec*      d_all_types   = P.types.ensure<TypeRec>((size_t)num_tus * MAX_TYPES_TU);
@@ -6519,7 +6525,7 @@ void gpu_run_backend_arch_d(
             uint32_t asz = (e.asm_text_used <= e.asm_text_cap) ? e.asm_text_used : e.asm_text_cap;
             inp.asm_text.resize(asz);
             if (asz > 0) CUDA_CHECK(cudaMemcpy(inp.asm_text.data(), e.asm_text, asz, cudaMemcpyDeviceToHost));
-            for (uint32_t k = 0; k < e.num_top_asms && k < 64; k++) inp.top_asms.push_back({e.top_asm_offs[k], e.top_asm_lens[k]});
+            for (uint32_t k = 0; k < e.num_top_asms && k < MAX_TOP_ASMS; k++) inp.top_asms.push_back({e.top_asm_offs[k], e.top_asm_lens[k]});
 
             inp.jobs.resize(td.func_count);
             inp.metas.resize(td.func_count);

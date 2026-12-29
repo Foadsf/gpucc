@@ -189,6 +189,16 @@ struct DeclHotCache {
     uint8_t  ce_vct[64];
 };
 
+// File-scope asm statements per file
+#if defined(GPUCC_PORTABLE)
+constexpr uint32_t MAX_TOP_ASMS = 4096u;
+#else
+constexpr uint32_t MAX_TOP_ASMS = 64u;
+#endif
+
+// Counters keep counting when a table is full, so that the error can be reported. Loops over a table must use this.
+__host__ __device__ __forceinline__ uint32_t tu_used(uint32_t num, uint32_t max) { return num < max ? num : max; }
+
 struct TuEnv {
     TypeRec*      types;
     uint32_t      num_types;
@@ -245,8 +255,8 @@ struct TuEnv {
     char*           asm_text;
     uint32_t        asm_text_used;
     uint32_t        asm_text_cap;
-    uint32_t        top_asm_offs[64];
-    uint32_t        top_asm_lens[64];
+    uint32_t        top_asm_offs[MAX_TOP_ASMS];
+    uint32_t        top_asm_lens[MAX_TOP_ASMS];
     uint32_t        num_top_asms;
     uint32_t        has_real_asm;
     DeclHotCache*   hot_cache;      // optional SMEM hot-cache active only during k_arch_d_decl_pass!

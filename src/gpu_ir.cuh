@@ -389,7 +389,7 @@ __device__ inline void opt_regalloc_warp(
     const uint64_t H__SETJMP   = cexpr_fnv("_setjmp");
     const uint64_t H_SIGSETJMP = cexpr_fnv("__sigsetjmp");
     uint32_t my_asm = 0u, my_sj = 0u;
-    uint32_t nsyms = env.num_syms;
+    uint32_t nsyms = tu_used(env.num_syms, env.max_syms);
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
         ops[i].flags &= 0x30u; // preserve segment prefix bits (4..5)!

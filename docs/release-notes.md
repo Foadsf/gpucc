@@ -8,7 +8,7 @@ here the same kernels run on any CPU, and four of the lexer kernels also on Open
 | Linux, any distribution | `gpucc-linux-x86_64`, `-aarch64`, `-riscv64`, `-ppc64le` |
 | Linux with OpenCL support (glibc 2.28 or newer) | `gpucc-linux-x86_64-opencl`, `-aarch64-opencl` |
 | Windows | `gpucc-windows-x86_64.exe`, `gpucc-windows-aarch64.exe` |
-| macOS 11 or newer | `gpucc-macos-aarch64`, `gpucc-macos-x86_64` |
+| macOS 11 or newer | `gpucc-macos-universal`, or for one processor `gpucc-macos-aarch64`, `gpucc-macos-x86_64` |
 | FreeBSD 14 | `gpucc-freebsd-x86_64` |
 
 ```sh
@@ -18,7 +18,10 @@ chmod +x gpucc-linux-x86_64
 
 * **The output is always for x86-64 Linux.** On every other system gpucc is a cross-compiler: `-c` works by itself,
   linking needs a C compiler for x86-64 Linux.
-* The files are not signed, so macOS and Windows may ask before they start them. `SHA256SUMS` has the checksums.
+* The macOS files have only an ad-hoc signature and the Windows files none, so both systems may ask before they start
+  them. `SHA256SUMS` has the checksums.
+* Every file was tested by running it, **except for the Apple Silicon code**: it was built and checked on Linux, but has
+  never run on a Mac. Reports are welcome.
 * gpucc does not optimize much, hardly checks types, and calculates `long double` as `double`. `-E`, `-S` and `-M` are
   not supported.
 * Vulkan, OpenGL and SYCL are not used by these executables. The CUDA build needs `nvcc` and is not included.

@@ -9,6 +9,8 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      mac: { description: 'Also run the macOS executables on real Macs (can wait for hours)', type: boolean, default: false }
 
 permissions:
   contents: read
@@ -38,8 +40,8 @@ jobs:
           - { name: linux-aarch64-opencl,  target: aarch64-linux-gnu.2.28 }
           - { name: windows-x86_64,        target: x86_64-windows-gnu,        exe: .exe, link: '-Wl,--stack,16777216' }
           - { name: windows-aarch64,       target: aarch64-windows-gnu,       exe: .exe, link: '-Wl,--stack,16777216' }
-          - { name: macos-x86_64,          target: x86_64-macos.11.0 }
-          - { name: macos-aarch64,         target: aarch64-macos.11.0 }
+          - { name: macos-x86_64,          target: x86_64-macos.11.0,        kind: unsigned, link: '-Wl,-headerpad_max_install_names' }
+          - { name: macos-aarch64,         target: aarch64-macos.11.0,       kind: unsigned, link: '-Wl,-headerpad_max_install_names' }
           - { name: freebsd-x86_64,        target: x86_64-freebsd.14.0 }
     steps:
       - uses: actions/checkout@v7
@@ -58,7 +60,7 @@ jobs:
           mkdir dist && cp build-portable/gpucc${{ matrix.exe }} dist/gpucc-${{ matrix.name }}${{ matrix.exe }}
           file dist/*; ls -l dist
       - uses: actions/upload-artifact@v7
-        with: { name: 'bin-${{ matrix.name }}', path: dist/* }
+        with: { name: "${{ matrix.kind || 'bin' }}-${{ matrix.name }}", path: dist/* }
 
   linux:
     needs: executable
@@ -141,27 +143,75 @@ jobs:
           sudo apt-get install -qy musl-tools > /dev/null
           sh scripts/compare.sh outputs/out-linux-x86_64 $(ls -d outputs/* | grep -v 'linux-x86_64$')
 
-  # Macs can take hours to become free, so nothing else waits for them, except a release.
+  # No Mac: signed and merged with open tools as in github.com/Foadsf/floss-macos-gui-mwe, checked by scripts/macho.py.
+  # Darling then runs the x86-64 code on Linux. Nothing here can run the AArch64 code.
   macos:
-    needs: [executable, same-output]
-    name: test macos-${{ matrix.name }}
+    needs: [executable, linux]
+    if: ${{ !cancelled() }}
+    name: sign and test macos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ID: io.github.foadsf.gpucc
+      RCODESIGN: https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
+      RCODESIGN_SHA256: dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
+      DARLING: https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip
+      DARLING_SHA256: 27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { pattern: unsigned-macos-*, path: dist, merge-multiple: true }
+      - uses: actions/download-artifact@v8
+        with: { name: out-linux-x86_64, path: linux }
+      - name: Sign, merge into one universal file, and check
+        run: |
+          curl -sSfL "$RCODESIGN" -o "$RUNNER_TEMP/rcodesign.tgz"
+          echo "$RCODESIGN_SHA256  $RUNNER_TEMP/rcodesign.tgz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/rcodesign" && tar xzf "$RUNNER_TEMP/rcodesign.tgz" -C "$RUNNER_TEMP/rcodesign" --strip-components=1
+          chmod +x dist/*
+          python3 scripts/macho.py align dist/*
+          for f in dist/*; do "$RUNNER_TEMP/rcodesign/rcodesign" sign --binary-identifier "$ID" "$f"; done
+          lipo=$(ls /usr/bin/llvm-lipo* | sort -V | tail -1)
+          "$lipo" -create -output dist/gpucc-macos-universal dist/gpucc-macos-x86_64 dist/gpucc-macos-aarch64
+          python3 scripts/macho.py check --identifier "$ID" dist/*
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with: { name: bin-macos, path: dist/* }
+      - name: Install Darling
+        run: |
+          curl -sSfL "$DARLING" -o "$RUNNER_TEMP/darling.zip"
+          echo "$DARLING_SHA256  $RUNNER_TEMP/darling.zip" | sha256sum -c
+          unzip -qo "$RUNNER_TEMP/darling.zip" -d "$RUNNER_TEMP/darling"
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -qy $(find "$RUNNER_TEMP/darling" -name 'darling*noble*.deb') > /dev/null
+      - name: Run
+        run: |
+          darling shell true > /dev/null 2>&1 < /dev/null || true   # sets up its files
+          for f in x86_64 universal; do
+            r=0; timeout -k 5 400 darling shell sh -c "cd '/Volumes/SystemRoot$PWD' && sh scripts/smoke.sh dist/gpucc-macos-$f out-$f" > $f.log 2>&1 < /dev/null || r=$?
+            cat $f.log; [ $r = 0 ]
+          done
+          sudo apt-get install -qy musl-tools > /dev/null
+          sh scripts/compare.sh linux out-x86_64 out-universal
+
+  real-mac:
+    needs: macos
+    if: ${{ inputs.mac }}
+    name: test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { name: aarch64, os: macos-15 }
-          - { name: x86_64,  os: macos-15-intel }
+      matrix: { os: [macos-15, macos-15-intel] }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
-        with: { name: 'bin-macos-${{ matrix.name }}', path: dist }
+        with: { name: bin-macos, path: dist }
       - uses: actions/download-artifact@v8
         with: { name: out-linux-x86_64, path: linux }
       - run: |
-          chmod +x dist/*
-          sh scripts/smoke.sh dist/gpucc-macos-${{ matrix.name }} out
+          chmod +x dist/* && codesign --verify --strict --verbose=2 dist/*
+          sh scripts/smoke.sh dist/gpucc-macos-universal out
           sh scripts/compare.sh linux out
 
   native:

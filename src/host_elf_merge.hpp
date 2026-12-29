@@ -118,7 +118,7 @@ struct ParsedElf {
                 break;
             }
         }
-        return (symtab_idx >= 0 && strtab != nullptr);
+        return symtab_idx < 0 || strtab != nullptr;  // the assembler writes no symbol table if there are no symbols
     }
 
     const char* sec_name(uint32_t i) const {

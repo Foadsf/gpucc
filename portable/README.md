@@ -14,7 +14,7 @@ headers, C library headers for the target, and the OpenCL device code are inside
 | Linux, static, any distribution | x86-64, AArch64, RISC-V 64, POWER little-endian | Alpine; RISC-V and POWER in QEMU |
 | Linux with OpenCL, glibc 2.28 or newer | x86-64, AArch64 | Debian 10 |
 | Windows | x86-64, AArch64 | Windows Server 2025, Windows 11 |
-| macOS 11 or newer | AArch64, x86-64 | macOS 15 |
+| macOS 11 or newer | AArch64, x86-64, or both in one file | x86-64: [Darling](https://www.darlinghq.org) on Linux. AArch64: **never run**, only file format and signature are checked |
 | FreeBSD 14 | x86-64 | FreeBSD 14.4 |
 
 **gpucc always generates code for x86-64 Linux.** Elsewhere it is a cross-compiler. All of them must write
@@ -25,7 +25,7 @@ byte for byte the same object files, and CI compares them.
   only unusual inline assembly needs.
 * C library headers come from `--sysroot=DIR`, else from the machine if it is x86-64 Linux, else from musl 1.2.5
   inside the executable. `-nostdinc "-I<gpucc>/libc"` asks for the latter.
-* The files are not signed. macOS and Windows may ask before they start a downloaded program.
+* The macOS files have an ad-hoc signature, the Windows files none. Both systems may ask before they start a downloaded program.
 * The daemon needs Unix sockets and is not available on Windows. CI does not test it.
 
 ## Build

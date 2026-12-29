@@ -324,7 +324,7 @@ __device__ __forceinline__ void tu_upsert_cdata_item(
 {
     if (vsec < SEC_FIRST_CUSTOM || !env.cdata_items) return;
     if (!is_new) {
-        for (uint32_t ck = 0; ck < env.num_cdata_items; ck++) {
+        for (uint32_t ck = 0; ck < tu_used(env.num_cdata_items, env.max_cdata_items); ck++) {
             if (env.cdata_items[ck].sym_id == sid) {
                 env.cdata_items[ck] = {sid, doff, sz, al, 0, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
                 return;
@@ -5228,7 +5228,8 @@ __device__ inline void run_tu_decl_pass_dev(
                         }
                         cur.pos++;
                     }
-                    if (dec_len > 0 && env.num_top_asms < 64) {
+                    if (dec_len > 0 && env.num_top_asms >= MAX_TOP_ASMS) env.decl_full |= 16u;
+                    else if (dec_len > 0) {
                         uint32_t aoff = tu_alloc_asm_text(env, dec_len + 2);
                         if (aoff != UINT32_MAX) {
                             cur.pos = a_s;
@@ -7617,13 +7618,13 @@ __device__ inline bool try_exec_addressable_dev(
     return true;
 }
 
-// Fast single-pass top-level `asm [qualifiers] ( TK_STR+ ) ;` handler (O(1) skip when num_top_asms >= 64 & not export/initcall!)
+// Fast single-pass top-level `asm [qualifiers] ( TK_STR+ ) ;` handler (O(1) skip when num_top_asms >= MAX_TOP_ASMS & not export/initcall!)
 __device__ inline void exec_top_asm_fast_dev(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t first_str, uint32_t after_last_str)
 {
     if (!env.asm_text || first_str >= after_last_str) return;
-    // If we already hit the 64 top_asm cap, peek ONLY at the first 48 bytes to see if it's `.export_symbol` or `.initcall`!
-    bool at_cap = (env.num_top_asms >= 64u);
+    // If we already hit the cap, peek ONLY at the first 48 bytes to see if it's `.export_symbol` or `.initcall`!
+    bool at_cap = (env.num_top_asms >= MAX_TOP_ASMS);
     if (at_cap) {
         bool maybe_special = false;
         uint32_t lim_t = (first_str + 2u < after_last_str) ? (first_str + 2u) : after_last_str;
@@ -7639,13 +7640,13 @@ __device__ inline void exec_top_asm_fast_dev(
                 }
             }
         }
-        if (!maybe_special) return;
+        if (!maybe_special) { env.decl_full |= 16u; return; }
     }
 
     // Single-pass decode directly into scratch tail `env.asm_text + env.asm_text_used`!
     uint32_t aoff = env.asm_text_used;
     uint32_t cap  = env.asm_text_cap;
-    if (aoff + 4u >= cap) return;
+    if (aoff + 4u >= cap) { env.decl_full |= 16u; return; }
     uint32_t w = 0u;
     for (uint32_t t = first_str; t < after_last_str; t++) {
         const char* s = ts.d_src + __ldg(ts.d_off + t);
@@ -7654,7 +7655,7 @@ __device__ inline void exec_top_asm_fast_dev(
         uint32_t e = (l > 0u) ? (l - 1u) : 0u;
         while (i < e) {
             int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (unsigned char)s[i++];
-            if (aoff + w + 2u >= cap) return;
+            if (aoff + w + 2u >= cap) { env.decl_full |= 16u; return; }
             env.asm_text[aoff + w++] = (char)ch;
         }
     }
@@ -7676,7 +7677,7 @@ __device__ inline void exec_top_asm_fast_dev(
         env.top_asm_offs[ti] = aoff;
         env.top_asm_lens[ti] = w;
         env.has_real_asm = 1;
-    }
+    } else env.decl_full |= 16u;
 }
 
 // Inline fast `[__extension__] typedef <simple_type> [*] IDENT;` executor (lane 0)!

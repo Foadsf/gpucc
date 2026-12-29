@@ -64,6 +64,7 @@ test: all
 	./$(B)/gpucc tests/c99_torture.c -lm -o $(B)/test_c99_torture && ./$(B)/test_c99_torture
 	./$(B)/gpucc -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c -o $(B)/test_kernel_features && ./$(B)/test_kernel_features
 	./$(B)/gpucc tests/asm_torture.c -o $(B)/test_asm_torture && ./$(B)/test_asm_torture
+	./$(B)/gpucc tests/asm_file_scope.c -o $(B)/test_asm_file_scope && ./$(B)/test_asm_file_scope
 
 clean:
 	rm -rf $(B)
