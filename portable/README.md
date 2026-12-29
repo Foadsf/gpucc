@@ -21,7 +21,7 @@ make -f portable/Makefile selfhost       # gpucc compiles its own C sources
 | MPI | the whole compiler, files spread over ranks | works; needs a common file system |
 | OpenCL with SPIR-V | 4 of 5 lexer kernels | same results as the CPU backend on Intel HD 4400 and Mesa llvmpipe |
 | SYCL compiler (AdaptiveCpp PCUDA) | the same 4 kernels | same results on its CPU device and, through PTX, on a GeForce GT 735M; not on Intel |
-| CUDA (`nvcc`) | the whole compiler | upstream's build; **not rebuilt or run after the changes here** |
+| CUDA (`nvcc`) | the whole compiler | `frontend.cu` and `arch_d.cu` still give the same PTX as upstream's (`nvcc` 11.8, `sm_80`, generated names aside); **not linked or run after the changes here**, and `arch_abc.cu` and `main.cu` not compiled |
 | Vulkan, OpenGL | nothing | see below |
 
 SQLite 3.50.4, one file of 262,916 lines, on an i7-4500U laptop from 2013 (2 cores, 4 threads): gpucc
