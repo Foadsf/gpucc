@@ -272,6 +272,9 @@ def random_file(seed, kernels):
     return '\n'.join(out) + '\n'
 
 
+left_out = []
+
+
 def run(gpucc, host, base, targets):
     """Compiles, checks and runs one file. Returns what is wrong, or None."""
     for t in TARGETS:
@@ -287,7 +290,10 @@ def run(gpucc, host, base, targets):
     except subprocess.TimeoutExpired: return 'the host takes more than ten minutes'
     if p.returncode < 0:
         alone = subprocess.run([host, base + '.cl', base + '.nothing'], capture_output=True, timeout=600)
-        if alone.returncode < 0 and 'fragile' in base: print(f'{base}: left out, the driver crashes on the source, without gpucc'); return None
+        if alone.returncode < 0 and ('fragile' in base or 'random' in base):
+            print(f'{base}: left out, the driver crashes on the source, without gpucc')
+            left_out.append(base)
+            return None
         return f'the host crashes with signal {-p.returncode}' + (', also without the modules of gpucc' if alone.returncode < 0 else '')
     if p.returncode == 77: sys.exit('no OpenCL device to compare with')
     if p.returncode: return p.stdout[-3000:] + p.stderr[-1000:]
@@ -319,8 +325,8 @@ def main():
     with ThreadPoolExecutor(os.cpu_count() or 1) as pool: wrong = list(pool.map(lambda f: (f[0], run(gpucc, host, *f)), files))
     wrong = [w for w in wrong if w[1]]
     for name, text in wrong: print(f'\n{name}: {text}')
-    print(f'{len(files)} files, {len(wrong)} wrong')
-    sys.exit(bool(wrong))
+    print(f'{len(files)} files, {len(wrong)} wrong, {len(left_out)} left out')
+    sys.exit(bool(wrong) or len(left_out) > max(1, len(files) // 4))
 
 
 if __name__ == '__main__': main()
