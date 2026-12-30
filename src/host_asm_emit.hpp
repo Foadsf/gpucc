@@ -70,34 +70,6 @@ static inline void app_hex2(std::string& out, uint8_t b) {
     out.push_back(H[b & 15]);
 }
 
-// ============================================================
-// Compact GPU-Packed Mini-GAS Descriptors (ZERO h_src_wave / syms D2H!)
-// ============================================================
-struct MiniFuncDesc {
-    uint32_t sym_id;
-    uint32_t name_off;
-    uint32_t name_len;
-    uint32_t sec_off;          // 0 if standard .text
-    uint32_t sec_len;          // 0 if standard .text
-    uint32_t op_off;           // index into packed mini_ops
-    uint32_t op_len;
-    uint8_t  linkage;
-    uint8_t  is_weak;
-    uint8_t  used_callee_mask;
-    uint8_t  pad;
-    int32_t  callee_save_base;
-};
-
-struct MiniAliasDesc {
-    uint32_t name_off;
-    uint32_t name_len;
-    uint32_t tgt_off;
-    uint32_t tgt_len;
-    uint8_t  linkage;
-    uint8_t  is_weak;
-    uint16_t pad;
-};
-
 struct MiniTuSlice {
     uint32_t tu_id;
     uint32_t compile_flags;
@@ -475,6 +447,7 @@ struct TuAsmInput {
     std::vector<uint8_t>        rodata;
     std::vector<uint8_t>        data;
     uint32_t                    bss_size;
+    uint32_t                    data_align = 16;
     std::vector<RelocRec>       data_relocs;
     std::vector<char>           synth_names;
     std::vector<CustomSecRec>   custom_secs;
@@ -604,7 +577,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
         }
     }
     if (!ti.rodata.empty()) {
-        out.append("\t.section .rodata,\"a\",@progbits\n\t.p2align 4\n.Lrodata_base:\n");
+        out.append("\t.section .rodata,\"a\",@progbits\n\t.balign "); app_u64(out, ti.data_align); out.append("\n.Lrodata_base:\n");
         emit_bytes_gas(out, ti.rodata.data(), (uint32_t)ti.rodata.size());
     }
     {
@@ -617,7 +590,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
         std::vector<RelocRec> drels;
         for (const auto& rr : ti.data_relocs) if (rr.src_sec < SEC_FIRST_CUSTOM) drels.push_back(rr);
         if (!ti.data.empty() || !dlabels.empty()) {
-            out.append("\t.section .data,\"aw\",@progbits\n\t.p2align 4\n.Ldata_base:\n");
+            out.append("\t.section .data,\"aw\",@progbits\n\t.balign "); app_u64(out, ti.data_align); out.append("\n.Ldata_base:\n");
             emit_data_section_body(out, ti, h_src, ti.data.data(), (uint32_t)ti.data.size(), dlabels, drels);
         }
     }
@@ -629,7 +602,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
                 blabels.push_back({(uint32_t)s.val, i});
         }
         if (ti.bss_size > 0 || !blabels.empty()) {
-            out.append("\t.section .bss,\"aw\",@nobits\n\t.p2align 4\n.Lbss_base:\n");
+            out.append("\t.section .bss,\"aw\",@nobits\n\t.balign "); app_u64(out, ti.data_align); out.append("\n.Lbss_base:\n");
             std::vector<RelocRec> empty_r;
             emit_data_section_body(out, ti, h_src, nullptr, ti.bss_size, blabels, empty_r);
         }

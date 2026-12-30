@@ -1,0 +1,12 @@
+#ifndef _GPUCC_CSTRING
+#define _GPUCC_CSTRING
+
+#include <string.h>
+
+namespace std {
+using ::size_t; using ::memchr; using ::memcmp; using ::memcpy; using ::memmove; using ::memset; using ::strcat;
+using ::strchr; using ::strcmp; using ::strcpy; using ::strcspn; using ::strerror; using ::strlen; using ::strncat;
+using ::strncmp; using ::strncpy; using ::strpbrk; using ::strrchr; using ::strspn; using ::strstr; using ::strtok;
+}
+
+#endif

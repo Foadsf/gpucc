@@ -1047,7 +1047,7 @@ __global__ void k_lex_classify_tokens(
 
 #endif
 
-#if !defined(GPUCC_DEVICE_ONLY)  // host side: buffers and launches
+#if !defined(GPUCC_DEVICE_ONLY) && GPUCC_PART != 1  // host side: buffers and launches
 // LEX_DEV(stage) is true if another device, such as an OpenCL GPU, has done that stage.
 #if defined(GPUCC_LEX_OFFLOAD)
 #include "lex_offload.h"

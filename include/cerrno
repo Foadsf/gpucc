@@ -1,0 +1,6 @@
+#ifndef _GPUCC_CERRNO
+#define _GPUCC_CERRNO
+
+#include <errno.h>
+
+#endif

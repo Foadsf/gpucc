@@ -4,6 +4,7 @@
 gpucc=$1
 out=${2:-test-out}
 cc=${CC:-cc}
+cxx=${CXX:-c++}
 [ -x "$gpucc" ] || { echo "usage: sh scripts/test.sh GPUCC [OUTPUT_DIR]"; exit 2; }
 mkdir -p "$out"
 rm -f "$out"/*.failed
@@ -26,14 +27,27 @@ tls() {
     "$cc" $how "$out/tls$1${pair% *}.o" "$out/tls$1${pair#* }.o" -pthread -o "$out/tls$1" && "$out/tls$1" || return 1
   done; done
 }
+# C++: programs that test themselves, and one in halves by gpucc and by CXX, both ways
+cxx() {
+  for f in tests/cxx/*.cpp; do n=$(basename "$f" .cpp); program "cxx-$n$1" "--arch=$1" "$f" || return 1; done
+  for f in defs uses; do
+    "$gpucc" "--arch=$1" -c tests/cxx/abi/$f.cpp -o "$out/abi$1$f.1.o" && "$cxx" -std=c++17 -w -c tests/cxx/abi/$f.cpp -o "$out/abi$1$f.2.o" || return 1
+  done
+  for pair in "1 1" "1 2" "2 1"; do
+    "$cxx" "$out/abi$1defs.${pair% *}.o" "$out/abi$1uses.${pair#* }.o" -o "$out/abi$1" && "$out/abi$1" || return 1
+  done
+}
 refused() {
   n=0
-  for f in tests/errors/*.c tests/errors/openmp/*.c; do
+  for f in tests/errors/*.c tests/errors/openmp/*.c tests/errors/cxx/*.cpp; do
     case $f in */openmp/*) flag=-fopenmp ;; *) flag= ;; esac
     case $1$f in [ABC]*/errors/asm.c) want="asm statements outside functions" ;;
       *) want=$(sed -n 's,^// ERROR: ,,p' "$f") ;; esac
     if "$gpucc" "--arch=$1" $flag -c "$f" -o "$out/bad$1.o" 2> "$out/bad$1.txt"; then echo "$f: accepted"; return 1; fi
-    grep -qF "$want" "$out/bad$1.txt" || { echo "$f: expected: $want"; cat "$out/bad$1.txt"; return 1; }
+    echo "$want" > "$out/want$1.txt"
+    while read -r line; do
+      grep -qF "$line" "$out/bad$1.txt" || { echo "$f: expected: $line"; cat "$out/bad$1.txt"; return 1; }
+    done < "$out/want$1.txt"
     n=$((n + 1))
   done
   echo "$n wrong programs refused"
@@ -64,11 +78,14 @@ for a in A B C D; do
   check "lists-$a" program "lists-$a" --arch=$a tests/portable/lists.c &
   check "vla-$a" program "vla-$a" --arch=$a tests/portable/vla.c &
   check "atomics-$a" program "atomics-$a" --arch=$a tests/portable/atomics.c &
+  for t in align cleanup constructor static_choice; do check "$t-$a" program "$t-$a" --arch=$a tests/portable/$t.c; done &
   check "tls-$a" tls $a &
   check "refused-$a" refused $a &
+  check "cxx-$a" cxx $a &
   wait
   check "openmp-$a" openmp $a
   check "vla-openmp-$a" program "vla-openmp-$a" --arch=$a -fopenmp tests/portable/vla.c
+  check "align-openmp-$a" program "align-openmp-$a" --arch=$a -fopenmp tests/portable/align.c
 done
 if ls "$out"/*.failed > /dev/null 2>&1; then echo "some tests failed"; exit 1; fi
 echo "all tests passed"

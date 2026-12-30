@@ -1,5 +1,7 @@
 #include "compiler_api.hpp"
+#if GPUCC_PART != 1
 #include "host_diag.hpp"
+#endif
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
 #include "gpu_decl_pass.cuh"
@@ -9,6 +11,7 @@
 #include "gpu_parse_lean.cuh"
 #include "gpu_elf.cuh"
 #include "gpu_syntax.cuh"
+#if GPUCC_PART != 1
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
 #include <cub/cub.cuh>
@@ -17,6 +20,7 @@
 #include <iterator>
 #include <memory>
 #include <unordered_set>
+#endif
 
 // Note: mark internal kernels uniquely to avoid ODR collisions with arch_abc.cu!
 // Fused Raw-Job Compaction + Per-TU Exact-Range `d_sym_map` Init + BFS Root Seeding!
@@ -251,6 +255,7 @@ __global__ void k_clone_pch_envs(
         dst.rodata_size     = src.rodata_size > rsz ? dst.rodata_cap + 1u : rsz;
         dst.data_size       = src.data_size > dsz ? dst.data_cap + 1u : dsz;
         dst.bss_size        = src.bss_size;
+        dst.data_align      = src.data_align;
         dst.num_data_relocs = ndr;
         dst.synth_used      = ssz;
         dst.num_custom_secs = ncs;
@@ -4937,6 +4942,10 @@ struct DevBuf {
     }
 };
 
+#if GPUCC_PART == 1
+// The other half starts these
+extern const void* const gpucc_arch_d_templates[] = {(const void*)k_arch_d_parse_to_ir<false, false>, (const void*)k_arch_d_parse_to_ir<true, true>};
+#else
 struct ArchDPool {
     DevBuf types, fields, params, syms, shash, thash;
     DevBuf rodata, data, drelocs, synth, envs;
@@ -5281,6 +5290,7 @@ void gpu_release_multi_pch(GpuPchContext& p) {
     p.num_pchs = 0;
 }
 
+#endif
 // First brace without a partner in each file.
 __global__ void k_find_open_brace(
     const uint8_t* __restrict__ d_kind, const uint32_t* __restrict__ d_match, const TuDesc* __restrict__ d_tus,
@@ -5295,6 +5305,7 @@ __global__ void k_find_open_brace(
         }
     }
 }
+#if GPUCC_PART != 1
 
 // Reports what the parser could not compile, with the source line where it is known. Returns false after an error.
 // The other code generators call it too.
@@ -5806,7 +5817,7 @@ void gpu_run_backend_arch_d(
 
         // Monotonic flat-queue BFS (zero per-iter cudaMemset, zero-stack 128-thread/func block!)
         // Simultaneously claims ONLY live/called DeferredFuncDecls into d_live_def_idx[]!
-        for (int iter = 0; iter < 32 && q_head < q_tail; iter++) {
+        while (q_head < q_tail) {   // ends: every function enters the queue once at most
             uint32_t front_cnt = q_tail - q_head;
             bfs_iters++;
             k_reach_expand_block<<<front_cnt, 128>>>(
@@ -6328,7 +6339,7 @@ void gpu_run_backend_arch_d(
         // 6. Warp-Parallel Global Post-IR Dead `static inline` Pruning across ALL 82 SMs!
         k_post_ir_seed<<<num_tus, 128>>>(ts.d_src, d_tus, d_envs, d_jobs, num_tus);
         uint32_t mark_blocks = (total_funcs + 255u) / 256u;
-        for (int iter = 0; iter < 64; iter++) {
+        for (uint32_t iter = 0; iter <= total_funcs; iter++) {   // each round but the last marks a function
             k_post_ir_scan<<<warp_blocks, 128>>>(
                 ts.d_src, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, d_ir_arena, d_meta,
                 enable_icf ? d_icf_canon : nullptr, enable_icf ? d_icf_ok : nullptr, total_funcs);
@@ -6580,6 +6591,7 @@ void gpu_run_backend_arch_d(
             inp.src_slice.resize(td.pp_len + 16);
             if (td.pp_len > 0) CUDA_CHECK(cudaMemcpy(inp.src_slice.data(), ts.d_src + td.pp_off, td.pp_len, cudaMemcpyDeviceToHost));
             inp.bss_size = e.bss_size;
+            inp.data_align = e.data_align > 16u ? e.data_align : 16u;
 
             uint32_t nsyms = (e.num_syms <= e.max_syms) ? e.num_syms : e.max_syms;
             inp.syms.resize(nsyms);
@@ -6983,3 +6995,4 @@ void gpu_run_backend_arch_d(
     }
     prof.total_code_bytes = code_sum;
 }
+#endif  // GPUCC_PART

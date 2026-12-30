@@ -130,7 +130,8 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [ ] **Better diagnostics**. Source-mapped error messages, warnings, and recovery
 - [ ] **Wider GPU support & tuning**. Optimize across more NVIDIA architectures, and explore AMD GPU support (HIP / ROCm)
 - [ ] **Expanded test suite**. Broader C conformance tests, fuzzing, and automated regression checks
-- [ ] **C++ support**. Exploratory frontend/IR work for a practical C++ subset
+- [x] **C++, first stage**. The C++17 subset that gpucc's own kernels use ([details](portable/README.md#c))
+- [ ] **More C++**. Virtual functions, exceptions, and what SYCL needs
 
 ---
 

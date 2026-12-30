@@ -6,7 +6,10 @@
  * It copies everything else unchanged and keeps line numbers. Plain C99 on purpose:
  * gpucc has to be able to compile this file itself.
  *
- * usage: chevron input.cu output.cpp
+ * With --host, kernels keep only their declaration, but static ones stay as they are. The other half, the kernels,
+ * can then come from another compiler, see GPUCC_PART in common.cuh.
+ *
+ * usage: chevron [--host] input.cu output.cpp
  */
 #include <ctype.h>
 #include <stdio.h>
@@ -52,13 +55,43 @@ static size_t skip_len(size_t i)
     return 0;
 }
 
+/* The kernel whose `__global__` is at i: writes the declaration, and returns the position behind the body, or 0. */
+static size_t only_declaration(size_t i)
+{
+    size_t b = out_len, j, skip;
+    int depth = 0;
+
+    /* What stands before it, up to the end of the last declaration */
+    while (b && out[b - 1] != ';' && out[b - 1] != '}' && out[b - 1] != '\n') b--;
+    for (j = b; j < out_len; j++) if (is_id((unsigned char)out[j])) return 0;   /* static */
+    for (j = i; j < n && !(src[j] == '{' && !depth); j++) {
+        skip = skip_len(j);
+        if (skip) { j += skip - 1; continue; }
+        if (src[j] == '(') depth++;
+        if (src[j] == ')') depth--;
+        if (src[j] == ';' && !depth) return 0;
+    }
+    put(src + i, j - i);
+    puts_(";");
+    for (; j < n; j++) {
+        skip = skip_len(j);
+        if (skip) { size_t k; for (k = j; k < j + skip; k++) if (src[k] == '\n') puts_("\n"); j += skip - 1; continue; }
+        if (src[j] == '\n') puts_("\n");
+        if (src[j] == '{') depth++;
+        if (src[j] == '}' && !--depth) return j + 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     FILE *f;
     long size;
     size_t i = 0;
+    int host = 0;
 
-    if (argc != 3) { fprintf(stderr, "usage: chevron input output\n"); return 2; }
+    if (argc == 4 && strcmp(argv[1], "--host") == 0) { host = 1; argv++; argc--; }
+    if (argc != 3) { fprintf(stderr, "usage: chevron [--host] input output\n"); return 2; }
     f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 1; }
     fseek(f, 0, SEEK_END);
@@ -76,6 +109,10 @@ int main(int argc, char **argv)
     while (i < n) {
         size_t skip = skip_len(i);
         if (skip) { put(src + i, skip); i += skip; continue; }
+        if (host && strncmp(src + i, "__global__", 10) == 0 && !(i && is_id((unsigned char)src[i - 1]))) {
+            const size_t end = only_declaration(i);
+            if (end) { i = end; continue; }
+        }
         if (strncmp(src + i, "<<<", 3) == 0) {
             size_t end = out_len, beg, id_end, j;
             int depth = 0;

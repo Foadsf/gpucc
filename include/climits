@@ -1,0 +1,6 @@
+#ifndef _GPUCC_CLIMITS
+#define _GPUCC_CLIMITS
+
+#include <limits.h>
+
+#endif

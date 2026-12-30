@@ -9,8 +9,8 @@ mkdir -p "$out"
 "$bin" --version
 
 # With one worker the output is reproducible. The headers are the ones inside the executable.
-for f in portable/tools/chevron.c tests/portable/*.c; do
-  o=$out/$(basename "$f" .c).o
+for f in portable/tools/chevron.c tests/portable/*.c tests/cxx/*.cpp tests/cxx/abi/*.cpp; do
+  case $f in *.cpp) o=$out/$(basename "$f" .cpp).cxx.obj ;; *) o=$out/$(basename "$f" .c).o ;; esac   # .obj: not linked by compare.sh
   GPURT_WORKERS=1 "$bin" -c -nostdinc "-I<gpucc>/libc" "$f" -o "$o"
   "$bin" -c -nostdinc "-I<gpucc>/libc" "$f" -o "$out/parallel.tmp"   # all processors
 done
@@ -19,7 +19,7 @@ rm -f "$out/parallel.tmp"
 
 # Wrong programs are refused, with the place, and leave no object file.
 n=0
-for f in tests/errors/*.c tests/errors/openmp/*.c; do
+for f in tests/errors/*.c tests/errors/openmp/*.c tests/errors/cxx/*.cpp; do
   case $f in */openmp/*) flag=-fopenmp ;; *) flag= ;; esac
   want=$(sed -n 's,^// ERROR: ,,p' "$f" | tr -d '\r')
   rm -f "$out/bad.tmp"

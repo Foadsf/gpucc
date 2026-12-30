@@ -223,6 +223,10 @@ jobs:
       - run: make -j4 -f portable/Makefile
       - run: make -f portable/Makefile test
       - run: make -f portable/Makefile selfhost
+      - name: gpucc builds gpucc, and the result makes the same object files
+        run: make -j4 -f portable/Makefile self
+      - name: C++ objects link with those of clang++
+        run: CXX=clang++ sh scripts/test.sh build-portable/gpucc test-clang
       - name: Same object files with the lexer on an OpenCL device (Mesa's, on the processor)
         run: |
           sudo apt-get update -q > /dev/null
@@ -234,6 +238,7 @@ jobs:
           python3 scripts/fuzz_locals.py build-portable/gpucc 1 50 fuzz
           python3 scripts/fuzz_syntax.py build-portable/gpucc 1 40 fuzz
           python3 scripts/fuzz_arrays.py build-portable/gpucc 1 40 fuzz
+          python3 scripts/fuzz_cxx.py build-portable/gpucc 1 40 fuzz
 
   hpc:
     name: OpenMP, MPI, OpenCL, Vulkan and OpenGL programs

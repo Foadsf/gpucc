@@ -4,6 +4,7 @@
 #include "gpu_types.cuh"
 #include "gpu_decl_pass.cuh"
 #include "gpu_spirv.cuh"
+#if GPUCC_PART != 1
 #include <algorithm>
 #include <chrono>
 #include <vector>
@@ -11,6 +12,7 @@
 // In arch_d.cu: reports what could not be compiled and returns false after an error.
 bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const TuDesc* d_tus,
                    const TuEnv* d_envs, uint32_t num_tus, const std::vector<FuncJob>& jobs);
+#endif
 
 // Parts of the working memory of a file, in words
 struct SpvMemory { uint32_t names, decos, types, funcs, body, vars, entries, modes, out, total; };
@@ -59,6 +61,7 @@ __global__ void k_spirv_files(
     j.error_code = (int32_t)((uint32_t)c.error | (at < 0x7FFFFFu ? at : 0u) << 8);
 }
 
+#if GPUCC_PART != 1
 void gpu_run_backend_spirv(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, CompileProfile& prof, CompiledObjResult& out,
                            uint32_t compile_flags, uint32_t target)
 {
@@ -166,3 +169,4 @@ void gpu_run_backend_spirv(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num
     prof.total_code_bytes = total;
     release();
 }
+#endif  // GPUCC_PART

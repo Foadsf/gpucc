@@ -1,0 +1,6 @@
+#ifndef _GPUCC_CFLOAT
+#define _GPUCC_CFLOAT
+
+#include <float.h>
+
+#endif

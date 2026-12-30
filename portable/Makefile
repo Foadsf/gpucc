@@ -19,10 +19,11 @@ HOSTCC   ?= $(CC)
 MUSL     ?=
 
 HDRS := $(patsubst src/%,$(GEN)/%,$(wildcard src/*.cuh src/*.hpp))
-UNITS := frontend arch_abc arch_d arch_spirv main
+UNITS := frontend arch_abc arch_d arch_spirv arch_cxx main
 OBJS := $(UNITS:%=$(B)/%.o) $(B)/gpurt.o $(B)/lex_opencl.o $(B)/embedded.o
 RT   := portable/include/gpurt.h portable/include/cuda_runtime.h portable/include/cub/cub.cuh portable/include/lex_offload.h portable/include/lex_device.h src/host_os.hpp
-EMBED := $(foreach f,$(wildcard include/*.h),$(f)=$(f)) lexer.spv=portable/spirv/lexer.spv \
+INCLUDED := $(wildcard include/*.h include/bits/*.h include/sys/*.h) $(filter-out %.h include/bits include/sys,$(wildcard include/*))
+EMBED := $(foreach f,$(INCLUDED),$(f)=$(f)) lexer.spv=portable/spirv/lexer.spv \
          $(if $(MUSL),$(foreach f,$(shell find $(MUSL) -name '*.h'),$(f:$(MUSL)/%=libc/%)=$(f)))
 
 .DELETE_ON_ERROR:
@@ -35,7 +36,7 @@ $(B)/chevron: portable/tools/chevron.c | $(GEN)
 	$(HOSTCC) -std=c99 -O2 -Wall -Wextra $< -o $@
 $(B)/embed: portable/tools/embed.c | $(GEN)
 	$(HOSTCC) -std=c99 -O2 -Wall -Wextra $< -o $@
-$(B)/embedded.c: $(B)/embed $(wildcard include/*.h) portable/spirv/lexer.spv
+$(B)/embedded.c: $(B)/embed $(INCLUDED) portable/spirv/lexer.spv
 	$(B)/embed $@ $(EMBED)
 $(B)/embedded.o: $(B)/embedded.c
 	$(CC) $(EXTRA) -c $< -o $@
@@ -111,7 +112,7 @@ opencl-test: all
 	  if grep 'on the CPU' $(B)/lex_dev.log; then exit 1; fi; \
 	  cmp $(B)/lex_cpu.o $(B)/lex_dev.o || exit 1; echo "same object file: $$f"; done
 
-# ---- Self-compilation, as far as gpucc's language goes: its own C sources.
+# ---- Self-compilation
 # The lowering tool built by gpucc must treat all of gpucc's sources exactly like the one built by $(CC).
 SELF := $(B)/self
 selfhost: $(B)/gpucc $(B)/chevron
@@ -122,4 +123,27 @@ selfhost: $(B)/gpucc $(B)/chevron
 	  $(B)/chevron $$f $(SELF)/a.txt && $(SELF)/chevron $$f $(SELF)/b.txt && cmp $(SELF)/a.txt $(SELF)/b.txt || exit 1; \
 	  n=$$((n+1)); done; echo "selfhost: chevron built by gpucc lowers all $$n sources identically"
 
-.PHONY: pcuda mpi spirv opencl-test selfhost
+# A gpucc whose kernels gpucc has compiled, with SELFARCH. $(CXX) compiles the rest, which uses the standard library.
+# Both halves define the functions that kernels call; the linker takes the first, those of gpucc.
+SELFARCH ?= D
+KERNELS  := $(filter-out main,$(UNITS))
+HGEN     := $(SELF)/gen
+HHDRS    := $(patsubst src/%,$(HGEN)/%,$(wildcard src/*.cuh src/*.hpp))
+$(HGEN):
+	mkdir -p $@
+$(HGEN)/%.cuh: src/%.cuh $(B)/chevron | $(HGEN)
+	$(B)/chevron --host $< $@
+$(HGEN)/%.hpp: src/%.hpp $(B)/chevron | $(HGEN)
+	$(B)/chevron --host $< $@
+$(HGEN)/%.cpp: src/%.cu $(B)/chevron | $(HGEN)
+	$(B)/chevron --host $< $@
+$(KERNELS:%=$(SELF)/%.host.o): $(SELF)/%.host.o: $(HGEN)/%.cpp $(HHDRS) $(RT)
+	$(CXX) $(CXXFLAGS) -DGPUCC_EMBEDDED -DGPUCC_PART=2 -Iportable/include -I$(HGEN) -c $< -o $@
+$(KERNELS:%=$(SELF)/%.$(SELFARCH).o): $(SELF)/%.$(SELFARCH).o: $(GEN)/%.cpp $(HDRS) $(RT) $(B)/gpucc
+	$(B)/gpucc --arch=$(SELFARCH) -DGPUCC_PART=1 $(INC) -c $< -o $@ 2>$@.log || { cat $@.log; exit 1; }
+$(SELF)/gpucc-$(SELFARCH): $(KERNELS:%=$(SELF)/%.$(SELFARCH).o) $(KERNELS:%=$(SELF)/%.host.o) $(B)/main.o $(B)/gpurt.o $(B)/lex_opencl.o $(B)/embedded.o
+	$(CXX) $(CXXFLAGS) -Wl,-z,muldefs $^ -o $@ $(LDFLAGS)
+self: $(SELF)/gpucc-$(SELFARCH)
+	sh scripts/self.sh $(B)/gpucc $< $(SELF)/out-$(SELFARCH) $(INC) -- $(KERNELS:%=$(GEN)/%.cpp)
+
+.PHONY: pcuda mpi spirv opencl-test selfhost self

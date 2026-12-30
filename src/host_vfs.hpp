@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <functional>
 #include "host_omp.hpp"
+#include "host_cxx.hpp"
 #include "host_os.hpp"
 #include <dirent.h>
 #include <time.h>
@@ -871,6 +872,14 @@ struct HostVfsBuilder {
         buf.data()[rd + 1] = '\0';
 
         if (host_omp::enabled()) host_omp::rewrite_pragmas(buf.data(), rd);
+        std::string text;
+        if (host_cxx::enabled() && host_cxx::rewrite(buf.data(), rd, text)) {
+            rd = text.size();
+            buf.alloc_uninit(rd + 2);
+            memcpy(buf.data(), text.data(), rd);
+            buf.data()[rd] = '\n';
+            buf.data()[rd + 1] = '\0';
+        }
         std::vector<VfsIncReq> incs;
         scan_cr_and_includes_avx2(buf.data(), rd, incs);
 
@@ -1736,7 +1745,7 @@ struct HostVfsBuilder {
         DaemonVfsCache* dcache = nullptr,
         const std::string& sysroot = "")
     {
-        daemon_cache = host_omp::enabled() ? nullptr : dcache;  // it keeps files as they are on the disk
+        daemon_cache = host_omp::enabled() || host_cxx::enabled() ? nullptr : dcache;  // it keeps files as they are on the disk
         close_inc_dir_fds();
         cur_data_off = 0;
         payloads.clear();
@@ -1763,7 +1772,7 @@ struct HostVfsBuilder {
         pd.reserve(12288);
         pd += "#define __STDC__ 1\n";
         pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
-        pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
+        if (!(compile_flags & CF_CXX)) pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
         const bool opencl = (compile_flags & CF_OPENCL) != 0;
         if (opencl)
             pd += "#define __GPUCC__ 1\n"
@@ -1912,6 +1921,17 @@ struct HostVfsBuilder {
             "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_8 1\n";
         if (compile_flags & CF_UNSIGNED_CHAR) {
             pd += "#define __CHAR_UNSIGNED__ 1\n";
+        }
+        if (compile_flags & CF_CXX) {
+            // Before version 13 of g++, the C library declares _Float32 and the like itself.
+            pd += "#define __cplusplus 201703L\n"
+                  "#define __GNUC__ 12\n"
+                  "#define __GNUC_MINOR__ 3\n"
+                  "#define __GNUC_PATCHLEVEL__ 0\n"
+                  "#define __GNUG__ 12\n"
+                  "#define __GNUC_GNU_INLINE__ 1\n"
+                  "#define _GNU_SOURCE 1\n"
+                  "#define __NO_INLINE__ 1\n";
         }
         if (is_kernel) {
             pd += "#define __GNUC__ 13\n"

@@ -266,6 +266,7 @@ __global__ void k_link_matched_braces(
     }
 }
 
+#if GPUCC_PART != 1  // host side, see common.cuh
 struct IdxDevBuf {
     void*  ptr = nullptr;
     size_t cap = 0;
@@ -417,3 +418,4 @@ inline void run_gpu_structural_indexer(
     CUDA_CHECK(cudaEventElapsedTime(&ms, I.e0, I.e1));
     out_ms = ms;
 }
+#endif

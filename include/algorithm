@@ -1,0 +1,55 @@
+#ifndef _GPUCC_ALGORITHM
+#define _GPUCC_ALGORITHM
+
+#include <utility>
+
+namespace std {
+template <class T> constexpr const T& min(const T& a, const T& b) { return b < a ? b : a; }
+template <class T> constexpr const T& max(const T& a, const T& b) { return a < b ? b : a; }
+template <class T, class F> constexpr const T& min(const T& a, const T& b, F less) { return less(b, a) ? b : a; }
+template <class T, class F> constexpr const T& max(const T& a, const T& b, F less) { return less(a, b) ? b : a; }
+template <class T> constexpr const T& clamp(const T& v, const T& lo, const T& hi) { return v < lo ? lo : hi < v ? hi : v; }
+
+template <class I, class T> I find(I b, I e, const T& v) { while (b != e && !(*b == v)) ++b; return b; }
+template <class I, class F> I find_if(I b, I e, F f) { while (b != e && !f(*b)) ++b; return b; }
+template <class I, class T> ptrdiff_t count(I b, I e, const T& v) { ptrdiff_t n = 0; for (; b != e; ++b) if (*b == v) n++; return n; }
+template <class I, class F> ptrdiff_t count_if(I b, I e, F f) { ptrdiff_t n = 0; for (; b != e; ++b) if (f(*b)) n++; return n; }
+template <class I, class F> bool any_of(I b, I e, F f) { for (; b != e; ++b) if (f(*b)) return true; return false; }
+template <class I, class F> bool all_of(I b, I e, F f) { for (; b != e; ++b) if (!f(*b)) return false; return true; }
+template <class I, class F> bool none_of(I b, I e, F f) { return !any_of(b, e, f); }
+template <class I, class F> F for_each(I b, I e, F f) { for (; b != e; ++b) f(*b); return f; }
+template <class I, class T> void fill(I b, I e, const T& v) { for (; b != e; ++b) *b = v; }
+template <class I, class N, class T> I fill_n(I b, N n, const T& v) { for (; n > 0; --n, ++b) *b = v; return b; }
+template <class I, class O> O copy(I b, I e, O to) { for (; b != e; ++b, ++to) *to = *b; return to; }
+template <class I, class J> bool equal(I b, I e, J c) { for (; b != e; ++b, ++c) if (!(*b == *c)) return false; return true; }
+template <class I> void reverse(I b, I e) { while (b != e && b != --e) { swap(*b, *e); ++b; } }
+template <class I, class T> I lower_bound(I b, I e, const T& v) {
+    auto n = e - b;
+    while (n > 0) { auto half = n / 2; if (*(b + half) < v) { b = b + half + 1; n -= half + 1; } else n = half; }
+    return b;
+}
+template <class I, class T> I upper_bound(I b, I e, const T& v) {
+    auto n = e - b;
+    while (n > 0) { auto half = n / 2; if (!(v < *(b + half))) { b = b + half + 1; n -= half + 1; } else n = half; }
+    return b;
+}
+// Heap sort: never slow and without extra memory
+template <class I, class F> void sort(I b, I e, F less) {
+    const ptrdiff_t n = e - b;
+    auto sink = [&](ptrdiff_t i, ptrdiff_t end) {
+        for (;;) {
+            ptrdiff_t c = 2 * i + 1;
+            if (c >= end) return;
+            if (c + 1 < end && less(b[c], b[c + 1])) c++;
+            if (!less(b[i], b[c])) return;
+            swap(b[i], b[c]);
+            i = c;
+        }
+    };
+    for (ptrdiff_t i = n / 2; i-- > 0;) sink(i, n);
+    for (ptrdiff_t i = n; i-- > 1;) { swap(b[0], b[i]); sink(0, i); }
+}
+template <class I> void sort(I b, I e) { sort(b, e, [](const auto& x, const auto& y) { return x < y; }); }
+}
+
+#endif

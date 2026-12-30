@@ -1,0 +1,30 @@
+#ifndef _GPUCC_UTILITY
+#define _GPUCC_UTILITY
+
+#include <type_traits>
+
+namespace std {
+template <class T> constexpr typename remove_reference<T>::type&& move(T&& v) { return static_cast<typename remove_reference<T>::type&&>(v); }
+template <class T> constexpr T&& forward(typename remove_reference<T>::type& v) { return static_cast<T&&>(v); }
+template <class T> constexpr T&& forward(typename remove_reference<T>::type&& v) { return static_cast<T&&>(v); }
+template <class T> T&& declval() noexcept;
+template <class T> void swap(T& a, T& b) { T t = move(a); a = move(b); b = move(t); }
+template <class T, class U = T> T exchange(T& a, U&& b) { T old = move(a); a = forward<U>(b); return old; }
+
+template <class A, class B> struct pair {
+    typedef A first_type;
+    typedef B second_type;
+    A first;
+    B second;
+    pair() : first(), second() {}
+    pair(const A& a, const B& b) : first(a), second(b) {}
+    bool operator==(const pair& o) const { return first == o.first && second == o.second; }
+    bool operator!=(const pair& o) const { return !(*this == o); }
+    bool operator<(const pair& o) const { return first < o.first || (!(o.first < first) && second < o.second); }
+};
+template <class A, class B> pair<typename decay<A>::type, typename decay<B>::type> make_pair(A&& a, B&& b) {
+    return pair<typename decay<A>::type, typename decay<B>::type>(a, b);
+}
+}
+
+#endif

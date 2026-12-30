@@ -98,8 +98,8 @@ gpucc -fopenmp program.c -o program
 gpucc -fopenmp program.c -o program $(mpicc --showme:compile) $(mpicc --showme:link)
 ```
 
-These are host programs. The code for the device can come from gpucc as well, see the next section. SYCL is C++, which
-gpucc does not compile.
+These are host programs. The code for the device can come from gpucc as well, see the next section. SYCL needs more C++
+than gpucc knows so far, see [C++](#c).
 
 What OpenMP cannot do yet:
 
@@ -146,6 +146,34 @@ What it cannot do:
 * The precision of functions like `sin` and `pow` is that of the driver. In Vulkan and OpenGL, `pow` of a negative number
   is undefined, `x + 0.0f` can keep a negative zero, and `char`, `short`, `long` and `double` need a device that has them.
 
+## C++
+
+```bash
+gpucc program.cpp -o program
+gpucc -c part.cpp -o part.o      # links with objects from g++ and clang++
+```
+
+gpucc compiles the part of C++17 that its own source uses, for files named `.cpp`, `.cc`, `.cxx`, `.C` or `.cu`. A
+kernel translates the C++ into C, which then takes the usual way through all four code generators.
+`GPUCC_TRACE_CXX=1` prints that C.
+
+* **Works:** classes with constructors, destructors, bases, operators and conversions; overloading; references and moves;
+  templates with specializations, packs, deduction and `if constexpr`; lambdas; `constexpr` functions; `auto`, structured
+  bindings, range `for`; `new` and `delete`; namespaces; the usual `__builtin` and `__atomic` functions.
+* **Binary interface:** names, calls and classes are those of g++ and clang++ (Itanium ABI), so objects can be mixed. One
+  gap: when the *address* of a template function is taken whose parameters depend on `T` through an array or another
+  class template, like `f(Box<T>)`, its name differs from g++'s.
+* **Library:** gpucc brings the headers that need no library: `<cstdint>`, `<cstring>` and the other C ones,
+  `<type_traits>`, `<utility>`, `<new>` and a small `<algorithm>`. There is no `<vector>`, `<string>` or `<iostream>`.
+* **Refused with a message:** virtual functions, exceptions, `dynamic_cast` and `typeid`, pointers to members, inherited
+  constructors, explicit instantiations, `initializer_list`, user-defined literals, template lambdas, `[*this]`,
+  static arrays of objects with destructors, `goto` beside objects with destructors, C++ with `-fopenmp`.
+* Exceptions from other compilers' code cannot pass through functions by gpucc: they end the program. So does `new` without
+  memory, and there is no `std::nothrow`.
+* `#x` in a macro shows numbers without their separators: `1000` for `1'000`.
+
+`tests/cxx` has the programs that test this, `tests/errors/cxx` the wrong ones.
+
 ## Errors and limits
 
 Upstream compiles many wrong programs without a word, and leaves out what does not fit in its tables. Here a
@@ -167,7 +195,10 @@ too deep, and every table that is full. The tables are much larger than in the C
 * `--arch=A`, `B` and `C` select upstream's older code generators. They compile only the `asm` statements that gpucc can
   encode itself, and refuse the others. The default, `D`, takes all of them.
 * An atomic parameter of a function is an ordinary variable inside it.
-* `long double` is calculated as `double`. Arrays are limited to 2 GB.
+* `long double` is calculated as `double`. Do not pass one to functions by another compiler, `printf("%Lf")` included.
+* `__int128` can be stored, converted and shifted. All other arithmetic uses only its low 64 bits.
+* Parameters and compound literals with an alignment above 16 are not aligned. Variables and members are.
+* Arrays are limited to 2 GB.
 * `-E`, `-S` and `-M` are not supported. The optimization options are accepted and ignored.
 * A string literal of several megabytes takes very long.
 
@@ -206,16 +237,13 @@ Settings: `GPURT_WORKERS=n` sets the number of threads, `GPURT_TRACE=1` prints t
 
 ## Self-compilation
 
-gpucc compiles C. Its own source is C++17 with templates, so it cannot compile itself today. What it can
-compile is its C part: `chevron.c`, `gpucc_client.c` and `gpucc_mpi.c`. `make selfhost` checks that the `chevron` built
-by gpucc handles all of gpucc's sources exactly like the one built by the system compiler.
+`make -f portable/Makefile self` builds gpucc with gpucc. All its kernels, that is the preprocessor, the lexer, the C
+and C++ front ends, all code generators and the ELF writer, are C++ that gpucc compiles itself. `scripts/self.sh` then
+checks that the new compiler makes the same object files and messages as the first one, for all tests and also for its
+own kernels.
 
-Two ways lead to the full goal:
+The other half of gpucc, which reads files, starts the kernels and calls the linker, uses the C++ standard library and is
+still compiled by the system's C++ compiler. gpucc needs exceptions, virtual functions and much more of the library for
+that. The compiler that gpucc builds is about 3.4 times slower than the one by `g++ -O1`, because gpucc hardly optimizes.
 
-1. **Through generated C.** Translate the C++ to C with an LLVM-to-C translator and compile that with
-   gpucc. This tests gpucc hard and needs no rewrite, but the generated C is not readable source, and
-   the C++ library stays a dependency.
-2. **Move the source to C,** one part at a time, starting with the runtime and the host code. Every part
-   that has moved is compiled by gpucc from then on.
-
-A C++ front end inside gpucc would be a third way, and by far the longest.
+`make selfhost` checks the C part: `chevron.c`, `gpucc_client.c` and `gpucc_mpi.c`.

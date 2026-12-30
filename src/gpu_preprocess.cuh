@@ -1,9 +1,13 @@
 #pragma once
 #include "common.cuh"
+#if GPUCC_PART != 1
 #include "host_diag.hpp"
+#endif
 #include <cub/cub.cuh>
+#if GPUCC_PART != 1
 #include <vector>
 #include <algorithm>
+#endif
 
 // ============================================================
 // GPU-Resident C99 Preprocessor v2 (High-Throughput Architecture)
@@ -11460,6 +11464,7 @@ __global__ void k_pp_fill_tu_offsets(
 // ============================================================
 // Persistent VFS Pass-0 Cache + Wave Scratch Pool (Run Pass 0 ONCE!)
 // ============================================================
+#if GPUCC_PART != 1  // host side, see common.cuh
 struct PpDevBuf {
     void*  ptr = nullptr;
     size_t cap = 0;
@@ -11476,6 +11481,8 @@ struct PpDevBuf {
     }
     void release() { if (ptr) { cudaFree(ptr); ptr = nullptr; cap = 0; } }
 };
+
+#endif
 
 // Two-stage miss deduplication + TRUE super-heavy-first LPT bucketing (top ~1% stragglers launch at t=0.00ms!)
 __global__ void k_pp_dedup_misses(
@@ -11579,6 +11586,7 @@ __global__ void k_pp_recheck_dups(
     d_rem_cids[atomicAdd(d_rem_cnt, 1u)] = cid;
 }
 
+#if GPUCC_PART != 1  // host side, see common.cuh
 struct GpuPpCache {
     const char* cached_vfs_data = nullptr;
     uint32_t    cached_num_files = 0;
@@ -12726,3 +12734,4 @@ inline void run_gpu_pp_refresh_pch_states(
     CUDA_CHECK(cudaEventElapsedTime(&ms, C.e0, C.e1));
     out_ms = ms;
 }
+#endif

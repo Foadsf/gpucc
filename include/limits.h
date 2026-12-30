@@ -26,6 +26,7 @@
 #define LLONG_MAX   9223372036854775807LL
 #define ULLONG_MAX  18446744073709551615ULL
 
+#define _GCC_LIMITS_H_ 1  /* the C library's file asks for GCC's own otherwise */
 #include_next <limits.h>
 
 #endif

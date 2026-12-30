@@ -1291,3 +1291,33 @@ __global__ void k_arch_d_lower_x86(
                        d_reloc_arena, d_reloc_bump, reloc_arena_cap);
     }
 }
+
+namespace host_asm {
+// ============================================================
+// Compact GPU-Packed Mini-GAS Descriptors (ZERO h_src_wave / syms D2H!)
+// ============================================================
+struct MiniFuncDesc {
+    uint32_t sym_id;
+    uint32_t name_off;
+    uint32_t name_len;
+    uint32_t sec_off;          // 0 if standard .text
+    uint32_t sec_len;          // 0 if standard .text
+    uint32_t op_off;           // index into packed mini_ops
+    uint32_t op_len;
+    uint8_t  linkage;
+    uint8_t  is_weak;
+    uint8_t  used_callee_mask;
+    uint8_t  pad;
+    int32_t  callee_save_base;
+};
+
+struct MiniAliasDesc {
+    uint32_t name_off;
+    uint32_t name_len;
+    uint32_t tgt_off;
+    uint32_t tgt_len;
+    uint8_t  linkage;
+    uint8_t  is_weak;
+    uint16_t pad;
+};
+}  // namespace host_asm

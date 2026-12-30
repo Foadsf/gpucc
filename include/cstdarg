@@ -1,0 +1,10 @@
+#ifndef _GPUCC_CSTDARG
+#define _GPUCC_CSTDARG
+
+#include <stdarg.h>
+
+namespace std {
+using ::va_list;
+}
+
+#endif

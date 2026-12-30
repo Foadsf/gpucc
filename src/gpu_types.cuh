@@ -250,6 +250,7 @@ struct TuEnv {
     uint32_t      data_cap;
 
     uint32_t      bss_size;
+    uint32_t      data_align;       // largest alignment in .rodata, .data and .bss, if above 16
 
     RelocRec*     data_relocs;
     uint32_t      num_data_relocs;
@@ -804,15 +805,20 @@ __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, ui
     }
 }
 
+__device__ __forceinline__ void tu_note_align(TuEnv& env, uint32_t align) { if (align > 16u && align > env.data_align) atomicMax(&env.data_align, align); }
+
 __device__ inline uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0);
 }
 
 __device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0);
 }
 
 __device__ inline uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0);
 }
 

@@ -64,6 +64,7 @@ struct CliOpts {
     bool show_version = false;
     bool bad_option = false;
     int spirv = -1; // SpvTarget, or -1 for x86-64
+    bool mixed = false;  // files in C and in C++
     uint32_t compile_flags = CF_NONE;
     const char* suffix() const { return spirv >= 0 ? ".spv" : ".o"; }
 };
@@ -109,7 +110,7 @@ static inline void make_obj_names(
 
 static void print_usage(FILE* fp) {
     fprintf(fp,
-        "Usage: gpucc [options] file1.c [file2.c ...] [@filelist.txt]\n"
+        "Usage: gpucc [options] file1.c [file2.cpp ...] [@filelist.txt]\n"
         "\n"
         "Common options:\n"
         "  -o <file>              Output executable (or object file with -c)\n"
@@ -139,6 +140,14 @@ static void print_usage(FILE* fp) {
 static bool has_suffix(const std::string& s, const char* suf) {
     size_t n = strlen(suf);
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+}
+static bool is_cxx(const std::string& f) {
+    for (const char* s : {".cpp", ".cc", ".cxx", ".C", ".cu"}) if (has_suffix(f, s)) return true;
+    return false;
+}
+// Does this run make a program, and not only object files?
+static bool links(const CliOpts& opt) {
+    return opt.spirv < 0 && !opt.compile_only && opt.out_dir.empty() && opt.emit_archive.empty() && !has_suffix(opt.out_file, ".o");
 }
 
 // gcc options that change nothing here: optimization, debugging, warnings, code generation, dependency files.
@@ -246,6 +255,17 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         opt.openmp = false;
         if (opt.spirv > 0) opt.defines.insert(opt.defines.begin(), opt.spirv == 1 ? "__VULKAN__" : "__OPENGL__");
         opt.force_includes.insert(opt.force_includes.begin(), "opencl-c.h");
+    }
+    size_t cxx = 0;
+    for (const std::string& f : opt.inputs) cxx += is_cxx(f);
+    if (cxx) {
+        opt.mixed = cxx != opt.inputs.size();
+        if (!opt.mixed) opt.compile_flags |= CF_CXX;
+        const char* wrong = opt.spirv >= 0 ? "SPIR-V is made from .cl files only; compile the other files in a run of their own"
+                          : opt.openmp ? "-fopenmp works for C only"
+                          : opt.compile_flags & CF_UNSIGNED_CHAR ? "-funsigned-char works for C only"
+                          : opt.mixed && !links(opt) ? "compile C and C++ files in runs of their own" : nullptr;
+        if (wrong) { fprintf(stderr, "gpucc: %s\n", wrong); opt.bad_option = true; return false; }
     }
     if (!opt.inputs.empty() || opt.link_inputs.empty()) return !opt.inputs.empty();
     return true; // only object files: link them
@@ -482,8 +502,9 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     HostVfsBuilder vfs_b;
     GpuVfs vfs{};
     MultiPchPlan pch_plan;
-    bool enable_pch = (opt.spirv < 0 && opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr && !opt.openmp);
+    bool enable_pch = (opt.spirv < 0 && opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr && !opt.openmp && !(opt.compile_flags & CF_CXX));
     host_omp::enabled() = opt.openmp;
+    host_cxx::enabled() = (opt.compile_flags & CF_CXX) != 0;
     uint32_t max_pchs = 0u;
     if (enable_pch) {
         bool high_vram = daemon ? (gpu_dev_info().vram_bytes >= (20ULL << 30)) : true;
@@ -864,7 +885,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         CompileProfile wp{};
         host_diag::files().resize(w_count);
         for (uint32_t i = 0; i < w_count; i++) host_diag::files()[i] = opt.inputs[wave_order[w_start + i]];
-        gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id);
+        gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id, opt.compile_flags);
         if (host_diag::count() != 0) break;
         auto tw_s2 = std::chrono::high_resolution_clock::now();
 
@@ -1412,9 +1433,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon);
 #endif
 
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
-    bool auto_link = opt.spirv < 0 && !opt.compile_only && opt.out_dir.empty() && opt.emit_archive.empty() &&
-                     !has_suffix(opt.out_file, ".o");
-    if (!auto_link) {
+    if (!links(opt)) {
         return run_compile(opt, daemon);
     }
 
@@ -1432,20 +1451,30 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     // Prevent run_compile from calling _exit(0) before we invoke the linker
     bool had_clean_exit = (getenv("GPUCC_CLEAN_EXIT") != nullptr);
     if (!daemon && !had_clean_exit) set_env("GPUCC_CLEAN_EXIT", "1");
-    int rc = comp_opt.inputs.empty() ? 0 : run_compile(comp_opt, daemon);
+    int rc = 0;
+    std::vector<std::string> objs;
+    bool any_cxx = false;
+    for (int cxx = 0; cxx < 2 && rc == 0; cxx++) {   // C and C++ files have different macros, so each kind is a run
+        CliOpts part = comp_opt;
+        part.inputs.clear();
+        for (const std::string& f : opt.inputs) if (is_cxx(f) == (cxx != 0)) part.inputs.push_back(f);
+        if (part.inputs.empty()) continue;
+        if (cxx) { part.compile_flags |= CF_CXX; any_cxx = true; }
+        part.out_dir = tmp_dir + (cxx ? "/cxx" : "/c");
+        std::error_code ec;
+        std::filesystem::create_directory(part.out_dir, ec);
+        rc = run_compile(part, daemon);
+        std::unordered_map<std::string, int> stem_counts;
+        for (const auto& p : part.inputs) stem_counts[fast_stem(p)]++;
+        for (uint32_t i = 0; i < (uint32_t)part.inputs.size(); i++) {
+            std::string full, rel;
+            make_obj_names(part.inputs[i], part.out_dir, i, stem_counts[fast_stem(part.inputs[i])] > 1, ".o", full, rel);
+            objs.push_back(std::move(full));
+        }
+    }
     if (!daemon && !had_clean_exit) set_env("GPUCC_CLEAN_EXIT", nullptr);
 
     if (rc == 0) {
-        std::unordered_map<std::string, int> stem_counts;
-        for (const auto& p : comp_opt.inputs) stem_counts[fast_stem(p)]++;
-        std::vector<std::string> objs;
-        objs.reserve(comp_opt.inputs.size());
-        for (uint32_t i = 0; i < (uint32_t)comp_opt.inputs.size(); i++) {
-            std::string full, rel;
-            make_obj_names(comp_opt.inputs[i], tmp_dir, i, stem_counts[fast_stem(comp_opt.inputs[i])] > 1, ".o", full, rel);
-            objs.push_back(std::move(full));
-        }
-
         std::string exe_out = opt.out_file.empty() ? "a.out" : opt.out_file;
         std::vector<std::string> args;
         for (const auto& o : objs) args.push_back(o);
@@ -1454,6 +1483,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         args.push_back(exe_out);
         if (!opt.sysroot.empty()) args.push_back("--sysroot=" + opt.sysroot);
         for (const auto& lf : opt.link_flags) args.push_back(lf);
+        if (any_cxx) for (const char* l : {"-lstdc++", "-lm"}) args.push_back(l);
         rc = host_os::run_first(host_os::linkers(), args);
         if (rc < 0) {
             fprintf(stderr, "gpucc: no C compiler for x86-64 Linux found to link with; use -c, or name one in GPUCC_CC\n");

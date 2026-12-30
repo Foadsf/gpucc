@@ -1,4 +1,9 @@
 #pragma once
+// GPUCC_PART: 1 compiles only the kernels of a unit, 2 only the rest, so that two compilers can share the work. gpucc
+// compiles its own kernels this way, see scripts/self.sh.
+#if !defined(GPUCC_PART)
+#define GPUCC_PART 0
+#endif
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -63,6 +68,7 @@ enum CompileFlags : uint32_t {
     CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
     CF_OPENCL        = 1u << 3, // OpenCL C: vectors and address spaces
+    CF_CXX           = 1u << 4, // C++, translated to C before the lexer
 };
 
 // ============================================================
@@ -440,7 +446,7 @@ enum FuncError : uint8_t {
     FE_NONE = 0,
     FE_UNDECLARED, FE_NO_MEMBER, FE_SEMI, FE_SYNTAX, FE_NO_LABEL, FE_STRAY_JUMP,
     FE_MANY_LOCALS, FE_MANY_JUMPS, FE_MANY_LABELS, FE_MANY_CASES, FE_MANY_ARGS, FE_DEEP, FE_ASM, FE_MANY_FIELDS, FE_ASSIGN,
-    FE_PARALLEL, FE_ATOMIC, FE_TASK_VLA, FE_ARRAY_INIT, FE_ASM_TEXT, FE_VLA, FE_VLA_JUMP, FE_INIT_TYPE,
+    FE_PARALLEL, FE_ATOMIC, FE_TASK_VLA, FE_ARRAY_INIT, FE_ASM_TEXT, FE_VLA, FE_VLA_JUMP, FE_INIT_TYPE, FE_INCOMPLETE, FE_ALIGN,
     // SPIR-V
     FE_SPV_LARGE, FE_SPV_TYPE, FE_SPV_VECTOR, FE_SPV_POINTER, FE_SPV_SPACE, FE_SPV_OPERANDS, FE_SPV_ARGS, FE_SPV_BODY, FE_SPV_BUILTIN,
     FE_SPV_CONSTANT, FE_SPV_CASE, FE_SPV_GOTO, FE_SPV_GROUP, FE_SPV_RECURSION, FE_SPV_KERNEL, FE_SPV_LOCAL_INIT, FE_SPV_VARIABLE

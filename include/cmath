@@ -1,0 +1,77 @@
+#ifndef _GPUCC_CMATH
+#define _GPUCC_CMATH
+
+#include <math.h>
+#include <cstdlib>
+#undef isnan
+#undef isinf
+#undef isfinite
+#undef signbit
+
+namespace std {
+inline bool isnan(double x) { return x != x; }
+inline bool isinf(double x) { return x == __builtin_inf() || x == -__builtin_inf(); }
+inline bool isfinite(double x) { return x - x == 0; }
+inline bool signbit(double x) { union { double d; unsigned long u; } v; v.d = x; return v.u >> 63; }
+using ::acos;
+inline float acos(float x) { return ::acosf(x); }
+using ::asin;
+inline float asin(float x) { return ::asinf(x); }
+using ::atan;
+inline float atan(float x) { return ::atanf(x); }
+using ::atan2;
+inline float atan2(float x, float y) { return ::atan2f(x, y); }
+using ::ceil;
+inline float ceil(float x) { return ::ceilf(x); }
+using ::cos;
+inline float cos(float x) { return ::cosf(x); }
+using ::cosh;
+inline float cosh(float x) { return ::coshf(x); }
+using ::exp;
+inline float exp(float x) { return ::expf(x); }
+using ::exp2;
+inline float exp2(float x) { return ::exp2f(x); }
+using ::fabs;
+inline float fabs(float x) { return ::fabsf(x); }
+using ::floor;
+inline float floor(float x) { return ::floorf(x); }
+using ::fma;
+inline float fma(float x, float y, float z) { return ::fmaf(x, y, z); }
+using ::fmax;
+inline float fmax(float x, float y) { return ::fmaxf(x, y); }
+using ::fmin;
+inline float fmin(float x, float y) { return ::fminf(x, y); }
+using ::fmod;
+inline float fmod(float x, float y) { return ::fmodf(x, y); }
+using ::frexp;
+using ::hypot;
+inline float hypot(float x, float y) { return ::hypotf(x, y); }
+using ::ldexp;
+using ::log;
+inline float log(float x) { return ::logf(x); }
+using ::log10;
+inline float log10(float x) { return ::log10f(x); }
+using ::log2;
+inline float log2(float x) { return ::log2f(x); }
+using ::modf;
+using ::pow;
+inline float pow(float x, float y) { return ::powf(x, y); }
+using ::round;
+inline float round(float x) { return ::roundf(x); }
+using ::sin;
+inline float sin(float x) { return ::sinf(x); }
+using ::sinh;
+inline float sinh(float x) { return ::sinhf(x); }
+using ::sqrt;
+inline float sqrt(float x) { return ::sqrtf(x); }
+using ::tan;
+inline float tan(float x) { return ::tanf(x); }
+using ::tanh;
+inline float tanh(float x) { return ::tanhf(x); }
+using ::trunc;
+inline float trunc(float x) { return ::truncf(x); }
+inline double abs(double x) { return ::fabs(x); }
+inline float abs(float x) { return ::fabsf(x); }
+}
+
+#endif

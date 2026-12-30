@@ -106,6 +106,8 @@ inline const char* text(uint32_t code) {
         case FE_DEEP:        return "statements or expressions are nested too deeply";
         case FE_ASM:         return "too many asm operands";
         case FE_MANY_FIELDS: return "too many struct members";
+        case FE_INCOMPLETE:  return "this needs the size of a struct or union that has no definition";
+        case FE_ALIGN:       return "this alignment is not possible for a local variable, or for one with a cleanup function";
         case FE_ASSIGN:      return "the left side of an assignment is not a variable";
         default:             return "cannot compile this function";
     }

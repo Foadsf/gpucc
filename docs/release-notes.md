@@ -1,7 +1,23 @@
 gpucc is a C compiler written as GPU kernels. Here the same kernels run on any CPU, and four of the lexer kernels also on
 OpenCL devices. This release compiles parallel C programs, and **fixes wrong code that 0.1.0 generated: please update.**
 
-**New**
+**New since 0.2.0**
+
+* C++, first stage: the part of C++17 that gpucc's own kernels use. Objects link with those of g++ and clang++. No virtual
+  functions, exceptions or standard containers yet.
+* gpucc compiles all of its own kernels: `make -f portable/Makefile self`.
+
+**Wrong code of 0.2.0 fixed**
+
+* Static initial values with `c ? a : b`: a chosen address or string became a null pointer, without a message.
+* A chain of 32 or more `static inline` functions that call each other stopped the compiler forever.
+* Attributes (`packed`, `aligned`, `cleanup`, `constructor` and all others) had no effect after a header of glibc.
+* `constructor` and `destructor` functions never ran. `cleanup` functions did not run after `goto` or after an assignment
+  of a constant to their variable.
+* Variables with an alignment above 16 were not aligned.
+* Deeply nested parentheses took exponential time. Sizes of incomplete structures were 0 instead of an error.
+
+**New in 0.2.0**
 
 * OpenMP 4.5, with the exceptions below: `-fopenmp` (linking needs GCC's `libgomp`). `target` regions run on the CPU.
 * C11 atomics and the `__atomic` and `__sync` functions are really atomic. In 0.1.0 they were ordinary reads and writes.
@@ -50,6 +66,6 @@ chmod +x gpucc-linux-x86_64
 * gpucc does not optimize much, hardly checks types, and calculates `long double` as `double`. `-E`, `-S` and `-M` are
   not supported.
 * OpenMP: no user-defined reductions, no `task_reduction`, no `ordered` with `depend`. gpucc says so when it meets them.
-* SYCL is C++ and does not compile. The CUDA build needs `nvcc` and is not included.
+* SYCL needs more C++ than gpucc knows. The CUDA build needs `nvcc` and is not included.
 
 More in [portable/README.md](https://github.com/Foadsf/gpucc/blob/portable/portable/README.md).

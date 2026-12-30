@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#if GPUCC_PART != 1  // see common.cuh
 #include <vector>
 #include <string>
 #include <functional>
@@ -156,7 +157,11 @@ void gpu_run_frontend(
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     CompileProfile& prof,
-    const int8_t* d_tu_pch_id = nullptr);
+    const int8_t* d_tu_pch_id = nullptr,
+    uint32_t compile_flags = 0);
+
+// arch_cxx.cu: replaces preprocessed C++ by C
+void gpu_run_cxx(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus);
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,
@@ -215,3 +220,4 @@ void gpu_run_backend_arch_d(
     uint32_t compile_flags = 0,
     const GpuPchContext* pch = nullptr,
     const int8_t* d_tu_pch_id = nullptr);
+#endif

@@ -1,0 +1,11 @@
+#ifndef _GPUCC_CTIME
+#define _GPUCC_CTIME
+
+#include <time.h>
+
+namespace std {
+using ::size_t; using ::clock_t; using ::time_t; using ::tm; using ::clock; using ::difftime; using ::gmtime;
+using ::localtime; using ::mktime; using ::strftime; using ::time;
+}
+
+#endif

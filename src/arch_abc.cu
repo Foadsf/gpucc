@@ -4,6 +4,7 @@
 #include "gpu_decl_pass.cuh"
 #include "gpu_func_codegen.cuh"
 #include "gpu_elf.cuh"
+#if GPUCC_PART != 1
 #include <cub/cub.cuh>
 #include <chrono>
 #include <vector>
@@ -11,6 +12,7 @@
 // In arch_d.cu: reports what could not be compiled and returns false after an error.
 bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const TuDesc* d_tus,
                    const TuEnv* d_envs, uint32_t num_tus, const std::vector<FuncJob>& jobs);
+#endif
 
 __global__ void k_compact_func_jobs_c(
     const FuncJob* __restrict__ d_raw_jobs,
@@ -36,6 +38,7 @@ __global__ void k_compact_func_jobs_c(
     }
 }
 
+#if GPUCC_PART != 1
 void gpu_run_backend_arch_c(
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
@@ -291,6 +294,7 @@ void gpu_run_backend_arch_c(
 // Each thread runs decl pass + compiles EVERY function in its TU sequentially.
 // Demonstrates: (1) severe inter-TU warp divergence, (2) catastrophic tail latency
 // on single-giant-file amalgamations like SQLite (1/2560th GPU utilization!).
+#endif
 
 __global__ void k_arch_a_tu_per_thread(
     TokenStreamSoA ts,
@@ -347,6 +351,7 @@ __global__ void k_arch_a_tu_per_thread(
     }
 }
 
+#if GPUCC_PART != 1
 // ============================================================
 // Arch B: Warp-Per-TU Cooperative Pipeline (1 Warp / 32 Threads per TU)
 // ============================================================
@@ -354,6 +359,7 @@ __global__ void k_arch_a_tu_per_thread(
 // - Eliminates inter-TU warp divergence (each TU gets its own SM warp!)
 // - Lane 0 runs TU decl pass; all 32 lanes cooperatively drain that TU's functions via shared work counter!
 // - Strong on 32-100+ file projects (32+ SMs busy), still bounded to 1 warp on single-file SQLite!
+#endif
 
 __global__ void k_arch_b_tu_per_warp(
     TokenStreamSoA ts,
@@ -423,6 +429,7 @@ __global__ void k_arch_b_tu_per_warp(
     }
 }
 
+#if GPUCC_PART != 1
 static void run_arch_ab_common(
     bool is_warp_b,
     const TokenStreamSoA& ts,
@@ -619,3 +626,4 @@ void gpu_run_backend_arch_a(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t nu
 void gpu_run_backend_arch_b(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, CompileProfile& prof, CompiledObjResult& out) {
     run_arch_ab_common(true, ts, d_tus, num_tus, prof, out);
 }
+#endif  // GPUCC_PART
