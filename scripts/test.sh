@@ -48,11 +48,14 @@ for a in A B C D; do
   asm=-DNO_ASM; [ $a = D ] && asm=
   check "known-$a" program "known-$a" --arch=$a $asm tests/portable/known.c &
   check "syntax-$a" program "syntax-$a" --arch=$a tests/portable/syntax.c &
+  check "lists-$a" program "lists-$a" --arch=$a tests/portable/lists.c &
+  check "vla-$a" program "vla-$a" --arch=$a tests/portable/vla.c &
   check "atomics-$a" program "atomics-$a" --arch=$a tests/portable/atomics.c &
   check "tls-$a" tls $a &
   check "refused-$a" refused $a &
   wait
   check "openmp-$a" openmp $a
+  check "vla-openmp-$a" program "vla-openmp-$a" --arch=$a -fopenmp tests/portable/vla.c
 done
 if ls "$out"/*.failed > /dev/null 2>&1; then echo "some tests failed"; exit 1; fi
 echo "all tests passed"

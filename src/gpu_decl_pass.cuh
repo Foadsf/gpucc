@@ -157,6 +157,7 @@ struct TokCursor {
     uint32_t pos;
     uint32_t end;
     void*    dscr;
+    bool     runtime = false; // a constant expression turned out to need the value of a variable
 
     __device__ __forceinline__ TokCursor()
         : ts(nullptr), kinds(nullptr), offs(nullptr), lens(nullptr), vals(nullptr), src(nullptr), pos(0), end(0), dscr(nullptr) {}
@@ -255,8 +256,8 @@ struct LocalVar {
     uint32_t name_len;
     uint32_t type_id;
     int32_t  rbp_off;     // negative offset from rbp (or sym_id if is_static/is_enum/is_typedef)
-    uint8_t  kind;        // 0=stack local, 1=static local (sym_id in rbp_off), 2=local typedef, 3=local enumval, 4=VLA ptr at [rbp+rbp_off],
-                          // 5=address of the variable at [rbp+rbp_off]; for 4 and 5, enum_val is 1 if a parallel region shares it
+    uint8_t  kind;        // 0=stack local, 1=static local (sym_id in rbp_off), 2=local typedef, 3=local enumval, 5=address of the variable at [rbp+rbp_off]
+                          // (enum_val is 1 if a parallel region shares it), 6=stack pointer to go back to at the end of the block
     uint8_t  known_kind;  // 0=runtime, 1=known compile-time int (enum_val), 2=known global sym+off (known_sym_id, enum_val)
     int16_t  prev_local;  // previous local index in local_hash bucket (-1 = none)
     int32_t  known_sym_id;
@@ -320,7 +321,8 @@ static __device__ __noinline__ void     ensure_type_complete(TuEnv& env, const T
 static __device__ __noinline__ void emit_global_init(
     TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth,
     uint8_t target_sec = SEC_DATA, const LocalTypedefTable* ltabs = nullptr);
-__device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env);
+__device__ inline uint32_t count_init_array_len(
+    TokCursor cur, TuEnv& env, uint32_t elem_tid, const LocalTypedefTable* ltabs = nullptr, bool objects = false);
 
 __device__ __forceinline__ void tu_upsert_cdata_item(
     TuEnv& env, uint32_t sid, uint32_t doff, uint32_t sz, uint32_t al, uint8_t vsec, bool is_new = false)
@@ -993,6 +995,31 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
     return res_tid;
 }
 
+// End of the operand of sizeof or _Alignof at the cursor: a type in parentheses, or a unary expression.
+static __device__ __noinline__ uint32_t sizeof_operand_end(const TokCursor& at) {
+    TokCursor c = at;
+    for (;; c.pos++) {
+        const uint8_t k = c.kind();
+        if (k != TK_STAR && k != TK_AMP && k != TK_PLUS && k != TK_MINUS && k != TK_TILDE && k != TK_BANG && k != TK_INC &&
+            k != TK_DEC && k != TK_EXTENSION && k != TK_SIZEOF && k != TK_ALIGNOF) break;
+    }
+    if (c.kind() == TK_LPAREN) {
+        c.skip_balanced(TK_LPAREN, TK_RPAREN);
+        if (c.kind() == TK_LBRACE) c.skip_balanced(TK_LBRACE, TK_RBRACE);
+        else if (c.kind() == TK_IDENT || c.kind() == TK_INT || c.kind() == TK_FLOAT || c.kind() == TK_CHAR) c.pos++;  // behind a cast
+    } else if (c.kind() == TK_STR) while (c.kind() == TK_STR) c.pos++;
+    else if (c.pos < c.end) c.pos++;
+    for (;;) {
+        const uint8_t k = c.kind();
+        if (k == TK_LBRACK) c.skip_balanced(TK_LBRACK, TK_RBRACK);
+        else if (k == TK_LPAREN) c.skip_balanced(TK_LPAREN, TK_RPAREN);
+        else if (k == TK_DOT || k == TK_ARROW) c.pos += 2u;
+        else if (k == TK_INC || k == TK_DEC) c.pos++;
+        else break;
+    }
+    return c.pos < c.end ? c.pos : c.end;
+}
+
 // ============================================================
 // Constant Integer Expression Evaluator (for enums, array sizes, bitfields, case labels)
 // ============================================================
@@ -1350,6 +1377,7 @@ struct ConstEval {
                 last_ct = 2;
                 return (int64_t)((uint64_t)env.syms[sid].body_start | ((uint64_t)env.syms[sid].body_end << 32));
             }
+            cur.runtime = true;
             // Consume call args on dead-branch calls (e.g. `__builtin_constant_p(1) ? ... : __fswab16(1)`)!
             if (cur.kind() == TK_LPAREN) {
                 cur.skip_balanced(TK_LPAREN, TK_RPAREN);
@@ -1398,21 +1426,17 @@ struct ConstEval {
                     cur.kinds[end_p - 1] == TK_RBRACE) {
                     return 0;
                 }
-                TokCursor tc{cur.ts, save + 1, end_p, cur.dscr};
-                uint32_t tid = resolve_expr_type_id(tc, env, ltabs, depth + 1);
-                if (tid != UINT32_MAX) {
-                    ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
-                    return is_al ? env.types[tid].align : env.types[tid].size;
-                }
-                return 8;
+                cur.pos = save;
             }
-            if (cur.kind() == TK_IDENT) {
+            const uint32_t start = cur.pos, operand_end = sizeof_operand_end(cur);
+            if (cur.kind() == TK_IDENT && operand_end == start + 1) {
                 if (ltabs) {
                     int32_t li = ltabs->find_local_var(cur.src, cur.tok_val(), cur.tok_str(), cur.tok_len());
                     if (li >= 0) {
                         uint32_t tid = ltabs->locals[li].type_id;
                         cur.pos++;
                         ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
+                        if (env.types[tid].is_vla && !is_al) cur.runtime = failed = true;
                         return is_al ? env.types[tid].align : env.types[tid].size;
                     }
                 }
@@ -1423,7 +1447,7 @@ struct ConstEval {
                     ensure_type_complete(env, cur.ts, stid, cur.dscr, 0);
                     return is_al ? env.types[stid].align : env.types[stid].size;
                 }
-            } else if (cur.kind() == TK_STR) {
+            } else if (cur.kind() == TK_STR && operand_end < cur.end && __ldg(cur.kinds + operand_end - 1) == TK_STR) {
                 // String literal sizeof = decoded length + 1
                 uint32_t sz = 1;
                 while (cur.kind() == TK_STR) {
@@ -1439,10 +1463,40 @@ struct ConstEval {
                     cur.pos++;
                 }
                 return (int64_t)sz;
-            } else {
-                cur.pos++;
             }
-            return 4;
+            // Anything else: a type, or an expression whose value does not matter
+            cur.pos = start;
+            uint32_t from = start, to = operand_end;
+            if (cur.kind() == TK_LPAREN) {
+                cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                if (cur.pos == operand_end) { from++; to--; }
+            }
+            cur.pos = operand_end;
+            TokCursor tc{cur.ts, from, to, cur.dscr};
+            uint32_t tid = resolve_expr_type_id(tc, env, ltabs, depth + 1);
+            if (tid != UINT32_MAX) {
+                ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
+                if (env.types[tid].kind == TY_ARRAY && !env.types[tid].is_complete && !is_al) {  // (int[]){1, 2}
+                    TokCursor list{cur.ts, from, to, cur.dscr};
+                    list.skip_balanced(TK_LPAREN, TK_RPAREN);
+                    if (list.kind() == TK_LBRACE) return (int64_t)count_init_array_len(list, env, env.types[tid].base, ltabs) * env.types[env.types[tid].base].size;
+                }
+                if (env.types[tid].is_vla && !is_al) cur.runtime = failed = true;
+                return is_al ? env.types[tid].align : env.types[tid].size;
+            }
+            cur.runtime = failed = true;
+            return 8;
+        }
+        if (k == TK_BUILTIN_STRLEN && cur.kind(1) == TK_LPAREN && cur.kind(2) == TK_STR) {
+            TokCursor tc{cur.ts, cur.pos + 2u, cur.end, cur.dscr};
+            const char* text = tc.tok_str();
+            const uint32_t end = tc.tok_len() > 0 ? tc.tok_len() - 1 : 0;
+            uint32_t n = 0;
+            bool ended = false;  // by a zero in the text
+            for (uint32_t i = 1; i < end && !ended; n += !ended) {
+                if (text[i] == '\\') { i++; ended = decode_escape_char(text, i, end) == 0; } else i++;
+            }
+            if (tc.kind(1) == TK_RPAREN) { cur.pos += 4u; last_ct = 3; return n; }
         }
         if (k == TK_BUILTIN_OFFSETOF) {
             cur.pos++;
@@ -1569,7 +1623,7 @@ struct ConstEval {
             if (k == TK_BUILTIN_FFS)        return __ffs((int)u32);
             if (k == TK_BUILTIN_FFSLL)      return __ffsll((long long)(uint64_t)av);
         }
-        failed = true;
+        cur.runtime = failed = true;
         last_ct = 0;
         return 0;
     }
@@ -1614,8 +1668,10 @@ struct ConstEval {
             }
             if (prec == 0 || prec < min_prec) break;
             cur.pos++;
+            const bool was_runtime = cur.runtime;
             int64_t rhs = eval_prec(prec + 1);
             uint8_t rct = last_ct;
+            if ((bop == 18 && !lhs) || (bop == 19 && lhs)) cur.runtime = was_runtime;  // not evaluated
             ce_apply_binary(bop, lhs, lct, rhs, rct);
         }
         last_ct = lct;
@@ -2364,10 +2420,12 @@ static __device__ __noinline__ NumVal eval_const_num(TokCursor& cur, TuEnv& env,
     }
     TokCursor c = cur;
     c.pos = start;
+    c.runtime = false;
     MixedConst m{c, env, depth + 1, ltabs};
     const NumVal n = m.eval_cond();
-    if (m.failed) return v;
+    if (m.failed) { cur.runtime = true; return v; }
     cur.pos = c.pos;
+    cur.runtime = c.runtime;
     return n;
 }
 
@@ -3272,6 +3330,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
             uint32_t ftid = base_tid;
             if (cur.kind() != TK_COLON) {
                 ftid = parse_declarator(cur, env, base_tid, name_tok, true, 2, nullptr, &dff, &dfa);
+                if (tu_has_unsized(env, ftid)) env.decl_full |= 128u;
             }
             uint8_t bw = 0;
             bool is_bf = false;
@@ -3667,6 +3726,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
             }
             if (cur.kind() != TK_COLON) {
                 ftid = parse_declarator(cur, env, base_tid, name_tok, true, depth + 1, nullptr, &dff, &dfa);
+                if (tu_has_unsized(env, ftid)) env.decl_full |= 128u;
             }
             uint8_t bw = 0;
             bool is_bf = false;
@@ -3960,6 +4020,47 @@ struct DeclSuffix {
     uint32_t data;   // for array: array_len; for func: pstart
 };
 
+// The `]` behind the length of an array
+static __device__ __noinline__ uint32_t array_length_end(const TokCursor& cur) {
+    uint32_t p = cur.pos;
+    for (int open = 0; p < cur.end; p++) {
+        const uint8_t k = __ldg(cur.kinds + p);
+        if (k == TK_LBRACK) open++;
+        else if (k == TK_RBRACK && open-- == 0) break;
+    }
+    return p;
+}
+
+// Does the length of an array [cur.pos, end) name a local variable, or a parameter in front of this one? Such a name
+// hides constants outside of the function. Operands of sizeof and the like do not count.
+static __device__ __noinline__ bool names_variable(const TokCursor& cur, uint32_t end, const LocalTypedefTable* ltabs) {
+    const DeclScratchHdr* ds = (const DeclScratchHdr*)cur.dscr;
+    const FuncParamRec* params = !ds ? nullptr : ds->pbuf ? ds->pbuf : ds->is_hdr_only ? nullptr : ((const DeclScratch*)ds)->param_stack;
+    for (uint32_t p = cur.pos; p < end; p++) {
+        const uint8_t k = __ldg(cur.kinds + p);
+        if (k == TK_SIZEOF || k == TK_ALIGNOF || k == TK_TYPEOF || k == TK_BUILTIN_OFFSETOF || k == TK_BUILTIN_CONSTANT_P) {
+            int open = 0;
+            for (p++; p < end; p++) {
+                const uint8_t q = __ldg(cur.kinds + p);
+                if (q == TK_LPAREN) open++;
+                else if (q == TK_RPAREN) open--;
+                if (open <= 0) break;
+            }
+            continue;
+        }
+        if (k != TK_IDENT || (p > cur.pos && (__ldg(cur.kinds + p - 1) == TK_DOT || __ldg(cur.kinds + p - 1) == TK_ARROW))) continue;
+        const uint64_t h = __ldg(cur.vals + p);
+        const uint32_t n = __ldg(cur.lens + p);
+        if (ltabs) {
+            const int32_t li = ltabs->find_local_var(cur.src, h, cur.src + __ldg(cur.offs + p), n);
+            if (li >= 0 && ltabs->locals[li].kind != 2 && ltabs->locals[li].kind != 3) return true;
+        }
+        for (uint32_t i = params ? ds->param_sp : 0; i > 0; i--)
+            if (params[i - 1].name_hash == h && params[i - 1].name_len == n) return true;
+    }
+    return false;
+}
+
 static __device__ __noinline__ uint32_t parse_declarator(
     TokCursor& cur, TuEnv& env, uint32_t base_tid, uint32_t& out_name_tok, bool allow_abstract, int depth,
     const LocalTypedefTable* ltabs,
@@ -4022,7 +4123,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
         return cur_tid;
     }
 
-    // 3. Suffixes: `[N]` arrays and `(params...)` functions
+    // 3. Suffixes: `[N]` arrays and `(params...)` functions. flags & 2: data is a token, see VLA_EXPR
     DeclSuffix sufs[12];
     int nsuf = 0;
 
@@ -4039,11 +4140,18 @@ static __device__ __noinline__ uint32_t parse_declarator(
                 sf.flags = 0; sf.data = 0;
                 cur.pos += 2;
             } else {
-                int64_t len = ltabs ? eval_const_expr_lt(cur, env, ltabs, depth + 1)
-                                    : parse_const_expr(cur, env, depth + 1);
+                const uint32_t at = cur.pos, close = array_length_end(cur);
+                cur.runtime = false;
+                int64_t len = 0;
+                if (!names_variable(cur, close, ltabs)) {
+                    len = ltabs ? eval_const_expr_lt(cur, env, ltabs, depth + 1)
+                                : parse_const_expr(cur, env, depth + 1);
+                } else cur.runtime = true;
                 if (len < 0) len = 0;
-                sf.flags = 1;
-                sf.data = (uint32_t)len;
+                sf.flags = cur.runtime ? 3 : 1;
+                sf.data = cur.runtime ? at : (uint32_t)len;
+                if (cur.runtime) cur.pos = close;
+                cur.runtime = false;
                 cur.match(TK_RBRACK);
             }
             sufs[nsuf++] = sf;
@@ -4218,7 +4326,9 @@ static __device__ __noinline__ uint32_t parse_declarator(
                     ensure_type_complete(env, cur.ts, wrapped, (DeclScratchHdr*)cur.dscr, 0);
                 }
             }
-            wrapped = tu_make_array(env, wrapped, sufs[i].data, (sufs[i].flags & 1) != 0);
+            if (sufs[i].flags & 2) wrapped = tu_make_vla(env, wrapped, VLA_EXPR, sufs[i].data);
+            else if (sufs[i].flags != 0 && env.types[wrapped].is_vla) wrapped = tu_make_vla(env, wrapped, VLA_CONST, sufs[i].data);
+            else wrapped = tu_make_array(env, wrapped, sufs[i].data, (sufs[i].flags & 1) != 0);
         } else if (sufs[i].kind == 2) {
             TypeRec ft{};
             ft.kind = TY_FUNC; ft.is_complete = 1; ft.size = 8; ft.align = 8;
@@ -4341,7 +4451,7 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
                             // File-scope compound literal address: `&(struct T){ ... }`!
                             cur.pos = pr.pos;
                             if (env.types[clit_tid].kind == TY_ARRAY && !env.types[clit_tid].is_complete) {
-                                uint32_t cnt = count_init_array_len(cur, env);
+                                uint32_t cnt = count_init_array_len(cur, env, env.types[clit_tid].base);
                                 clit_tid = tu_make_array(env, env.types[clit_tid].base, cnt, true);
                             }
                             ensure_type_complete(env, cur.ts, clit_tid, cur.dscr, 0);
@@ -4516,42 +4626,322 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
     }
 }
 
+// ============================================================
+// Lists of initial values: { 1, .b = 2, [3] = { 4 } }
+// ============================================================
+// Braces inside of the list may be left out, a designator continues at the place that it names, and a later value replaces
+// an earlier one (C99 6.7.8). InitList finds the variable, element or member for each value; `Out` stores the value:
+//   clear(off, size)               an object that may have a value gets a new one
+//   value(off, tid, member)        the value at the cursor; `member` is not null for a bit-field
+//   repeat(off, step, size, count) `count` copies of the value at `off` for [a ... b]; false if it has to be read again
+//   problem(InitProblem)
+enum InitProblem : uint8_t { INIT_NO_MEMBER, INIT_DEEP };
+
+__device__ __forceinline__ bool ty_has_parts(const TypeRec& t) { return t.kind == TY_ARRAY || t.kind == TY_STRUCT || t.kind == TY_UNION; }
+
+// An array of characters, which a string can start
+__device__ __forceinline__ bool ty_takes_string(const TuEnv& env, const TypeRec& t, bool wide) {
+    if (t.kind != TY_ARRAY) return false;
+    const TypeRec& e = env.types[t.base];
+    return wide ? ty_is_int(e) && e.size == 4 : e.kind == TY_I8 || e.kind == TY_U8;
+}
+
+// Skips one value, up to the comma or the brace behind it.
+static __device__ __noinline__ void skip_init_value(TokCursor& cur) {
+    int open = 0;
+    while (cur.pos < cur.end) {
+        const uint8_t k = cur.kind();
+        if (k == TK_LBRACE) { cur.skip_balanced(TK_LBRACE, TK_RBRACE); continue; }
+        if (k == TK_LPAREN || k == TK_LBRACK) open++;
+        else if (k == TK_RPAREN || k == TK_RBRACK) open--;
+        else if (open <= 0 && (k == TK_COMMA || k == TK_RBRACE || k == TK_SEMI)) return;
+        cur.pos++;
+    }
+}
+
+// If the whole value is a compound literal, maybe in parentheses: the token of its list, its type and the parentheses.
+static __device__ __noinline__ uint32_t whole_literal(const TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth,
+                                                      uint32_t& tid, int& parens) {
+    TokCursor c{cur.ts, cur.pos, cur.end, cur.dscr};
+    for (parens = 0; c.kind() == TK_LPAREN; parens++, c.pos++) {
+        TokCursor type{c.ts, c.pos + 1, c.end, c.dscr};
+        if (!is_type_start(type, env, ltabs)) continue;
+        c.pos++;
+        tid = parse_type_name(c, env, depth + 1, ltabs);
+        if (!c.match(TK_RPAREN) || c.kind() != TK_LBRACE) return UINT32_MAX;
+        const uint32_t list = c.pos;
+        c.skip_balanced(TK_LBRACE, TK_RBRACE);
+        for (int i = 0; i < parens; i++) if (!c.match(TK_RPAREN)) return UINT32_MAX;
+        const uint8_t k = c.kind();
+        return k == TK_COMMA || k == TK_RBRACE || k == TK_SEMI || k == TK_EOF ? list : UINT32_MAX;
+    }
+    return UINT32_MAX;
+}
+
+template <typename Out>
+struct InitList {
+    static constexpr int LEVELS = 24;  // arrays and structs whose braces are left out, inside of each other
+    struct Level { uint32_t tid, off, idx; };
+    struct Place { uint32_t tid, off; const FieldRec* bits; };
+
+    Out& out;
+    TokCursor& cur;
+    TuEnv& env;
+    const LocalTypedefTable* ltabs;
+    int  depth;
+    bool objects;            // values can be expressions with a struct as result
+    int  sp = 0;
+    uint32_t written = 0;    // nothing at or behind this offset has a value
+    uint32_t length = 0;     // elements of the outermost array that have a value
+    Place last{};            // of the value stored last
+    uint32_t last_size = 0;  // more than one element after [a ... b]
+    bool     last_whole = true; // false: there are other members in between
+    Level at[LEVELS];
+
+    __device__ uint32_t limit(const Level& l) const {
+        const TypeRec& t = env.types[l.tid];
+        return t.kind == TY_ARRAY ? (t.is_complete ? t.array_len : UINT32_MAX) : t.members_count;
+    }
+    __device__ Place place(const Level& l) const {
+        const TypeRec& t = env.types[l.tid];
+        if (t.kind == TY_ARRAY) return {t.base, elem_off(l.off, l.idx, env.types[t.base].size), nullptr};
+        const FieldRec& f = env.fields[t.members_start + l.idx];
+        return {f.type_id, l.off + f.offset, f.bit_width > 0 ? &f : nullptr};
+    }
+    __device__ void advance() {
+        Level& l = at[sp];
+        l.idx = env.types[l.tid].kind == TY_UNION ? env.types[l.tid].members_count : l.idx + 1;
+    }
+    __device__ bool enter(const Place& p) {
+        if (sp + 1 >= LEVELS || !ty_has_parts(env.types[p.tid])) { out.problem(sp + 1 >= LEVELS ? INIT_DEEP : INIT_NO_MEMBER); return false; }
+        ensure_type_complete(env, cur.ts, p.tid, cur.dscr, 0);
+        at[++sp] = {p.tid, p.off, 0};
+        return true;
+    }
+    __device__ int64_t index() { return ltabs ? eval_const_expr_lt(cur, env, ltabs, depth + 1) : parse_const_expr(cur, env, depth + 1); }
+
+    // Is the value at the cursor one for the whole object, although it has no braces?
+    __device__ __noinline__ bool whole_value(const TypeRec& t) {
+        const uint8_t k = cur.kind();
+        if (k == TK_STR && ty_takes_string(env, t, (cur.tok_flags() & TF_WIDE) != 0)) return true;
+        uint32_t tid = UINT32_MAX;
+        int parens = 0;
+        if (k == TK_LPAREN && whole_literal(cur, env, ltabs, depth, tid, parens) != UINT32_MAX) {
+            const TypeRec& l = env.types[tid];
+            return l.kind == t.kind && (t.kind == TY_ARRAY ? env.types[l.base].kind == env.types[t.base].kind : l.size == t.size);
+        }
+        if (!objects || t.kind == TY_ARRAY || k == TK_INT || k == TK_FLOAT || k == TK_STR || k == TK_CHAR) return false;
+        TokCursor end = cur;
+        skip_init_value(end);
+        TokCursor value{cur.ts, cur.pos, end.pos, cur.dscr};
+        tid = resolve_expr_type_id(value, env, ltabs, depth + 1);
+        return tid == UINT32_MAX || (env.types[tid].kind == t.kind && env.types[tid].size == t.size);
+    }
+
+    __device__ __noinline__ void item() {
+        for (;;) {
+            Level& l = at[sp];
+            const uint32_t n = limit(l);
+            if (env.types[l.tid].kind != TY_ARRAY)
+                while (l.idx < n && place(l).bits && place(l).bits->name_len == 0) l.idx++;  // int : 3;
+            if (l.idx >= n) {
+                if (sp == 0) { skip_init_value(cur); return; }  // more values than elements
+                sp--;
+                advance();
+                continue;
+            }
+            const Place p = place(l);
+            const TypeRec& t = env.types[p.tid];
+            if (ty_has_parts(t)) ensure_type_complete(env, cur.ts, p.tid, cur.dscr, 0);
+            if (ty_has_parts(t) && cur.kind() != TK_LBRACE && !whole_value(t)) {
+                if (!enter(p)) { skip_init_value(cur); return; }
+                continue;
+            }
+            const uint32_t size = env.types[p.tid].size;
+            if (p.off < written && !p.bits) out.clear(p.off, size);
+            if (p.off + size > written) written = p.off + size;
+            if (at[0].idx >= length) length = at[0].idx + 1;
+            last = p;
+            last_size = size;
+            last_whole = true;
+            out.value(p.off, p.tid, p.bits);
+            advance();
+            return;
+        }
+    }
+
+    // .name, also of a member of a struct without a name
+    __device__ __noinline__ bool find_member() {
+        for (;;) {
+            const TypeRec t = env.types[at[sp].tid];
+            if (t.kind != TY_STRUCT && t.kind != TY_UNION) return false;
+            uint32_t inside = UINT32_MAX;
+            for (uint32_t k = 0; k < t.members_count; k++) {
+                const FieldRec& f = env.fields[t.members_start + k];
+                if (!f.is_anon && f.name_hash == cur.tok_val() && f.name_len == cur.tok_len() &&
+                    dev_streq(tu_str_ptr(env, cur.ts->d_src, f.name_off), f.name_len, cur.tok_str(), cur.tok_len())) {
+                    at[sp].idx = k;
+                    cur.pos++;
+                    return true;
+                }
+                FieldRec found{}; uint32_t extra = 0;
+                if (f.is_anon && inside == UINT32_MAX &&
+                    tu_find_field(env, cur.ts->d_src, f.type_id, cur.tok_val(), cur.tok_str(), cur.tok_len(), found, extra)) inside = k;
+            }
+            if (inside == UINT32_MAX) return false;
+            at[sp].idx = inside;
+            if (!enter(place(at[sp]))) return false;
+        }
+    }
+
+    // The designators at the cursor and their value
+    __device__ __noinline__ void designated(bool first) {
+        if (cur.kind() != TK_DOT && cur.kind() != TK_LBRACK) { cur.match(TK_ASSIGN); item(); return; }
+        if (!first && !enter(place(at[sp]))) { skip_init_value(cur); return; }
+        if (cur.match(TK_DOT)) {
+            if (cur.kind() != TK_IDENT || !find_member()) { out.problem(INIT_NO_MEMBER); skip_init_value(cur); return; }
+            designated(false);
+            return;
+        }
+        cur.pos++;
+        const int64_t from = index();
+        const int64_t to = cur.match(TK_ELLIPSIS) ? index() : from;
+        cur.match(TK_RBRACK);
+        const int level = sp;
+        const uint32_t n = env.types[at[level].tid].kind == TY_ARRAY ? limit(at[level]) : 0;
+        if (from < 0 || from >= (int64_t)n) { at[level].idx = n; skip_init_value(cur); return; }
+        const uint32_t end = to < (int64_t)n ? (uint32_t)(to + 1) : n, body = cur.pos;
+        at[level].idx = (uint32_t)from;
+        designated(false);
+        if (end <= from + 1) return;
+        const uint32_t step = env.types[env.types[at[level].tid].base].size;
+        const uint32_t behind = cur.pos, count = end - 1 - (uint32_t)from;
+        const uint32_t part = last_size;
+        if (!last.bits && last_whole && out.repeat(last.off, step, part, count)) {
+            at[level].idx = sp == level ? end : end - 1;
+            for (int l = level + 1; l <= sp; l++) at[l].off = elem_off(at[l].off, count, step);
+            const uint32_t last_end = elem_off(last.off, count, step) + part;
+            if (last_end > written) written = last_end;
+            last_whole = part == step;
+            last_size = part + count * step;
+        } else {
+            for (uint32_t i = (uint32_t)from + 1; i < end; i++) {
+                sp = level;
+                at[level].idx = i;
+                cur.pos = body;
+                designated(false);
+            }
+        }
+        cur.pos = behind;
+        if (level == 0 && end > length) length = end;
+    }
+
+    // From the token behind the brace to the closing brace. Elements before `start` have a value already.
+    __device__ __noinline__ void run(uint32_t tid, uint32_t off, uint32_t start = 0) {
+        at[0] = {tid, off, start};
+        const bool array = env.types[tid].kind == TY_ARRAY;
+        written = array ? elem_off(off, start, env.types[env.types[tid].base].size) : off;
+        length = start;
+        while (cur.pos < cur.end && cur.kind() != TK_RBRACE) {
+            const uint32_t before = cur.pos;
+            if (cur.kind() == TK_DOT || cur.kind() == TK_LBRACK) { sp = 0; designated(true); }
+            else item();
+            if (!cur.match(TK_COMMA) || cur.pos == before) break;
+        }
+    }
+};
+
+// The fast paths for large tables take lists with all braces, and with each element or member once and in order.
+static __device__ __noinline__ bool init_is_regular(const TokenStreamSoA& ts, TuEnv& env, uint32_t tid, uint32_t lbrace, uint32_t rbrace, void* dscr) {
+    const TypeRec t = env.types[tid];
+    TokCursor c{&ts, lbrace + 1, rbrace, dscr};
+    int64_t next = 0;
+    while (c.pos < rbrace) {
+        uint32_t part = t.base;
+        if (t.kind == TY_ARRAY) {
+            if (c.match(TK_LBRACK)) {
+                const int64_t i = parse_const_expr(c, env, 0);
+                if (i < next || !c.match(TK_RBRACK)) return false;
+                next = i;
+                c.match(TK_ASSIGN);
+            }
+        } else if (t.kind == TY_STRUCT) {
+            if (c.match(TK_DOT)) {
+                while (next < t.members_count && !(env.fields[t.members_start + next].name_hash == c.tok_val() &&
+                                                   env.fields[t.members_start + next].name_len == c.tok_len())) next++;
+                c.pos++;
+                if (!c.match(TK_ASSIGN)) return false;
+            }
+            if (next >= t.members_count) return false;
+            part = env.fields[t.members_start + next].type_id;
+        } else return false;
+        const TypeRec& p = env.types[part];
+        if (c.kind() != TK_LBRACE && ty_has_parts(p) && !(c.kind() == TK_STR && ty_takes_string(env, p, false))) return false;
+        next++;
+        for (; c.pos < rbrace && c.kind() != TK_COMMA; c.pos++) {
+            const uint8_t k = c.kind();
+            const uint32_t m = (k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACK) && ts.d_match ? __ldg(ts.d_match + c.pos) : UINT32_MAX;
+            if (m != UINT32_MAX && m < rbrace) c.pos = m;
+            else if (k == TK_LPAREN) { c.skip_balanced(TK_LPAREN, TK_RPAREN); c.pos--; }
+        }
+        c.pos++;
+    }
+    return true;
+}
+
+struct GlobalInitOut {
+    TokCursor& cur;
+    TuEnv& env;
+    const LocalTypedefTable* ltabs;
+    int depth;
+    uint8_t section;
+    uint32_t relocs;   // number of relocations before this list
+
+    __device__ __noinline__ void clear(uint32_t off, uint32_t size) {
+        for (uint32_t i = 0; i < size && span_fits(off, i + 1u, env.data_cap); i++) env.data[off + i] = 0;
+        const uint32_t n = env.num_data_relocs < env.max_data_relocs ? env.num_data_relocs : env.max_data_relocs;
+        for (uint32_t i = relocs; i < n; i++) {
+            RelocRec& r = env.data_relocs[i];
+            if (r.offset < off + size && r.offset + (r.type == R_X86_64_64 ? 8u : 4u) > off) r = RelocRec{r.offset, 0, 0, R_X86_64_NONE, REL_RODATA, r.src_sec, 0};
+        }
+    }
+    __device__ inline void value(uint32_t off, uint32_t tid, const FieldRec* bits);
+    __device__ bool repeat(uint32_t, uint32_t, uint32_t, uint32_t) { return false; }  // the value is constant
+    __device__ void problem(InitProblem p) { env.decl_full |= p == INIT_DEEP ? 8u : 256u; }
+};
+
+// Finds out how long an array is.
+struct CountInitOut {
+    TokCursor& cur;
+    __device__ void clear(uint32_t, uint32_t) {}
+    __device__ void value(uint32_t, uint32_t, const FieldRec*) { skip_init_value(cur); }
+    __device__ bool repeat(uint32_t, uint32_t, uint32_t, uint32_t) { return true; }
+    __device__ void problem(InitProblem) {}
+};
+
 static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs) {
     if (depth > DECL_DEPTH(16)) { env.decl_full |= 8u; return; }
     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
     // Strip C99 compound literal prefix `(raw_spinlock_t){...}` AND parenthesized `((kernel_cap_t){...})`!
     const TypeRec& t = env.types[tid];
     int clit_parens = 0;
-    if (cur.kind() == TK_LPAREN && (ty_is_agg(t) || t.kind == TY_ARRAY)) {
-        TokCursor probe{cur.ts, cur.pos, cur.end, cur.dscr};
-        int np = 0;
-        while (probe.kind() == TK_LPAREN) {
-            TokCursor tp{probe.ts, probe.pos + 1, probe.end, probe.dscr};
-            if (is_type_start(tp, env)) {
-                probe.pos++;
-                parse_type_name(probe, env, depth + 1);
-                if (probe.match(TK_RPAREN) && probe.kind() == TK_LBRACE) {
-                    uint32_t lb_pos = probe.pos;
-                    probe.skip_balanced(TK_LBRACE, TK_RBRACE);
-                    bool ok_p = true;
-                    for (int pk = 0; pk < np; pk++) {
-                        if (!probe.match(TK_RPAREN)) { ok_p = false; break; }
-                    }
-                    uint8_t ak = probe.kind();
-                    if (ok_p && (ak == TK_COMMA || ak == TK_RBRACE || ak == TK_SEMI || ak == TK_EOF)) {
-                        cur.pos = lb_pos;
-                        clit_parens = np;
-                    }
-                }
-                break;
-            }
-            probe.pos++;
-            np++;
-        }
+    if (cur.kind() == TK_LPAREN && ty_has_parts(t)) {
+        uint32_t literal_tid = 0;
+        const uint32_t list = whole_literal(cur, env, ltabs, depth, literal_tid, clit_parens);
+        if (list != UINT32_MAX) cur.pos = list; else clit_parens = 0;
+    }
+    // { "text" }
+    if (t.kind == TY_ARRAY && cur.kind() == TK_LBRACE && cur.kind(1) == TK_STR && ty_takes_string(env, t, (cur.tok_flags(1) & TF_WIDE) != 0)) {
+        TokCursor text{cur.ts, cur.pos + 1u, cur.end, cur.dscr};
+        emit_global_init(text, env, data_off, tid, depth + 1, target_sec, ltabs);
+        cur.skip_balanced(TK_LBRACE, TK_RBRACE);
+        while (clit_parens > 0 && cur.match(TK_RPAREN)) clit_parens--;
+        return;
     }
 
     // String literal initializing char[]
-    if (t.kind == TY_ARRAY && (env.types[t.base].kind == TY_I8 || env.types[t.base].kind == TY_U8) && cur.kind() == TK_STR) {
+    if (cur.kind() == TK_STR && ty_takes_string(env, t, (cur.tok_flags() & TF_WIDE) != 0)) {
+        const uint32_t unit = env.types[t.base].size;  // 4 for L"text"
         uint32_t w = 0;
         while (cur.kind() == TK_STR) {
             const char* s = cur.tok_str();
@@ -4560,8 +4950,8 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
             uint32_t end = (l > 0) ? (l - 1) : 0;
             while (i < end) {
                 int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, end)) : (unsigned char)s[i++];
-                if (w < t.size && span_fits(data_off, w + 1u, env.data_cap)) env.data[data_off + w] = (uint8_t)ch;
-                w++;
+                for (uint32_t b = 0; b < unit; b++, w++)
+                    if (w < t.size && span_fits(data_off, w + 1u, env.data_cap)) env.data[data_off + w] = (uint8_t)((uint32_t)ch >> (b * 8u));
             }
             cur.pos++;
         }
@@ -4702,176 +5092,29 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                 }
                 cur.pos = p;
             }
-            while (cur.pos < cur.end && cur.kind() != TK_RBRACE) {
-                uint32_t range_hi = UINT32_MAX;
-                if (cur.kind() == TK_LBRACK) {
-                    cur.pos++;
-                    idx = (uint32_t)parse_const_expr(cur, env, depth + 1);
-                    if (cur.match(TK_ELLIPSIS)) {
-                        range_hi = (uint32_t)parse_const_expr(cur, env, depth + 1);
-                    }
-                    cur.match(TK_RBRACK);
-                    // Handle chained designator `[i].field = val`
-                    if (cur.kind() == TK_DOT || cur.kind() == TK_LBRACK) {
-                        uint32_t cur_off = elem_off(data_off, idx, esz);
-                        uint32_t cur_tid = t.base;
-                        while (cur.kind() == TK_DOT || cur.kind() == TK_LBRACK) {
-                            if (cur.match(TK_DOT) && cur.kind() == TK_IDENT) {
-                                FieldRec f{}; uint32_t ex = 0;
-                                if (tu_find_field(env, cur.ts->d_src, cur_tid, cur.tok_val(), cur.tok_str(), cur.tok_len(), f, ex)) {
-                                    cur_off += f.offset + ex; cur_tid = f.type_id;
-                                }
-                                cur.pos++;
-                            } else if (cur.match(TK_LBRACK)) {
-                                uint32_t si = (uint32_t)parse_const_expr(cur, env, depth + 1);
-                                cur.match(TK_RBRACK);
-                                if (env.types[cur_tid].kind == TY_ARRAY) {
-                                    cur_tid = env.types[cur_tid].base;
-                                    cur_off = elem_off(cur_off, si, env.types[cur_tid].size);
-                                }
-                            } else break;
-                        }
-                        cur.match(TK_ASSIGN);
-                        emit_global_init(cur, env, cur_off, cur_tid, depth + 1, target_sec, ltabs);
-                        idx++;
-                        if (!cur.match(TK_COMMA)) break;
-                        continue;
-                    }
-                    cur.match(TK_ASSIGN);
-                }
-                if (range_hi != UINT32_MAX && range_hi >= idx) {
-                    // GNU range designator `[lo ... hi] = val`
-                    uint32_t save_v = cur.pos;
-                    uint32_t lim = (range_hi < t.array_len) ? range_hi : (t.array_len ? t.array_len - 1 : 0);
-                    uint32_t after_v = save_v;
-                    for (uint32_t ri = idx; ri <= lim && elem_off(data_off, ri, esz) < env.data_cap; ri++) {
-                        cur.pos = save_v;
-                        emit_global_init(cur, env, elem_off(data_off, ri, esz), t.base, depth + 1, target_sec, ltabs);
-                        after_v = cur.pos;
-                    }
-                    if (after_v == save_v) {
-                        if (cur.kind() == TK_LBRACE) cur.skip_balanced(TK_LBRACE, TK_RBRACE);
-                        else eval_global_scalar_init(cur, env, depth + 1, ltabs);
-                    } else cur.pos = after_v;
-                    idx = range_hi + 1;
+            // Tables of structs with nothing but numbers
+            while (elem_is_flat_struct && cur.kind() == TK_LBRACE && idx < (t.is_complete ? t.array_len : UINT32_MAX)) {
+                const uint32_t save_p = cur.pos;
+                const uint32_t eoff = elem_off(data_off, idx, esz);
+                cur.pos++;
+                uint32_t fk = 0;
+                while (cur.kind() != TK_RBRACE && fk < et.members_count) {
+                    const FieldRec& f = env.fields[et.members_start + fk];
+                    if (!try_fast_int(eoff + f.offset, f.type_id)) break;
+                    fk++;
                     if (!cur.match(TK_COMMA)) break;
-                    continue;
                 }
-                if (idx < t.array_len || !t.is_complete) {
-                    uint32_t eoff = elem_off(data_off, idx, esz);
-                    if (elem_is_int && try_fast_int(eoff, t.base)) {
-                        // Zero-recursion fast path for integer tables (dcadata.c, on2avcdata.c, aactab.c)!
-                    } else if (elem_is_flat_struct && cur.kind() == TK_LBRACE && cur.kind(1) != TK_DOT) {
-                        // Zero-recursion fast path for flat integer struct tables (hqxvlc.c 30K {a,b,c} elements!)
-                        uint32_t save_p = cur.pos;
-                        cur.pos++;
-                        bool fast_ok = true;
-                        uint32_t fk = 0;
-                        while (cur.pos < cur.end && cur.kind() != TK_RBRACE) {
-                            if (fk < et.members_count) {
-                                const FieldRec& f = env.fields[et.members_start + fk];
-                                if (!try_fast_int(eoff + f.offset, f.type_id)) { fast_ok = false; break; }
-                                fk++;
-                            } else { fast_ok = false; break; }
-                            if (!cur.match(TK_COMMA)) break;
-                        }
-                        if (fast_ok && cur.match(TK_RBRACE)) {
-                            // Done with zero recursion!
-                        } else {
-                            cur.pos = save_p;
-                            emit_global_init(cur, env, eoff, t.base, depth + 1, target_sec, ltabs);
-                        }
-                    } else {
-                        emit_global_init(cur, env, eoff, t.base, depth + 1, target_sec, ltabs);
-                    }
-                } else {
-                    // skip extra initializer element
-                    if (cur.kind() == TK_LBRACE) cur.skip_balanced(TK_LBRACE, TK_RBRACE);
-                    else eval_global_scalar_init(cur, env, depth + 1, ltabs);
-                }
+                if (!cur.match(TK_RBRACE)) { cur.pos = save_p; break; }
                 idx++;
                 if (!cur.match(TK_COMMA)) break;
             }
+            GlobalInitOut out{cur, env, ltabs, depth, target_sec, env.num_data_relocs};
+            InitList<GlobalInitOut> list{out, cur, env, ltabs, depth, false};
+            list.run(tid, data_off, idx);
         } else if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
-            uint32_t fidx = 0;
-            while (cur.pos < cur.end && cur.kind() != TK_RBRACE) {
-                if (cur.kind() == TK_DOT) {
-                    cur.pos++;
-                    FieldRec f{}; uint32_t ex = 0;
-                    bool found_f = false;
-                    bool direct_found = false;
-                    if (cur.kind() == TK_IDENT) {
-                        for (uint32_t k = 0; k < t.members_count; k++) {
-                            const FieldRec& cf = env.fields[t.members_start + k];
-                            if (!cf.is_anon && cf.name_hash == cur.tok_val() && cf.name_len == cur.tok_len() &&
-                                dev_streq(tu_str_ptr(env, cur.ts->d_src, cf.name_off), cf.name_len, cur.tok_str(), cur.tok_len())) {
-                                fidx = k; f = cf; ex = 0; found_f = true; direct_found = true; break;
-                            }
-                        }
-                        if (!found_f) {
-                            found_f = tu_find_field(env, cur.ts->d_src, tid, cur.tok_val(), cur.tok_str(), cur.tok_len(), f, ex);
-                        }
-                        cur.pos++;
-                    }
-                    // Handle chained designators `.a.b[i].c = val` OR ANY anonymous inner struct/union field (even at offset 0!)
-                    if (cur.kind() == TK_DOT || cur.kind() == TK_LBRACK || (found_f && !direct_found)) {
-                        uint32_t cur_off = data_off + (found_f ? (f.offset + ex) : 0);
-                        uint32_t cur_tid = found_f ? f.type_id : TID_I32;
-                        uint8_t bw = found_f ? f.bit_width : 0;
-                        uint8_t bo = found_f ? f.bit_offset : 0;
-                        while (cur.kind() == TK_DOT || cur.kind() == TK_LBRACK) {
-                            if (cur.match(TK_DOT) && cur.kind() == TK_IDENT) {
-                                FieldRec sf{}; uint32_t sex = 0;
-                                if (tu_find_field(env, cur.ts->d_src, cur_tid, cur.tok_val(), cur.tok_str(), cur.tok_len(), sf, sex)) {
-                                    cur_off += sf.offset + sex; cur_tid = sf.type_id; bw = sf.bit_width; bo = sf.bit_offset;
-                                }
-                                cur.pos++;
-                            } else if (cur.match(TK_LBRACK)) {
-                                uint32_t si = (uint32_t)parse_const_expr(cur, env, depth + 1);
-                                cur.match(TK_RBRACK);
-                                if (env.types[cur_tid].kind == TY_ARRAY) {
-                                    cur_tid = env.types[cur_tid].base;
-                                    cur_off = elem_off(cur_off, si, env.types[cur_tid].size);
-                                    bw = 0; bo = 0;
-                                }
-                            } else break;
-                        }
-                        cur.match(TK_ASSIGN);
-                        if (bw > 0) {
-                            GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
-                            uint64_t mask = (bw >= 64) ? ~0ULL : ((1ULL << bw) - 1ULL);
-                            uint64_t bits = ((uint64_t)v.ival & mask) << bo;
-                            uint32_t fsz = env.types[cur_tid].size;
-                            for (uint32_t b = 0; b < fsz && span_fits(cur_off, b + 1u, env.data_cap); b++)
-                                env.data[cur_off + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
-                        } else {
-                            emit_global_init(cur, env, cur_off, cur_tid, depth + 1, target_sec, ltabs);
-                        }
-                        if (!cur.match(TK_COMMA)) break;
-                        continue;
-                    }
-                    cur.match(TK_ASSIGN);
-                }
-                if (fidx < t.members_count) {
-                    const FieldRec& f = env.fields[t.members_start + fidx];
-                    if (f.bit_width > 0) {
-                        GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
-                        uint64_t mask = (f.bit_width >= 64) ? ~0ULL : ((1ULL << f.bit_width) - 1ULL);
-                        uint64_t bits = ((uint64_t)v.ival & mask) << f.bit_offset;
-                        uint32_t fsz = env.types[f.type_id].size;
-                        for (uint32_t b = 0; b < fsz && span_fits(data_off + f.offset, b + 1u, env.data_cap); b++) {
-                            env.data[data_off + f.offset + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
-                        }
-                    } else if (!try_fast_int(data_off + f.offset, f.type_id)) {
-                        emit_global_init(cur, env, data_off + f.offset, f.type_id, depth + 1, target_sec, ltabs);
-                    }
-                    fidx++;
-                } else {
-                    if (cur.kind() == TK_LBRACE) cur.skip_balanced(TK_LBRACE, TK_RBRACE);
-                    else eval_global_scalar_init(cur, env, depth + 1, ltabs);
-                }
-                if (!cur.match(TK_COMMA)) break;
-            }
+            GlobalInitOut out{cur, env, ltabs, depth, target_sec, env.num_data_relocs};
+            InitList<GlobalInitOut> list{out, cur, env, ltabs, depth, false};
+            list.run(tid, data_off);
         } else {
             // Scalar wrapped in { val }
             if (cur.kind() != TK_RBRACE) {
@@ -4893,8 +5136,21 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
     }
 }
 
-// Compute length of incomplete global array `int a[] = {1, 2, 3};` or `char s[] = "abc";`
-__device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env) {
+__device__ inline void GlobalInitOut::value(uint32_t off, uint32_t tid, const FieldRec* bits) {
+    if (!bits) { emit_global_init(cur, env, off, tid, depth + 1, section, ltabs); return; }
+    int braces = 0;
+    while (cur.match(TK_LBRACE)) braces++;
+    const GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
+    for (; braces > 0; braces--) { cur.match(TK_COMMA); cur.match(TK_RBRACE); }
+    const uint64_t mask = (bits->bit_width >= 64 ? ~0ULL : (1ULL << bits->bit_width) - 1ULL) << bits->bit_offset;
+    const uint64_t set = ((uint64_t)v.ival << bits->bit_offset) & mask;
+    for (uint32_t b = 0; b < env.types[tid].size && b < 8u && span_fits(off, b + 1u, env.data_cap); b++)
+        env.data[off + b] = (uint8_t)((env.data[off + b] & ~(mask >> (b * 8u))) | (set >> (b * 8u)));
+}
+
+// Length of an array that gets it from its initial value: `int a[] = {1, 2, 3};` or `char s[] = "abc";`. `objects`: see InitList
+__device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env, uint32_t elem_tid, const LocalTypedefTable* ltabs, bool objects) {
+    const uint32_t list_pos = cur.pos;
     if (cur.kind() == TK_STR) {
         uint32_t len = 1;
         while (cur.kind() == TK_STR) {
@@ -4928,6 +5184,19 @@ __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env) {
                 else cur.skip_balanced(TK_LBRACK, TK_RBRACK);
             }
             cur.match(TK_ASSIGN);
+        }
+        const bool text = cur.kind() == TK_STR;
+        if (text && idx == 0 && ty_is_int(env.types[elem_tid]) && env.types[elem_tid].size == ((cur.tok_flags() & TF_WIDE) ? 4u : 1u))
+            return count_init_array_len(cur, env, elem_tid, ltabs, objects);  // { "text" }
+        if (cur.kind() != TK_LBRACE && cur.pos < end_brace && ty_has_parts(env.types[elem_tid]) &&
+            !(text && ty_takes_string(env, env.types[elem_tid], false))) {
+            // Values without braces: it depends on the type how many belong to an element.
+            cur.pos = list_pos + 1u;
+            CountInitOut out{cur};
+            InitList<CountInitOut> list{out, cur, env, ltabs, 0, objects};
+            ensure_type_complete(env, cur.ts, elem_tid, cur.dscr, 0);
+            list.run(tu_make_array(env, elem_tid, 0, false), 0);
+            return list.length ? list.length : 1;
         }
         // Skip one element at brace/paren depth 0 relative to this brace
         int pdepth = 0;
@@ -4965,7 +5234,7 @@ static __device__ __noinline__ uint32_t struct_flex_extra_bytes(TokCursor ic, Tu
                 ic.pos += 2;
                 ic.match(TK_ASSIGN);
                 if (ic.kind() == TK_LBRACE) {
-                    uint32_t cnt = count_init_array_len(ic, env);
+                    uint32_t cnt = count_init_array_len(ic, env, ft.base);
                     return cnt * esz;
                 }
                 return 0;
@@ -4976,7 +5245,7 @@ static __device__ __noinline__ uint32_t struct_flex_extra_bytes(TokCursor ic, Tu
             }
             ic.match(TK_ASSIGN);
         } else if (fidx == vt.members_count - 1 && ic.kind() == TK_LBRACE) {
-            uint32_t cnt = count_init_array_len(ic, env);
+            uint32_t cnt = count_init_array_len(ic, env, ft.base);
             return cnt * esz;
         }
         int pd = 0;
@@ -5342,6 +5611,7 @@ __device__ inline void run_tu_decl_pass_dev(
             uint16_t dflags = flags;
             uint16_t dalign = align_ov;
             uint32_t decl_tid = parse_declarator(cur, env, base_tid, name_tok, false, 0, nullptr, &dflags, &dalign, &dattr);
+            if (tu_has_unsized(env, decl_tid)) env.decl_full |= 128u;
             skip_gnu_attrs(cur, env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
             uint32_t asm_off = dattr.asm_off, asm_len = dattr.asm_len;
 
@@ -5500,7 +5770,7 @@ __device__ inline void run_tu_decl_pass_dev(
 
                     // Complete incomplete array type from initializer (`int a[] = {1,2,3};`)
                     if (has_init && env.types[decl_tid].kind == TY_ARRAY && !env.types[decl_tid].is_complete) {
-                        uint32_t cnt = count_init_array_len(cur, env);
+                        uint32_t cnt = count_init_array_len(cur, env, env.types[decl_tid].base);
                         decl_tid = tu_make_array(env, env.types[decl_tid].base, cnt, true);
                     }
 
@@ -10277,7 +10547,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                     cnt = ws.out_count ? ws.out_count : 1u;
                 } else {
                     cur.pos = ws.st_lbrace;
-                    cnt = count_init_array_len(cur, env);
+                    cnt = count_init_array_len(cur, env, env.types[ws.st_decl_tid].base);
                 }
                 uint32_t etid = env.types[ws.st_decl_tid].base;
                 ws.st_decl_tid = tu_make_array(env, etid, cnt, true);
@@ -10456,7 +10726,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                 if (!handled) {
                     cur.pos = ws.st_lbrace;
                     if (ws.st_is_incomp) {
-                        uint32_t cnt = count_init_array_len(cur, env);
+                        uint32_t cnt = count_init_array_len(cur, env, env.types[ws.st_decl_tid].base);
                         ws.st_decl_tid = tu_make_array(env, env.types[ws.st_decl_tid].base, cnt, true);
                         env.syms[ws.st_sid].type_id = ws.st_decl_tid;
                         tu_hot_update_sym(env, env.syms[ws.st_sid].name_hash, env.syms[ws.st_sid].name_len, ws.st_sid, SYM_VAR, ws.st_decl_tid);
@@ -10592,6 +10862,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                     uint16_t dflags = ws.st_flags;
                     uint16_t dalign = ws.st_align_ov;
                     uint32_t decl_tid = parse_declarator(cur, env, ws.st_base_tid, name_tok, false, 0, nullptr, &dflags, &dalign, &dattr);
+                    if (tu_has_unsized(env, decl_tid)) env.decl_full |= 128u;
                     skip_gnu_attrs(cur, env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
                     uint32_t asm_off = dattr.asm_off, asm_len = dattr.asm_len;
 
@@ -10738,10 +11009,11 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             uint32_t lb = cur.pos;
                             uint32_t rb = (has_init && cur.kind() == TK_LBRACE && ts.d_match && ts.d_match[lb] != UINT32_MAX && ts.d_match[lb] < cur.end)
                                           ? ts.d_match[lb] : UINT32_MAX;
+                            if (rb != UINT32_MAX && rb > lb + 8u && !init_is_regular(ts, env, decl_tid, lb, rb, (DeclScratchHdr*)dscr)) rb = UINT32_MAX;
                             bool want_warp_arr = (has_init && env.types[decl_tid].kind == TY_ARRAY && rb != UINT32_MAX && rb > lb + 64u);
 
                             if (is_incomp_arr && !want_warp_arr) {
-                                uint32_t cnt = count_init_array_len(cur, env);
+                                uint32_t cnt = count_init_array_len(cur, env, env.types[decl_tid].base);
                                 decl_tid = tu_make_array(env, env.types[decl_tid].base, cnt, true);
                                 is_incomp_arr = false;
                             }
@@ -10857,7 +11129,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                                     if (cidx > max_i) max_i = cidx;
                                                     if (p < rb && __ldg(ts.d_kind + p) == TK_COMMA) p++;
                                                 }
-                                                cnt = fok ? (max_i ? max_i : 1u) : count_init_array_len(cur, env);
+                                                cnt = fok ? (max_i ? max_i : 1u) : count_init_array_len(cur, env, vt.base);
                                             }
                                             decl_tid = tu_make_array(env, vt.base, cnt, true);
                                             env.syms[sid].type_id = decl_tid;
@@ -11061,7 +11333,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 }
 
                                 if (is_incomp_arr) {
-                                    uint32_t cnt = count_init_array_len(cur, env);
+                                    uint32_t cnt = count_init_array_len(cur, env, env.types[decl_tid].base);
                                     decl_tid = tu_make_array(env, env.types[decl_tid].base, cnt, true);
                                     env.syms[sid].type_id = decl_tid;
                                     tu_hot_update_sym(env, nh, nl, sid, SYM_VAR, decl_tid);

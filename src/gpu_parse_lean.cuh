@@ -156,7 +156,7 @@ struct LeanCompiler {
             tid = env->types[tid].base;
             p++;
         }
-        if (tid >= env->max_types || env->types[tid].addr_space != 0) { fail(3u); return {TID_I32, 0}; }
+        if (tid >= env->max_types || env->types[tid].addr_space != 0 || env->types[tid].is_vla) { fail(3u); return {TID_I32, 0}; }
         return {tid, p};
     }
 

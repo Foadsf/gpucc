@@ -449,7 +449,7 @@ struct SyntaxChecker {
         asm_label();
         attributes();
         if (shape == FUNCTION && !s.is_typedef && (kind() == TK_LBRACE || declaration_at(pos))) {
-            while (kind() != TK_LBRACE && declaration_at(pos)) local_declaration(); // f(a) int a; {...}
+            while (kind() != TK_LBRACE && declaration_at(pos)) { in_block++; local_declaration(); in_block--; } // f(a) int a; {...}
             if (kind() != TK_LBRACE) { fail(SE_EXPECTED, TK_LBRACE); return; }
             if (whole) { statement(); return; }
             const uint32_t close = __ldg(ts->d_match + pos);

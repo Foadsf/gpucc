@@ -55,13 +55,22 @@ enum BuiltinTypeId : uint32_t {
 
 static constexpr uint8_t AS_ATOMIC = 3;
 
+// Arrays whose size is only known when the program runs. The parser cannot generate code, so it only notes where the
+// length is written. The code generator turns that into VLA_SIZED: the size in bytes is in a hidden local variable.
+enum VlaKind : uint8_t {
+    VLA_NONE = 0,
+    VLA_EXPR,   // array_len is the first token of the length
+    VLA_SIZED,  // array_len is the number of the variable with the size
+    VLA_CONST   // array_len is the length, but the size of an element is variable
+};
+
 struct TypeRec {
     uint8_t  kind;
     uint8_t  is_unsigned;
     uint8_t  is_variadic;    // for TY_FUNC
     uint8_t  is_complete;    // for TY_STRUCT / TY_UNION / TY_ARRAY
     uint8_t  is_packed;      // __attribute__((packed))
-    uint8_t  is_vla : 4;     // C99 VLA
+    uint8_t  is_vla : 4;     // array of variable length: a VlaKind; its size is 0
     uint8_t  addr_space : 4; // 0=normal, 1=__seg_gs, 2=__seg_fs, AS_ATOMIC=_Atomic
     uint16_t align;
     uint32_t size;
@@ -268,7 +277,7 @@ struct TuEnv {
     uint8_t         pack_align;     // active #pragma pack(N) alignment cap (0 = natural)
     uint8_t         pack_sp;        // #pragma pack(push/pop) stack depth
     uint8_t         pack_stk[8];
-    uint32_t        decl_full;      // 1: a struct has too many members, 2: a function too many parameters, 4: an array is too large, 8: too deep, 16: too much asm outside functions, 32: any at all in A to C, 64: too many functions
+    uint32_t        decl_full;      // 1: a struct has too many members, 2: a function too many parameters, 4: an array is too large, 8: too deep, 16: too much asm outside functions, 32: any at all in A to C, 64: too many functions, 128: variable length where C allows none, 256: value for a missing member
 };
 
 // ============================================================
@@ -369,6 +378,25 @@ __device__ __forceinline__ uint32_t tu_make_array(TuEnv& env, uint32_t elem, uin
     t.base  = elem;
     t.array_len = len;
     return tu_alloc_type(env, t);
+}
+
+static __device__ __noinline__ uint32_t tu_make_vla(TuEnv& env, uint32_t elem, uint8_t kind, uint32_t value) {
+    TypeRec t{};
+    t.kind = TY_ARRAY; t.is_complete = 1; t.is_vla = kind;
+    t.align = env.types[elem].align ? env.types[elem].align : 1;
+    t.base = elem; t.array_len = value;
+    return tu_alloc_type(env, t);
+}
+
+// Does the type contain an array whose size has not been calculated yet?
+static __device__ __noinline__ bool tu_has_unsized(const TuEnv& env, uint32_t tid) {
+    for (int i = 0; i < 64 && tid < env.max_types; i++) {
+        const TypeRec& t = env.types[tid];
+        if (t.kind != TY_PTR && t.kind != TY_ARRAY) return false;
+        if (t.is_vla == VLA_EXPR || t.is_vla == VLA_CONST) return true;
+        tid = t.base;
+    }
+    return false;
 }
 
 __device__ __forceinline__ bool ty_is_int(const TypeRec& t) {

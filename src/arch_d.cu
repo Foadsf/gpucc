@@ -5378,6 +5378,8 @@ bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const
         if (e.decl_full & 16u) report(t, UINT32_MAX, "", "too many asm statements outside functions");
         if (e.decl_full & 32u) report(t, UINT32_MAX, "", "this code generator cannot compile asm statements outside functions; use --arch=D");
         if (e.decl_full & 64u) report(t, UINT32_MAX, "", "too many functions");
+        if (e.decl_full & 128u) report(t, UINT32_MAX, "", "an array outside of functions, or a member of a struct, has a length that is not constant");
+        if (e.decl_full & 256u) report(t, UINT32_MAX, "", "an initializer names a member that the type does not have");
         if (e.bss_size > 0x7FFFFFFFu) report(t, UINT32_MAX, "", "more than 2 GB of uninitialized data");
         full("types", e.num_types, e.max_types);
         full("struct members", e.num_fields, e.max_fields);

@@ -18,6 +18,12 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 * A damaged source file could crash the compiler.
 * Syntax errors are reported everywhere. `int x = 1 2;` was accepted, and so was most other nonsense outside functions.
 * `__extension__ n++;` declared a new variable `n`.
+* Arrays of variable length: `int m[n][n];`, such parameters, pointers to such arrays and `sizeof` got wrong code, and an
+  array declared in a loop took new memory in every pass until the stack was full.
+* Initial values: without the inner braces (`int m[2][2] = {1, 2, 3, 4};`) they were all zero outside functions, and what
+  a list sets twice was mixed up. All forms of C99 work now.
+* `sizeof a[0]` outside functions was the size of `a`.
+* A very large function with an array of variable length near its end lost its largest part.
 
 **Download one file, make it executable, run it.** Everything it needs is inside.
 
@@ -42,7 +48,6 @@ chmod +x gpucc-linux-x86_64
   never run on a Mac. Reports are welcome.
 * gpucc does not optimize much, hardly checks types, and calculates `long double` as `double`. `-E`, `-S` and `-M` are
   not supported.
-* Arrays of arrays with a variable length (`int m[n][n];`) get wrong code without a message.
 * OpenMP: no user-defined reductions, no `task_reduction`, no `ordered` with `depend`. gpucc says so when it meets them.
 * SYCL is C++ and does not compile. The CUDA build needs `nvcc` and is not included.
 

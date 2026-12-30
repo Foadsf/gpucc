@@ -125,10 +125,8 @@ too deep, and every table that is full. The tables are much larger than in the C
 
 * Not every error is found. gpucc checks the syntax of the whole file, but hardly checks types, so use another compiler
   to check a program.
-* **These forms are correct C, but gpucc generates wrong code for them without a message:** arrays of arrays with a
-  variable length (`int m[n][n];`, also as a parameter), `sizeof` of a variable-length array, `sizeof a[0]` without
-  parentheses outside functions (`sizeof(a[0])` works), and a member that is initialized twice in one list.
-* These forms are refused: the address of a label (`&&label`), `sizeof(type){...}`, and the old `{name: value}`.
+* These forms are refused: the address of a label (`&&label`), the old `{name: value}`, initial values for an array of
+  variable length (`int a[n] = {};`), and copies of such an array for an OpenMP task.
 * `--arch=A`, `B` and `C` select upstream's older code generators. They compile only the `asm` statements that gpucc can
   encode itself, and refuse the others. The default, `D`, takes all of them.
 * An atomic parameter of a function is an ordinary variable inside it.

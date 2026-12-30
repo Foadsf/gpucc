@@ -60,6 +60,9 @@ inline const char* text(uint32_t code) {
         case FE_ATOMIC:      return "no atomic access to objects of this type";
         case FE_TASK_VLA:    return "a task cannot copy an array of variable length; name it in a shared clause";
         case FE_ARRAY_INIT:  return "an array needs a list or a string to start with";
+        case FE_VLA:         return "an array of variable length cannot be used here";
+        case FE_INIT_TYPE:   return "the initial value has another type than the variable";
+        case FE_VLA_JUMP:    return "a jump to a place behind the declaration of an array of variable length";
         case FE_PARALLEL:    return "a jump out of a parallel region or task, or too many variables in it";
         case FE_UNDECLARED:  return "undeclared identifier";
         case FE_NO_MEMBER:   return "no such member";
