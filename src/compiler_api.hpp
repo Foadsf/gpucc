@@ -163,6 +163,8 @@ void gpu_run_frontend(
 
 // arch_cxx.cu: replaces preprocessed C++ by C
 void gpu_run_cxx(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, uint32_t compile_flags);
+// SPIR-V for OpenCL from the C text of SYCL kernels. After an error, which is reported, there are no modules.
+void gpu_run_kernels(const std::vector<std::string>& text, uint32_t compile_flags, std::vector<std::vector<uint8_t>>& modules);
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,

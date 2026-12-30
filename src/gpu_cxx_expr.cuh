@@ -721,6 +721,10 @@
         }
         return false;
     }
+    // A conversion operator; one that is a template needs defaults for its parameters.
+    __device__ __noinline__ Func* converts(Decl* d) {
+        return d->k == D_FUNC ? d->fn : d->k == D_TEMPLATE && d->tm->k == 0 && !d->tm->pat->t->base->dep ? deduce_call(d->tm, nullptr, nullptr, 0) : nullptr;
+    }
     __device__ __noinline__ Func* conversion_function(Expr* e, Type* to) {
         Class* c = e->t->cls;
         complete(c);
@@ -729,13 +733,14 @@
         const bool was = in_user;
         in_user = true;
         for (Decl* d = find_in_class(c, intern("operator ")); d; d = d->next) {
-            if (d->k != D_FUNC || (d->fn->is_explicit && !explicit_ok)) continue;
-            if ((e->t->cv & CV_CONST) && !d->fn->t->is_const_fn) continue;
+            Func* f = converts(d);
+            if (!f || (f->is_explicit && !explicit_ok)) continue;
+            if ((e->t->cv & CV_CONST) && !f->t->is_const_fn) continue;
             Expr v{};
-            v.t = d->fn->t->base; v.k = E_CALL;
+            v.t = f->t->base; v.k = E_CALL;
             if (is_ref(v.t)) { v.vc = 1; v.t = v.t->base; }
             const int r = rank(&v, to);
-            if (r < score) { score = r; best = d->fn; }
+            if (r < score) { score = r; best = f; }
         }
         in_user = was;
         if (!best && c->closure && !c->ncaps && to->k == TY_PTR && to->base->k == TY_FUNC) best = invoker(c, to->base);
@@ -1113,7 +1118,12 @@
         if (e->k == E_LIST) return wrong(e->tok, "a list cannot be used here");
         if (e->k == E_OVERLOADS || e->t->k != TY_CLASS) return rv(e);
         Func* f = nullptr;
-        for (Decl* d = find_in_class(e->t->cls, intern("operator ")); d; d = d->next) if (d->k == D_FUNC && !d->fn->is_explicit && is_scalar(d->fn->t->base)) { if (f) return wrong(e->tok, "it is not clear which conversion this needs"); f = d->fn; }
+        for (Decl* d = find_in_class(e->t->cls, intern("operator ")); d; d = d->next) {
+            Func* g = converts(d);
+            if (!g || g->is_explicit || !is_scalar(g->t->base)) continue;
+            if (f) return wrong(e->tok, "it is not clear which conversion this needs");
+            f = g;
+        }
         if (!f && e->t->cls->closure && !e->t->cls->ncaps) {   // +[] {}
             Decl* d = find(e->t->cls->scope, op_name(P_LPAR));
             if (d && d->k == D_FUNC) return convert(e, ptr(func_type(d->fn->t->base, d->fn->t->args, d->fn->t->nargs, d->fn->t->variadic)));
@@ -1993,6 +2003,7 @@
             if (kind() == P_LBC) {
                 Expr* l = list();
                 if (bad()) return error(tok);
+                if (t->k == TY_AUTO && t->tm) { t = class_for(t, l->list, l->n, tok); if (bad()) return error(tok); }
                 if (t->k == TY_AUTO) { if (l->n != 1) return wrong(tok, "expected one value"); return rv(l->list[0]); }
                 Expr* e = is_ref(t) ? object(convert(l, t)) : from_list(l, t->unq);
                 e->tok = tok;
@@ -2001,6 +2012,7 @@
             if (kind() != P_LPAR) return wrong(p, "expected '(' or '{'");
             List<Expr*> l{};
             argument_list(l);
+            if (t->k == TY_AUTO && t->tm) t = class_for(t, l.p, l.n, tok);
             if (bad()) return error(tok);
             if (l.n == 1) return explicit_cast(P_LPAR, l.p[0], t, tok);
             if (t->k == TY_CLASS) return make_object(t, l.p, l.n, tok);
@@ -2127,7 +2139,7 @@
             {"__sync_fetch_and_add", ""}, {"__sync_fetch_and_sub", ""}, {"__sync_fetch_and_or", ""}, {"__sync_fetch_and_and", ""}, {"__sync_fetch_and_xor", ""}, {"__sync_add_and_fetch", ""}, {"__sync_sub_and_fetch", ""},
             {"__sync_val_compare_and_swap", ""}, {"__sync_bool_compare_and_swap", ""}, {"__sync_lock_test_and_set", ""}, {"__sync_lock_release", ""},
             {"__atomic_load_n", ""}, {"__atomic_store_n", ""}, {"__atomic_exchange_n", ""}, {"__atomic_compare_exchange_n", ""}, {"__atomic_fetch_add", ""}, {"__atomic_fetch_sub", ""}, {"__atomic_fetch_or", ""},
-            {"__atomic_fetch_and", ""}, {"__atomic_fetch_xor", ""}, {"__atomic_add_fetch", ""}, {"__atomic_sub_fetch", ""}, {"__atomic_thread_fence", ""}, {"__gpucc_atomic", ""}};
+            {"__atomic_fetch_and", ""}, {"__atomic_fetch_xor", ""}, {"__atomic_add_fetch", ""}, {"__atomic_sub_fetch", ""}, {"__atomic_thread_fence", ""}, {"__gpucc_atomic", ""}, {"__builtin_gpucc_device", ""}};
         if (is_word_(n, "__func__") || is_word_(n, "__FUNCTION__") || is_word_(n, "__PRETTY_FUNCTION__")) {
             Expr* e = ex(E_STR, basic[TY_VOID], 1, tok);
             e->name = fn && fn->cls && fn->cls->closure ? intern("operator()") : fn ? fn->name : intern("");
@@ -2245,7 +2257,7 @@
         if (is("__builtin_va_start") || is("__builtin_va_copy")) { need(2); return e; }
         if (is("__builtin_va_end")) { need(1); return e; }
         if (is("__builtin_constant_p")) { if (!need(1)) return error(tok); int64_t v; return int_ex(constant_try(l.p[0], v), basic[TY_INT], tok); }
-        if (is("__builtin_is_constant_evaluated")) { e->t = basic[TY_BOOL]; return e; }
+        if (is("__builtin_is_constant_evaluated") || is("__builtin_gpucc_device")) { e->t = basic[TY_BOOL]; return e; }
         if (is("__builtin_addressof")) return need(1) ? address(l.p[0]) : error(tok);
         if (is("__atomic_thread_fence")) { if (need(1)) l.p[0] = rv(l.p[0]); return e; }
         if (n->s[2] == 'b') {   // overflow

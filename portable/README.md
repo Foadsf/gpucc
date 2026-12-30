@@ -98,8 +98,8 @@ gpucc -fopenmp program.c -o program
 gpucc -fopenmp program.c -o program $(mpicc --showme:compile) $(mpicc --showme:link)
 ```
 
-These are host programs. The code for the device can come from gpucc as well, see the next section. SYCL needs more C++
-than gpucc knows so far, see [C++](#c).
+These are host programs. The code for the device can come from gpucc as well: from files in OpenCL C, see the next
+section, or from the same C++ file with [SYCL](#sycl).
 
 What OpenMP cannot do yet:
 
@@ -146,6 +146,43 @@ What it cannot do:
 * The precision of functions like `sin` and `pow` is that of the driver. In Vulkan and OpenGL, `pow` of a negative number
   is undefined, `x + 0.0f` can keep a negative zero, and `char`, `short`, `long` and `double` need a device that has them.
 
+## SYCL
+
+```cpp
+#include <sycl/sycl.hpp>
+int main() {
+    sycl::queue q;
+    int* p = sycl::malloc_shared<int>(1024, q);
+    q.parallel_for(sycl::range<1>(1024), [=](sycl::id<1> i) { p[i] = (int)i[0] * 3; }).wait();
+    sycl::free(p, q);
+}
+```
+
+```bash
+gpucc program.cpp -o program      # -fsycl is accepted, but not needed
+GPUCC_SYCL=host ./program         # host, gpu, cpu, or part of a device's name; without it the first GPU, else the host
+```
+
+One file holds the program and its kernels. The kernels are in the executable as SPIR-V, and `<sycl/sycl.hpp>` is the
+whole runtime: it loads OpenCL when the program starts. Without a driver that takes SPIR-V, the kernels run on the
+processor, in one thread. [docs/sycl.md](../docs/sycl.md) explains how it works.
+
+* **Works:** `queue`, `device`, `platform`, the selectors, also own ones; `single_task`, `parallel_for` with `range` and
+  `nd_range` in 1 to 3 dimensions; `buffer`, `accessor`, `host_accessor`, `local_accessor`; `malloc_shared`,
+  `malloc_device` and `malloc_host` with `memcpy`, `memset` and `fill`; `group_barrier`, `atomic_ref` for types of 32
+  bits; the functions of numbers; events and `sycl::exception`.
+* **Not yet:** reductions and group algorithms, `vec` and `marray`, `half`, sub-groups, images, `stream`, sub-buffers,
+  specialization constants, `kernel_bundle`, profiling, asynchronous error handlers (they are accepted, never called).
+  Using one of the others is an error when compiling. gpucc is no conformant SYCL implementation.
+* A pointer that is a member of a class has to point into the same kind of memory in all objects of that class within one
+  kernel. gpucc reports it if not.
+* A program uses its queues from one thread at a time. Kernels that start while the program has shared or host memory are
+  finished before `submit` returns.
+* It needs `--arch=D`, which is the default.
+* Tested on Intel HD 4400 and on the processor with all of `tests/sycl`, whose programs AdaptiveCpp compiles as well, and
+  on Mesa llvmpipe with half of them: that driver (Mesa with LLVM 20.1.2) crashes in some kernels, also in those of its
+  own compiler.
+
 ## C++
 
 ```bash
@@ -159,25 +196,27 @@ kernel translates the C++ into C, which then takes the usual way through all fou
 
 * **Works:** classes with constructors, destructors, bases, operators and conversions; virtual functions, `dynamic_cast`
   and `typeid`; overloading; references and moves;
-  templates with specializations, packs, deduction and `if constexpr`; lambdas; `constexpr` functions; `auto`, structured
+  templates with specializations, packs, deduction (of class arguments too: `Box b{1}`) and `if constexpr`; lambdas; `constexpr` functions; `auto`, structured
   bindings, range `for`; `new` and `delete`; namespaces; the usual `__builtin` and `__atomic` functions.
 * **Binary interface:** names, calls and classes are those of g++ and clang++ (Itanium ABI), so objects can be mixed. That
   includes empty bases, members in the padding of a base, and `[[no_unique_address]]`. One
   gap: when the *address* of a template function is taken whose parameters depend on `T` through an array or another
   class template, like `f(Box<T>)`, its name differs from g++'s.
 * **Library:** gpucc brings the headers that need no library: `<cstdint>`, `<cstring>` and the other C ones,
-  `<type_traits>`, `<utility>`, `<new>`, `<typeinfo>`, `<exception>`, `<stdexcept>` (without `std::string`) and a small
-  `<algorithm>`. There is no `<vector>`, `<string>` or `<iostream>`.
+  `<type_traits>`, `<utility>`, `<new>`, `<typeinfo>`, `<exception>`, `<stdexcept>` (without `std::string`), a small
+  `<algorithm>`, and a small `<vector>` and `<string>` of its own, which objects of other compilers cannot take. There is
+  no `<iostream>`.
 * **Exceptions:** `throw`, `try`, `catch`, function `try` blocks and `noexcept`, with the tables that g++ and clang++ use, so
   an exception can cross their code and that of gpucc in both directions. `-fno-exceptions` leaves them out. For C code
   that exceptions have to pass, such as a callback, use `-fexceptions`, as with gcc.
 * **Refused with a message:** virtual base classes, pointers to members, inherited
   constructors, explicit instantiations, members of class templates defined outside of the class, pointers as template
-  arguments, deduction of class arguments (`Box b{1}` for `Box<int>`), `auto` parameters outside of lambdas, `initializer_list`, user-defined literals, template
+  arguments, `auto` parameters outside of lambdas, `initializer_list`, user-defined literals, template
   lambdas, `[*this]`, static arrays of objects with destructors, `goto` beside objects with destructors, `alloca` in a
   function with `try`, initial values for `new T[n]`, C++ with `-fopenmp`.
 * **Accepted, though wrong:** the use of private members, and a function that may throw for a pointer to a `noexcept` one:
   `noexcept` is not part of a function's type here.
+* `initializer_list` is missing in the library as well: `std::vector<int> v{1, 2, 3}` does not work.
 * `#x` in a macro shows numbers without their separators: `1000` for `1'000`.
 
 `tests/cxx` has the programs that test this, `tests/errors/cxx` the wrong ones.
@@ -222,7 +261,7 @@ too deep, and every table that is full. The tables are much larger than in the C
 * `include-spirv/`, `tools/spirv.sh`: clang and `llvm-spirv` make one SPIR-V module, checked by `spirv-val`.
 * `include/lex_offload.h`, `include/lex_device.h`, `src/lex_opencl.c`: the lexer on an OpenCL device. The
   SPIR-V module is in the executable. `include/cl_dyn.h` loads the OpenCL library when it is needed.
-* `../src/arch_spirv.cu`, `../src/gpu_spirv.cuh`, `../src/gpu_spirv_builtins.cuh`: from the tokens and declarations of the
+* `../src/arch_spirv.cu`, `../src/gpu_spirv.cuh`, `../src/gpu_spirv_builtins.cuh`, `../src/gpu_spirv_sycl.cuh`: from the tokens and declarations of the
   shared front end straight to SPIR-V, in one pass. A kernel of the compiler like the others: one block per file.
 * `../src/host_os.hpp`: everything that depends on the operating system. `tools/embed.c` puts files into the executable.
 * `include-pcuda/`: what AdaptiveCpp's portable CUDA lacks.

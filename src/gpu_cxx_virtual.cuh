@@ -276,7 +276,7 @@
     // In a constructor, behind the bases, and at the start of a destructor
     __device__ __noinline__ void set_tables(Func* f) {
         Class* c = f->cls;
-        if (!c->dynamic) return;
+        if (!c->dynamic || not_in_kernel(f->tok, "an object with virtual functions")) return;
         Name* n = vtable_of(c);
         for (uint32_t i = 0; i < c->points.n; i++) {
             w("*(const void**)((char*)"); wn(link_name(this_var(f))); wc('+'); wu(c->points.p[i].off); w(")=&"); wn(n); wc('['); wu(c->points.p[i].index); w("];\n");
@@ -403,6 +403,7 @@
         return e;
     }
     __device__ __noinline__ void typeid_c(Expr* e) {   // its address
+        if (not_in_kernel(e->tok, "`typeid`")) return;
         need_type(e->t, true);
         w("((const "); type(e->t->unq); w("*)");
         if (e->a) {
@@ -442,6 +443,7 @@
         }
     }
     __device__ __noinline__ void dynamic_c(Expr* e) {
+        if (not_in_kernel(e->tok, "`dynamic_cast`")) return;
         const uint32_t id = new_temp(ptr(basic[TY_VOID]));
         need_type(e->t->base, false);
         w("(_t"); wu(id); w("=(void*)"); val(e->a); w(",("); type(e->t); w(")(_t"); wu(id); w("?");

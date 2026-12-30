@@ -22,7 +22,7 @@ HDRS := $(patsubst src/%,$(GEN)/%,$(wildcard src/*.cuh src/*.hpp))
 UNITS := frontend arch_abc arch_d arch_spirv arch_cxx main
 OBJS := $(UNITS:%=$(B)/%.o) $(B)/gpurt.o $(B)/lex_opencl.o $(B)/embedded.o
 RT   := portable/include/gpurt.h portable/include/cuda_runtime.h portable/include/cub/cub.cuh portable/include/lex_offload.h portable/include/lex_device.h src/host_os.hpp
-INCLUDED := $(wildcard include/*.h include/bits/*.h include/sys/*.h) $(filter-out %.h include/bits include/sys,$(wildcard include/*))
+INCLUDED := $(wildcard include/*.h include/bits/*.h include/sys/*.h include/sycl/*.hpp include/CL/*.hpp) $(filter-out %.h include/bits include/sys include/sycl include/CL,$(wildcard include/*))
 EMBED := $(foreach f,$(INCLUDED),$(f)=$(f)) lexer.spv=portable/spirv/lexer.spv \
          $(if $(MUSL),$(foreach f,$(shell find $(MUSL) -name '*.h'),$(f:$(MUSL)/%=libc/%)=$(f)))
 

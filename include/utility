@@ -7,7 +7,6 @@ namespace std {
 template <class T> constexpr typename remove_reference<T>::type&& move(T&& v) { return static_cast<typename remove_reference<T>::type&&>(v); }
 template <class T> constexpr T&& forward(typename remove_reference<T>::type& v) { return static_cast<T&&>(v); }
 template <class T> constexpr T&& forward(typename remove_reference<T>::type&& v) { return static_cast<T&&>(v); }
-template <class T> T&& declval() noexcept;
 template <class T> void swap(T& a, T& b) { T t = move(a); a = move(b); b = move(t); }
 template <class T, class U = T> T exchange(T& a, U&& b) { T old = move(a); a = forward<U>(b); return old; }
 

@@ -38,6 +38,41 @@ static std::string cxx_where(const std::string& file, const std::string& text, s
     return number ? file + ":" + std::to_string(number) : file;
 }
 
+// Puts the kernels of SYCL files in front of the host text: each a SPIR-V module, see gpu_cxx_kernel.cuh
+// `where`: the place of each kernel, for the messages
+static void add_kernels(const std::vector<std::string>& kernels, std::vector<std::string>& where, const std::vector<uint32_t>& tu, uint32_t compile_flags, std::vector<std::string>& result)
+{
+    const char* trace = getenv("GPUCC_TRACE_CXX");
+    if (trace) for (const std::string& k : kernels) fprintf(stderr, "%s\n", k.c_str());
+    std::vector<std::vector<uint8_t>> modules;
+    where.swap(host_diag::files());
+    gpu_run_kernels(kernels, compile_flags, modules);
+    where.swap(host_diag::files());
+    if (modules.size() != kernels.size()) return;
+    const char* folder = getenv("GPUCC_SAVE_SPIRV");
+    std::vector<std::string> before(result.size());
+    std::vector<uint32_t> number(result.size());
+    for (size_t k = 0; k < kernels.size(); k++) {
+        std::string& s = before[tu[k]];
+        const std::string n = std::to_string(++number[tu[k]]);
+        if (number[tu[k]] == 1) s = "struct _kernel{const char*name;const unsigned*module;unsigned long module_size,object_size,args;const unsigned long*arg;};\n";
+        s += "static const unsigned _module" + n + "[]={";
+        for (size_t i = 0; i + 4 <= modules[k].size(); i += 4) {
+            uint32_t v;
+            char word[16];
+            memcpy(&v, modules[k].data() + i, 4);
+            snprintf(word, sizeof word, "%s0x%x", i ? "," : "", v);
+            s += word;
+        }
+        s += "};\n";
+        if (folder) {
+            std::ofstream f(std::string(folder) + "/" + std::to_string(tu[k]) + "_" + n + ".spv", std::ios::binary);
+            f.write((const char*)modules[k].data(), (std::streamsize)modules[k].size());
+        }
+    }
+    for (size_t t = 0; t < result.size(); t++) result[t] = before[t] + result[t];
+}
+
 void gpu_run_cxx(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, uint32_t compile_flags)
 {
     std::vector<TuDesc> tus(num_tus);
@@ -45,7 +80,8 @@ void gpu_run_cxx(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, uint32_t c
     CUDA_CHECK(cudaMemcpy(tus.data(), d_tus, sizeof(TuDesc) * num_tus, cudaMemcpyDeviceToHost));
     if (ts.src_size) CUDA_CHECK(cudaMemcpy(&all[0], ts.d_src, ts.src_size, cudaMemcpyDeviceToHost));
 
-    std::vector<std::string> text(num_tus), result(num_tus);
+    std::vector<std::string> text(num_tus), result(num_tus), kernels, kernel_at;
+    std::vector<uint32_t> kernel_tu;
     std::string joined;
     std::vector<size_t> off(num_tus);
     for (uint32_t t = 0; t < num_tus; t++) {
@@ -101,10 +137,20 @@ void gpu_run_cxx(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, uint32_t c
             }
             result[t].resize(r.out_len);
             if (r.out_len) CUDA_CHECK(cudaMemcpy(&result[t][0], some[i].memory + r.out, r.out_len, cudaMemcpyDeviceToHost));
+            std::vector<cxx::KernelText> parts(r.num_kernels);
+            if (r.num_kernels) CUDA_CHECK(cudaMemcpy(parts.data(), some[i].memory + r.kernels, sizeof(cxx::KernelText) * r.num_kernels, cudaMemcpyDeviceToHost));
+            for (const cxx::KernelText& k : parts) {
+                kernels.emplace_back(k.out_len, '\0');
+                kernel_tu.push_back(t);
+                kernel_at.push_back(cxx_where(file, text[t], std::min<size_t>(k.at, text[t].size() - 1)));
+                CUDA_CHECK(cudaMemcpy(&kernels.back()[0], some[i].memory + k.out, k.out_len, cudaMemcpyDeviceToHost));
+            }
         }
         cudaFree(d_memory);
     }
     cudaFree(d_text); cudaFree(d_compilers); cudaFree(d_results); cudaFree(d_files);
+
+    if (!kernels.empty() && host_diag::count() == 0) add_kernels(kernels, kernel_at, kernel_tu, compile_flags, result);
 
     std::string out;
     for (uint32_t t = 0; t < num_tus; t++) {

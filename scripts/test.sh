@@ -37,9 +37,13 @@ cxx() {
     "$cxx" "$out/abi$1defs.${pair% *}.o" "$out/abi$1uses.${pair#* }.o" -o "$out/abi$1" && "$out/abi$1" || return 1
   done
 }
+# SYCL on this processor, so without any driver; scripts/hpc.sh runs the same programs on devices
+sycl() {
+  for f in tests/sycl/*.cpp; do n=$(basename "$f" .cpp); "$gpucc" "--arch=$1" "$f" -o "$out/sycl-$n$1" && GPUCC_SYCL=host "$out/sycl-$n$1" || return 1; done
+}
 refused() {
   n=0
-  for f in tests/errors/*.c tests/errors/openmp/*.c tests/errors/cxx/*.cpp; do
+  for f in tests/errors/*.c tests/errors/openmp/*.c tests/errors/cxx/*.cpp tests/errors/sycl/*.cpp; do
     case $f in */openmp/*) flag=-fopenmp ;; *) flag= ;; esac
     case $1$f in [ABC]*/errors/asm.c) want="asm statements outside functions" ;;
       *) want=$(sed -n 's,^// ERROR: ,,p' "$f") ;; esac
@@ -82,6 +86,7 @@ for a in A B C D; do
   check "tls-$a" tls $a &
   check "refused-$a" refused $a &
   check "cxx-$a" cxx $a &
+  [ $a = D ] && check "sycl-$a" sycl $a &
   wait
   check "openmp-$a" openmp $a
   check "vla-openmp-$a" program "vla-openmp-$a" --arch=$a -fopenmp tests/portable/vla.c

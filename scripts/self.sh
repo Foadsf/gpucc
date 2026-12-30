@@ -18,10 +18,11 @@ compare() {
   elif [ $a = 0 ] && ! cmp -s "$name.1.o" "$name.2.o"; then echo "$name: other object"; fi
 }
 programs() {
-  for f in tests/*.c tests/portable/*.c tests/cxx/*.cpp tests/errors/*.c tests/errors/cxx/*.cpp portable/tools/*.c; do
+  for f in tests/*.c tests/portable/*.c tests/cxx/*.cpp tests/sycl/*.cpp tests/errors/*.c tests/errors/cxx/*.cpp tests/errors/sycl/*.cpp portable/tools/*.c; do
     compare "$(echo "$1-$f" | tr / _)" "--arch=$1" -w "$f"
   done
 }
+kernels() { for f in tests/hpc/shared.cl tests/hpc/small_types.cl; do for t in opencl vulkan opengl; do compare "$(basename $f)-$t" --target=spirv-$t "$f"; done; done; compare opencl_only.cl tests/hpc/opencl_only.cl; }
 own() { for u in "$@"; do compare "$(basename "$u")" -w -DGPUCC_PART=1 $include "$u"; done; }
 
 programs A > "$out/A.result" &
@@ -31,6 +32,7 @@ programs C > "$out/C.result" &
 programs D > "$out/D.result" &
 wait
 own "$@" > "$out/own.result"
-differences=$(cat "$out/A.result" "$out/B.result" "$out/C.result" "$out/D.result" "$out/own.result")
+kernels > "$out/kernels.result"
+differences=$(cat "$out/A.result" "$out/B.result" "$out/C.result" "$out/D.result" "$out/own.result" "$out/kernels.result")
 if [ -n "$differences" ]; then echo "$differences"; echo "self: the compilers differ"; exit 1; fi
 echo "self: both compilers make the same objects and messages, also from gpucc's own kernels"

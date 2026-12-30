@@ -67,6 +67,8 @@
         else if (is("unused") || is("maybe_unused")) a.unused = true;
         else if (is("section")) a.section = arg;
         else if (is("alias")) a.alias = arg;
+        else if (is("gpucc_kernel")) a.kernel = true;
+        else if (is("gpucc_argument")) a.argument = arg && src[toks[arg].off] == '2' ? 2 : 1;
         else if (is("visibility")) a.visibility = arg;
         else if (is("cleanup") || is("vector_size") || is("ext_vector_type") || is("mode")) { if (!in_c_header()) fail("gpucc does not know this attribute in C++:", t.name); }
         p++;
@@ -200,6 +202,9 @@
         return q.d = d;
     }
     __device__ static bool is_type_pack(Decl* d) { return d && d->k == D_PACK && d->val == TArg::TYPE; }
+    // Behind the name of a class template without arguments: is this `C c(1);`, `C(1)` or `C{1}`?
+    __device__ bool argument_free_ahead(uint32_t at = 0) { return kind(at) == T_ID || kind(at) == P_LPAR || kind(at) == P_LBC; }
+    __device__ bool guide_ahead() { const uint32_t at = p + (kind() == K_EXPLICIT); return kind_at(at) == T_ID && kind_at(at + 1) == P_LPAR && kind_at(match[at + 1] + 1) == P_ARROW; }
     __device__ bool underlying_ahead() { return kind() == T_ID && kind(1) == P_LPAR && is_word_(toks[p].name, "__underlying_type"); }
     // Does a type start at the current token?
     __device__ __noinline__ bool type_ahead() {
@@ -208,7 +213,7 @@
             case K_INT128: case K_LONG: case K_SHORT: case K_SIGNED: case K_STRUCT: case K_TYPENAME: case K_TYPEOF: case K_UNION: case K_UNSIGNED: case K_VOID: case K_VOLATILE: case K_WCHAR: return true;
             case T_ID: {
                 if (underlying_ahead()) return true;
-                if (kind(1) != P_SCOPE && kind(1) != P_LT) { Decl* d = lookup(toks[p].name); return d && (d->k == D_TYPE || is_type_pack(d)); }
+                if (kind(1) != P_SCOPE && kind(1) != P_LT) { Decl* d = lookup(toks[p].name); return d && (d->k == D_TYPE || is_type_pack(d) || (d->k == D_TEMPLATE && d->tm->k == 1 && argument_free_ahead(1))); }
                 break;
             }
             case P_SCOPE: break;
@@ -220,7 +225,7 @@
         QName q{};
         const bool ok = qualified_name(q);
         Decl* d = ok && q.kind == F_PLAIN ? resolve(q) : nullptr;
-        const bool yes = ok && ((d && d->k == D_TYPE) || (q.dep && pattern));
+        const bool yes = ok && ((d && (d->k == D_TYPE || (d->k == D_TEMPLATE && d->tm->k == 1 && !q.has_targs && argument_free_ahead()))) || (q.dep && pattern));
         trial--;
         restore(s);
         (void)end_used;
@@ -367,6 +372,7 @@
                 if (q.dep) { s.t = t_dep; continue; }
                 Decl* d = resolve(q, true);
                 if (d && d->k == D_TYPE) { s.t = d->t; continue; }
+                if (d && d->k == D_TEMPLATE && d->tm->k == 1 && !q.has_targs && argument_free_ahead()) { Type w{}; w.k = TY_AUTO; w.tm = d->tm; s.t = make_type(w); continue; }
                 if (d && d->k == D_TEMPLATE && d->tm->k == 1) { fail(at, "this template needs its arguments:", q.name); return; }
                 p = at;
                 if (d || lookup(q.name)) break;
@@ -711,20 +717,19 @@
         const bool body = kind() == P_LBC || (kind() == P_COLON && !bad());
         Scope* home = sc;
         while (home->k == S_PARAMS) home = home->parent;
-        Decl* old = n ? as_type(body || kind() == P_SEMI ? find(home, n) : lookup(n, true)) : nullptr;
+        Decl* old = n ? as_type(body || (kind() == P_SEMI && !s.is_friend) ? find(home, n) : lookup(n, true)) : nullptr;
         if (old && old->k == D_TYPE && old->t->k != TY_CLASS) { fail(tok, "this is not a class:", n); return nullptr; }
         if (old && old->k != D_TYPE) old = nullptr;
         Class* c = old ? old->t->cls : nullptr;
         if (c && body && c->complete) { fail(tok, "this class is defined twice:", n); return nullptr; }
         if (!c) {
             // struct X in a parameter or a friend declares it in the namespace around
-            if (!body && kind() != P_SEMI) while (home->k != S_NS) home = home->parent;
+            if (!body && (kind() != P_SEMI || s.is_friend)) while (home->k != S_NS) home = home->parent;
             c = new_class(n, home, tok);
             c->is_union = key == K_UNION; c->is_struct = key == K_STRUCT;
             if (n) declare(home, n, D_TYPE, tok)->t = c->t;
         }
         if (body) { c->is_final = last; class_body(c, at, key); if (bad()) return nullptr; if (at.align > c->align) c->align = at.align; }
-        (void)s;
         return c->t;
     }
     __device__ __noinline__ Field* add_field(Class* c, Name* n, Type* t, uint32_t tok) {
@@ -843,7 +848,7 @@
                 }
             } else {
                 if (d.t->k == TY_AUTO) { fail(tok, "a member has a type"); return; }
-                Field* f = add_field(c, d.q.name, d.t, tok); f->is_mutable = s.is_mutable; f->shares = s.at.no_unique || d.at.no_unique;
+                Field* f = add_field(c, d.q.name, d.t, tok); f->is_mutable = s.is_mutable; f->shares = s.at.no_unique || d.at.no_unique; f->argument = s.at.argument | d.at.argument;
                 f->align = s.at.align > d.at.align ? s.at.align : d.at.align;
                 if (accept(P_COLON)) { f->is_bits = true; f->width = (uint32_t)constant(); if (f->width > size_of(f->t) * 8) fail(tok, "this bit field is wider than its type:", d.q.name); }
                 if (kind() == P_ASSIGN || kind() == P_LBC) { f->init = p; c->defaults = true; if (kind() == P_ASSIGN) p++; skip_value(); }
@@ -1286,6 +1291,7 @@
         if (template_head(t, sp, d) && !bad() && !(d.is_fn && d.t && d.t->k == TY_FUNC)) fail("expected a function");
         if (!bad()) {
             f = new_function(sp, d, t->scope, t->cls);
+            if (t->is_friend) while (f->scope->k != S_NS) f->scope = f->scope->parent;
             f->def_scope = names;
             f->tm = t; f->targs = args; f->ntargs = t->n;
             f->is_inline = true;
@@ -1307,6 +1313,8 @@
     __device__ __noinline__ bool template_head(Template* t, Specs& sp, Declr& d) {
         Class* c = t->cls;
         if (t->generic_of) { lambda_head(d); return !bad(); }
+        if (t->builds) { guide_head(d); return !bad(); }
+        if (guide_ahead()) { accept(K_EXPLICIT); guide_head(d); return !bad(); }
         specifiers(sp);
         if (bad()) return false;
         if (!sp.t) {
@@ -1362,6 +1370,11 @@
         const uint32_t tok = p;
         Attrs at{};
         attributes(at);
+        if (kind() == K_FRIEND && (kind(1) == K_CLASS || kind(1) == K_STRUCT)) {   // nothing checks private yet
+            while (kind() != P_SEMI && kind() != T_EOF) p++;
+            semi();
+            return;
+        }
         if (kind() == K_USING) {
             p++;
             Name* name = kind() == T_ID ? toks[p].name : nullptr;
@@ -1433,6 +1446,7 @@
         sc = home; pattern = pat;
         if (!ok) return;
         t->name = d.q.name;
+        const bool guide = kind_at(tok + (kind_at(tok) == K_EXPLICIT) + 1) == P_LPAR && d.q.kind == F_PLAIN && kind_at(tok) != K_DECLTYPE && !s.t;
         if (d.q.in && d.q.in != home) { fail(tok, "gpucc does not know member templates defined outside of their class:", d.q.name); return; }
         if (d.q.dep) { fail(tok, "gpucc does not know members of class templates defined outside of the class:", d.q.name); return; }
         if (!d.is_fn) {
@@ -1446,12 +1460,17 @@
             explicit_function(s, d, home, tok);
             return;
         }
+        if (s.is_friend && c) {   // it belongs to the namespace, but sees the names of the class
+            t->cls = c = nullptr;
+            while (home->k != S_NS) home = home->parent;
+        }
         Func* f = make<Func>();
         f->name = d.q.name; f->t = d.t; f->params = d.params; f->nparams = d.nparams; f->kind = d.q.kind; f->op = d.q.op; f->is_static = s.is_static; f->is_explicit = s.is_explicit;
         f->is_template = true; f->tok = d.q.tok; f->cls = c;
         f->is_method = c && !s.is_static;
         t->pat = f;
         t->is_friend = s.is_friend;
+        if (guide) { Decl* g = make<Decl>(); g->k = D_TEMPLATE; g->tm = t; add_guide(d.q.name, g, tok); semi(); return; }
         if (d.q.kind == F_CTOR) c->ctors = c->provided = true;
         // The same template declared before?
         Decl* old = find(home, f->name);
@@ -1467,6 +1486,74 @@
         for (Decl* o = find(home, d.q.kind == F_CTOR ? intern("{}") : f->name); o; o = o->next) known = known || (o->k == D_TEMPLATE && o->tm == t);
         if (!known) declare(home, d.q.kind == F_CTOR ? intern("{}") : f->name, D_TEMPLATE, tok)->tm = t;
         skip_body();
+    }
+    __device__ __noinline__ void add_guide(Name* n, Decl* g, uint32_t tok) {
+        Decl* d = lookup(n);
+        if (!d || d->k != D_TEMPLATE || d->tm->k != 1) { fail(tok, "this class template is not declared:", n); return; }
+        g->next = d->tm->guides; d->tm->guides = g;
+    }
+    // Which class `C(args)` or `C c(args)` means, if C is a template
+    __device__ __noinline__ Type* class_for(Type* t, Expr** args, uint32_t n, uint32_t tok) {
+        Template* c = t->tm;
+        if (bad()) return t;
+        if (n == 1 && args[0]->k != E_LIST && args[0]->k != E_OVERLOADS && args[0]->t->k == TY_CLASS && args[0]->t->cls->tm == c) return qual(args[0]->t->unq, t->cv);
+        if (!c->looked) constructor_guides(c);
+        Set s{};
+        for (Decl* d = c->guides; d && !bad(); d = d->next) candidate(s, d, nullptr, nullptr, args, n, true);
+        Func* f = best_of(s, args, tok, c->name, true);
+        if (!f && s.l.n) {   // of two that fit equally well, a written guide goes before a constructor
+            Set own{};
+            for (uint32_t i = 0; i < s.l.n; i++) if (!s.l.p[i].f->tm || !s.l.p[i].f->tm->builds) push(own.l, s.l.p[i]);
+            f = best_of(own.l.n ? own : s, args, tok, c->name);
+        }
+        if (bad()) return t;
+        if (!f) { fail(tok, "the arguments of this template do not follow from the values:", c->name); return t; }
+        Type* r = f->t->base;
+        if (f->tm && f->tm->builds) {
+            List<TArg> l{};
+            for (uint32_t i = 0; i < f->ntargs; i++) {
+                if (f->targs[i].k != TArg::PACK) { push(l, f->targs[i]); continue; }
+                for (uint32_t j = 0; j < f->targs[i].n; j++) push(l, f->targs[i].pack[j]);
+            }
+            r = instance_type(c, l.p, l.n);
+        }
+        if (!r || r->k != TY_CLASS) { if (!bad()) fail(tok, "this is not a class:", c->name); return t; }
+        return qual(r->unq, t->cv);
+    }
+    // Every constructor in the class that is no template itself is such a function too.
+    __device__ __noinline__ void constructor_guides(Template* c) {
+        c->looked = true;
+        uint32_t q = c->body;
+        while (q && kind_at(q) != P_LBC && kind_at(q) != T_EOF) q++;
+        if (!q || kind_at(q) != P_LBC) return;
+        const uint32_t end = match[q];
+        uint8_t before = P_LBC;
+        for (q++; q < end; q++) {
+            const uint8_t k = kind_at(q);
+            if (k == P_LBC || k == P_LBR) { q = match[q]; before = kind_at(q); continue; }
+            if (k == T_ID && toks[q].name == c->name && kind_at(q + 1) == P_LPAR && (before == P_LBC || before == P_RBC || before == P_SEMI || before == P_COLON || before == K_CONSTEXPR || before == K_EXPLICIT || before == K_INLINE)) {
+                const State s = save();
+                trial++;
+                Template* t = new_template(c->name, 0, c->params, c->n, q, nullptr);
+                t->scope = c->scope; t->builds = c;
+                sc = bind(c->params, c->n, own_args(c->params, c->n), c->scope, t);
+                pattern = true; p = q;
+                Specs sp{};
+                Declr d{};
+                const bool ok = template_head(t, sp, d) && !bad();
+                trial--;
+                restore(s);
+                if (ok) {
+                    Func* f = make<Func>();
+                    f->name = c->name; f->t = d.t; f->params = d.params; f->nparams = d.nparams; f->tok = q; f->is_template = true;
+                    t->pat = f;
+                    Decl* g = make<Decl>();
+                    g->k = D_TEMPLATE; g->tm = t; g->next = c->guides; c->guides = g;
+                }
+            }
+            if (k == P_LPAR) q = match[q];
+            before = k;
+        }
     }
     __device__ __noinline__ void explicit_function(Specs& s, Declr& d, Scope* home, uint32_t tok) {
         for (Decl* o = d.q.in ? find_member_of(d.q.in, d.q.name) : find(home, d.q.name); o; o = o->next) {
@@ -1777,6 +1864,21 @@
                     return;
                 }
                 break;
+            case T_ID: case K_EXPLICIT:
+                if (guide_ahead()) {
+                    accept(K_EXPLICIT);
+                    const uint32_t at = p;
+                    Specs s{};
+                    Declr d{};
+                    guide_head(d);
+                    if (bad()) return;
+                    Decl* g = make<Decl>();
+                    g->k = D_FUNC; g->fn = new_function(s, d, sc, nullptr);
+                    add_guide(d.q.name, g, at);
+                    semi();
+                    return;
+                }
+                break;
             default: break;
         }
         simple_declaration(nullptr);
@@ -1840,7 +1942,8 @@
                     if (f->body || f->synth) { fail(d.q.tok, "this function is defined twice:", d.q.name); return; }
                     for (uint32_t i = 0; i < f->nparams; i++) if (f->params[i].def) d.params[i].def = f->params[i].def;
                     f->params = d.params; f->tok = d.q.tok;
-                    if (!s.is_inline && !f->is_constexpr && !f->tm && !f->declared_inline) f->is_inline = false;
+                    if (s.is_inline || s.is_constexpr) f->is_inline = true;
+                    else if (!f->is_constexpr && !f->tm && !f->declared_inline) f->is_inline = false;
                     merge(f->at, d.at); merge(f->at, s.at);
                 } else {
                     if (out && fn) { Func* was = fn; fn = nullptr; f = declare_function(s, d, home, nullptr); fn = was; if (f && home != sc) declare(sc, d.q.name, D_FUNC, tok)->fn = f; }

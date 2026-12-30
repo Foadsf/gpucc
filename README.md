@@ -132,7 +132,9 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [ ] **Expanded test suite**. Broader C conformance tests, fuzzing, and automated regression checks
 - [x] **C++, first stage**. The C++17 subset that gpucc's own kernels use ([details](portable/README.md#c))
 - [x] **C++ classes and errors**. Virtual functions, RTTI and exceptions, shared with g++ and clang++
-- [ ] **More C++**. Virtual base classes, pointers to members, and what SYCL needs
+- [x] **SYCL, first stage**. Host program and kernels in one C++ file, on OpenCL devices or the processor ([details](portable/README.md#sycl))
+- [ ] **More SYCL**. Reductions, group algorithms, `vec`, sub-groups
+- [ ] **More C++**. Virtual base classes, pointers to members, `initializer_list`, more of the library
 
 ---
 

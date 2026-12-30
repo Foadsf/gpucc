@@ -69,10 +69,14 @@
             case spv_h("fmod"): {
                 // x - y * trunc(x / y), corrected by one y if the division was rounded to the wrong side of a whole number
                 const uint32_t b = t_bool(lanes(tid)), x = inst(4, tid, a[0].id), y = inst(4, tid, a[1].id);
-                uint32_t r = inst(50, tid, val(OP_F_NEGATE, t, y), inst(3, tid, val(OP_F_DIV, t, x, y)), x);
-                r = val(OP_SELECT, t, val(OP_F_LT, b, r, num(0)), val(OP_F_ADD, t, r, y), r);
-                r = val(OP_SELECT, t, val(OP_F_GE, b, r, y), val(OP_F_SUB, t, r, y), r);
-                return val(OP_SELECT, t, val(OP_F_LT, b, a[0].id, num(0)), val(OP_F_NEGATE, t, r), r);
+                const uint32_t minus = val(OP_F_NEGATE, t, y), times = inst(3, tid, val(OP_F_DIV, t, x, y)), zero = num(0);
+                uint32_t r = inst(50, tid, minus, times, x);
+                const uint32_t below = val(OP_F_LT, b, r, zero), up = val(OP_F_ADD, t, r, y);
+                r = val(OP_SELECT, t, below, up, r);
+                const uint32_t above = val(OP_F_GE, b, r, y), down = val(OP_F_SUB, t, r, y);
+                r = val(OP_SELECT, t, above, down, r);
+                const uint32_t negative = val(OP_F_LT, b, a[0].id, zero), other = val(OP_F_NEGATE, t, r);
+                return val(OP_SELECT, t, negative, other, r);
             }
             case spv_h("half_divide"): case spv_h("native_divide"): return val(OP_F_DIV, t, a[0].id, a[1].id);
             case spv_h("half_recip"): case spv_h("native_recip"): return val(OP_F_DIV, t, num(1), a[0].id);
@@ -81,7 +85,7 @@
                 return ty(lane_tid(tid)).size == 4 ? inst(29, tid, val(OP_F_MUL, t, a[0].id, num(3.321928094887362))) : 0;
             case spv_h("log10"): case spv_h("half_log10"): case spv_h("native_log10"):
                 return ty(lane_tid(tid)).size == 4 ? val(OP_F_MUL, t, inst(30, tid, a[0].id), num(0.30102999566398120)) : 0;
-            case spv_h("hypot"): return inst(31, tid, val(OP_F_ADD, t, val(OP_F_MUL, t, a[0].id, a[0].id), val(OP_F_MUL, t, a[1].id, a[1].id)));
+            case spv_h("hypot"): { const uint32_t x = val(OP_F_MUL, t, a[0].id, a[0].id), y = val(OP_F_MUL, t, a[1].id, a[1].id); return inst(31, tid, val(OP_F_ADD, t, x, y)); }
             case spv_h("round"): {  // halves away from zero
                 const uint32_t whole = inst(3, tid, a[0].id), rest = inst(4, tid, val(OP_F_SUB, t, a[0].id, whole));
                 const uint32_t up = val(OP_F_ADD, t, whole, inst(6, tid, a[0].id));
@@ -90,8 +94,8 @@
             case spv_h("copysign"): {
                 const uint32_t i = int_like(tid, false), ti = t_mem(i);
                 if (ty(lane_tid(tid)).size != 4) return 0;
-                const uint32_t sign = val(OP_AND, ti, bits_of(a[1]), splat_number(i, -2147483648.0));
-                return val(OP_BITCAST, t, val(OP_OR, ti, val(OP_AND, ti, bits_of(a[0]), splat_number(i, 2147483647.0)), sign));
+                const uint32_t top = splat_number(i, -2147483648.0), rest = splat_number(i, 2147483647.0), sign = val(OP_AND, ti, bits_of(a[1]), top);
+                return val(OP_BITCAST, t, val(OP_OR, ti, val(OP_AND, ti, bits_of(a[0]), rest), sign));
             }
             default: return 0;
         }
@@ -124,10 +128,12 @@
             case spv_h("abs"): {
                 const uint32_t to = int_like(tid, true);
                 if (u) return value(to, a[0].id);
-                return value(to, gl ? val(OP_SELECT, t, less(a[0].id, splat_number(tid, 0)), val(OP_S_NEGATE, t, a[0].id), a[0].id) : inst(141, tid, a[0].id));
+                if (!gl) return value(to, inst(141, tid, a[0].id));
+                const uint32_t below = less(a[0].id, splat_number(tid, 0)), other = val(OP_S_NEGATE, t, a[0].id);
+                return value(to, val(OP_SELECT, t, below, other, a[0].id));
             }
             case spv_h("abs_diff"):
-                return value(int_like(tid, true), val(OP_SELECT, t, less(a[0].id, a[1].id), val(OP_I_SUB, t, a[1].id, a[0].id), val(OP_I_SUB, t, a[0].id, a[1].id)));
+                { const uint32_t c = less(a[0].id, a[1].id), x = val(OP_I_SUB, t, a[1].id, a[0].id), y = val(OP_I_SUB, t, a[0].id, a[1].id); return value(int_like(tid, true), val(OP_SELECT, t, c, x, y)); }
             case spv_h("mul24"): return value(tid, gl ? val(OP_I_MUL, t, a[0].id, a[1].id) : inst(u ? 170 : 169, tid, a[0].id, a[1].id));
             case spv_h("mad24"): return value(tid, gl ? val(OP_I_ADD, t, val(OP_I_MUL, t, a[0].id, a[1].id), a[2].id) : inst(u ? 168 : 167, tid, a[0].id, a[1].id, a[2].id));
             case spv_h("mul_hi"): case spv_h("mad_hi"): {
@@ -144,19 +150,20 @@
                 if (!gl) return value(tid, inst(161, tid, a[0].id, a[1].id));
                 const uint32_t bits = size * 8, m = splat_number(tid, bits - 1);
                 const uint32_t by = val(OP_AND, t, a[1].id, m), back = val(OP_AND, t, val(OP_I_SUB, t, splat_number(tid, 0), a[1].id), m);
-                return value(tid, val(OP_OR, t, val(OP_SHL, t, a[0].id, by), val(OP_SHR, t, a[0].id, back)));
+                { const uint32_t x = val(OP_SHL, t, a[0].id, by), y = val(OP_SHR, t, a[0].id, back); return value(tid, val(OP_OR, t, x, y)); }
             }
             case spv_h("popcount"):
                 if (gl && size != 4) return unknown(tok);
                 return value(tid, gl ? val(OP_BIT_COUNT, t, a[0].id) : inst(166, tid, a[0].id));
             case spv_h("clz"):
                 if (gl && size != 4) return unknown(tok);
-                return value(tid, gl ? val(OP_I_SUB, t, splat_number(tid, 31), inst(75, tid, a[0].id)) : inst(151, tid, a[0].id));
+                if (!gl) return value(tid, inst(151, tid, a[0].id));
+                { const uint32_t last = splat_number(tid, 31), top = inst(75, tid, a[0].id); return value(tid, val(OP_I_SUB, t, last, top)); }
             case spv_h("ctz"): {
                 if (gl && size != 4) return unknown(tok);
                 if (!gl) return value(tid, inst(152, tid, a[0].id));
-                const uint32_t zero = val(OP_I_EQ, t_bool(lanes(tid)), a[0].id, splat_number(tid, 0));
-                return value(tid, val(OP_SELECT, t, zero, splat_number(tid, 32), inst(73, tid, a[0].id)));
+                const uint32_t none = splat_number(tid, 0), all = splat_number(tid, 32), zero = val(OP_I_EQ, t_bool(lanes(tid)), a[0].id, none), low = inst(73, tid, a[0].id);
+                return value(tid, val(OP_SELECT, t, zero, all, low));
             }
             default: break;
         }
@@ -189,8 +196,9 @@
         const uint32_t tid = size_tid(), t = t_mem(tid);
         if (d.con) return d.num >= 0 && d.num <= 2 ? val(OP_EXTRACT, t, vector, (uint32_t)d.num) : number(tid, beyond);
         // Outside of 0 to 2 the result is defined too.
-        const uint32_t ok = val(OP_U_LE, t_bool(), d.id, number(TID_U32, 2)), at = val(OP_SELECT, t_int(4), ok, d.id, number(TID_U32, 0));
-        return val(OP_SELECT, t, ok, val(OP_EXTRACT_DYNAMIC, t, vector, at), number(tid, beyond));
+        const uint32_t two = number(TID_U32, 2), zero = number(TID_U32, 0), other = number(tid, beyond), ok = val(OP_U_LE, t_bool(), d.id, two), at = val(OP_SELECT, t_int(4), ok, d.id, zero);
+        const uint32_t part = val(OP_EXTRACT_DYNAMIC, t, vector, at);
+        return val(OP_SELECT, t, ok, part, other);
     }
     __device__ __noinline__ uint32_t work_item(SpvBuiltin b, const SpvVal& d, int64_t beyond) {
         const uint32_t vec = type_op(OP_T_VECTOR, t_int(shader() ? 4 : 8), 3u);
@@ -202,7 +210,11 @@
     }
     __device__ __noinline__ SpvVal work_item_function(uint64_t h, uint32_t tok, SpvVal* a, uint32_t n) {
         const uint32_t tid = size_tid();
-        if (h == spv_h("get_work_dim")) return shader() ? integer(TID_U32, 3) : value(TID_U32, val(OP_LOAD, t_int(4), builtin_variable(BI_WORK_DIM)));
+        if (h == spv_h("get_work_dim")) {
+            if (shader()) return integer(TID_U32, 3);
+            const uint32_t dimensions = builtin_variable(BI_WORK_DIM);
+            return value(TID_U32, val(OP_LOAD, t_int(4), dimensions));
+        }
         if (n != 1) return bad_args(tok);
         const SpvVal d = convert(a[0], TID_U32);
         if (error) return SpvVal{};
@@ -344,7 +356,7 @@
         const SpvVal& p = a[load ? 1 : 2];
         if (ty(p.tid).kind != TY_PTR || ty(ty(p.tid).base).kind != TY_STRUCT || ty(ty(p.tid).base).size != 2) return bad_args(tok);
         const uint32_t step = shader() ? TID_I32 : TID_I64, tid = with_lanes(TID_F32, n);
-        const SpvVal base = advance(p, arith(TK_STAR, convert(a[load ? 0 : 1], step), integer(step, aligned && n == 3 ? 4 : n)), false);
+        const SpvVal many = convert(a[load ? 0 : 1], step), base = advance(p, arith(TK_STAR, many, integer(step, aligned && n == 3 ? 4 : n)), false);
         if (!load && lane_tid(plain(a[0].tid)) != TID_F64) a[0] = implicit(a[0], tid);
         if (error) return SpvVal{};
         if (!shader()) {
@@ -364,7 +376,7 @@
             if (error) break;
             at = place(chain(at.id, TID_U16, at.cls, at.laid, number(TID_U32, 0)), TID_U16, at.cls, at.laid);
             const uint32_t two = with_lanes(TID_F32, 2);
-            if (load) part[i] = value(TID_F32, val(OP_EXTRACT, t_mem(TID_F32), inst(62, two, convert(rvalue(at), TID_U32).id), 0u));
+            if (load) { const uint32_t both = inst(62, two, convert(rvalue(at), TID_U32).id); part[i] = value(TID_F32, val(OP_EXTRACT, t_mem(TID_F32), both, 0u)); }
             else {
                 SpvVal pair[2] = {n == 1 ? a[0] : value(TID_F32, val(OP_EXTRACT, t_mem(TID_F32), a[0].id, i)), value(TID_F32, splat_number(TID_F32, 0))};
                 store(at, convert(value(TID_U32, inst(58, TID_U32, construct(two, pair, 2))), TID_U16));
@@ -384,7 +396,7 @@
         const uint32_t lane = plain(ty(p.tid).base), step = shader() ? TID_I32 : TID_I64;
         if (lane < TID_I8 || lane > TID_F64) return bad_args(tok);
         const uint32_t tid = tu_vec_tid(lane, n);
-        const SpvVal base = advance(p, arith(TK_STAR, convert(a[load ? 0 : 1], step), integer(step, n)), false);
+        const SpvVal many = convert(a[load ? 0 : 1], step), base = advance(p, arith(TK_STAR, many, integer(step, n)), false);
         if (!load) a[0] = implicit(a[0], tid);
         if (error) return SpvVal{};
         SpvVal part[16];
@@ -405,8 +417,8 @@
         switch (h) {
             case spv_h("isnan"): return mask(val(OP_IS_NAN, b, a[0].id), tid);
             case spv_h("isinf"): return mask(val(OP_IS_INF, b, a[0].id), tid);
-            case spv_h("isfinite"): return mask(val(OP_L_NOT, b, val(OP_L_OR, b, val(OP_IS_NAN, b, a[0].id), val(OP_IS_INF, b, a[0].id))), tid);
-            case spv_h("signbit"): { const uint32_t i = int_like(tid, false); return mask(val(OP_S_LT, b, bits_of(a[0]), splat_number(i, 0)), tid); }
+            case spv_h("isfinite"): { const uint32_t x = val(OP_IS_NAN, b, a[0].id), y = val(OP_IS_INF, b, a[0].id); return mask(val(OP_L_NOT, b, val(OP_L_OR, b, x, y)), tid); }
+            case spv_h("signbit"): { const uint32_t i = int_like(tid, false); const uint32_t zero = splat_number(i, 0); return mask(val(OP_S_LT, b, bits_of(a[0]), zero), tid); }
             case spv_h("isequal"): return both(OP_F_EQ);
             case spv_h("isnotequal"): return both(OP_FU_NE);
             case spv_h("isgreater"): return both(OP_F_GT);
@@ -415,7 +427,7 @@
             case spv_h("islessequal"): return both(OP_F_LE);
             case spv_h("islessgreater"): return both(OP_F_NE);
             default: {
-                const uint32_t un = val(OP_L_OR, b, val(OP_IS_NAN, b, a[0].id), val(OP_IS_NAN, b, a[1].id));
+                const uint32_t x = val(OP_IS_NAN, b, a[0].id), y = val(OP_IS_NAN, b, a[1].id), un = val(OP_L_OR, b, x, y);
                 return mask(h == spv_h("isunordered") ? un : val(OP_L_NOT, b, un), tid);
             }
         }
@@ -431,12 +443,13 @@
         if (h == spv_h("select")) {
             const uint32_t tid = unify(a, 2, is_fp(a[0].tid));
             if (error || lanes(a[2].tid) != lanes(tid) || !is_int(a[2].tid)) return bad_args(tok);
-            return value(tid, val(OP_SELECT, t_mem(tid), lanes(tid) == 1 ? as_truth(a[2]) : top_bits(a[2]), a[1].id, a[0].id));
+            const uint32_t which = lanes(tid) == 1 ? as_truth(a[2]) : top_bits(a[2]);
+            return value(tid, val(OP_SELECT, t_mem(tid), which, a[1].id, a[0].id));
         }
         const uint32_t tid = unify(a, 3, is_fp(a[0].tid));
         if (error) return SpvVal{};
         const uint32_t i = int_like(tid, false), t = t_mem(i), x = bits_of(a[0]), y = bits_of(a[1]), c = bits_of(a[2]);
-        const uint32_t r = val(OP_OR, t, val(OP_AND, t, x, val(OP_NOT, t, c)), val(OP_AND, t, y, c));
+        const uint32_t keep = val(OP_AND, t, x, val(OP_NOT, t, c)), take = val(OP_AND, t, y, c), r = val(OP_OR, t, keep, take);
         return value(tid, t == t_mem(tid) ? r : val(OP_BITCAST, t_mem(tid), r));
     }
     __device__ __noinline__ SpvVal geometric(uint64_t h, uint32_t tok, SpvVal* a, uint32_t n) {
@@ -450,7 +463,7 @@
             if (!shader()) return value(tid, inst(104, tid, a[0].id, a[1].id));
             static constexpr uint8_t XYZ[4] = {0, 1, 2, 2};
             const uint32_t v3 = with_lanes(lane, 3);
-            const SpvVal r = value(v3, inst(68, v3, shuffle(a[0], XYZ, 3).id, shuffle(a[1], XYZ, 3).id));
+            const SpvVal x = shuffle(a[0], XYZ, 3), y = shuffle(a[1], XYZ, 3), r = value(v3, inst(68, v3, x.id, y.id));
             if (lanes(tid) == 3) return r;
             SpvVal part[2] = {r, value(lane, real(lane, 0))};
             return value(tid, construct(tid, part, 2));
@@ -489,10 +502,13 @@
         return value(tid, val(OP_F_SUB, t, a[0].id, whole));
     }
 
-    __device__ __noinline__ SpvVal builtin_call(uint32_t tok, SpvVal* a, uint32_t n) {
-        const uint64_t h = ts->d_val[tok];
-        const char* s = ts->d_src + ts->d_off[tok];
-        const uint32_t len = ts->d_len[tok];
+    // `from`: letters of the name that do not count
+    __device__ __noinline__ SpvVal builtin_call(uint32_t tok, SpvVal* a, uint32_t n, uint32_t from = 0) {
+        const char* s = ts->d_src + ts->d_off[tok] + from;
+        const uint32_t len = ts->d_len[tok] - from;
+        const uint64_t h = sycl ? c_name(s, len) : ts->d_val[tok];
+        SpvVal gnu;
+        if (sycl && gnu_builtin(s, len, tok, a, n, gnu)) return gnu;
         for (uint32_t i = 0; i < n; i++) if (a[i].kind == V_VOID) return bad_args(tok);
         FloatFn f;
         if (float_function(h, f)) {

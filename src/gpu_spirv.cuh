@@ -19,7 +19,7 @@ enum SpvOp : uint16_t {
     OP_EXEC_MODE = 16, OP_CAPABILITY = 17, OP_T_VOID = 19, OP_T_BOOL = 20, OP_T_INT = 21, OP_T_FLOAT = 22, OP_T_VECTOR = 23, OP_T_ARRAY = 28,
     OP_T_RTARRAY = 29, OP_T_STRUCT = 30, OP_T_POINTER = 32, OP_T_FUNCTION = 33, OP_C_TRUE = 41, OP_C_FALSE = 42, OP_CONSTANT = 43,
     OP_C_COMPOSITE = 44, OP_C_NULL = 46, OP_SPEC_CONSTANT = 50, OP_SPEC_COMPOSITE = 51, OP_FUNCTION = 54, OP_PARAMETER = 55, OP_FUNCTION_END = 56,
-    OP_CALL = 57, OP_VARIABLE = 59, OP_LOAD = 61, OP_STORE = 62, OP_CHAIN = 65, OP_PTR_CHAIN = 70, OP_DECORATE = 71, OP_MEMBER_DECORATE = 72,
+    OP_CALL = 57, OP_VARIABLE = 59, OP_LOAD = 61, OP_STORE = 62, OP_COPY_SIZED = 64, OP_CHAIN = 65, OP_PTR_CHAIN = 70, OP_DECORATE = 71, OP_MEMBER_DECORATE = 72,
     OP_EXTRACT_DYNAMIC = 77, OP_SHUFFLE = 79, OP_CONSTRUCT = 80, OP_EXTRACT = 81, OP_F_TO_U = 109, OP_F_TO_S = 110, OP_S_TO_F = 111, OP_U_TO_F = 112,
     OP_U_CONVERT = 113, OP_S_CONVERT = 114, OP_F_CONVERT = 115, OP_PTR_TO_U = 117, OP_U_TO_PTR = 120, OP_BITCAST = 124, OP_S_NEGATE = 126,
     OP_F_NEGATE = 127, OP_I_ADD = 128, OP_F_ADD = 129, OP_I_SUB = 130, OP_F_SUB = 131, OP_I_MUL = 132, OP_F_MUL = 133, OP_U_DIV = 134, OP_S_DIV = 135,
@@ -72,18 +72,21 @@ struct SpvVal {
     uint8_t  whole = 0;
     uint8_t  nsw = 0;      // components of a vector that the place consists of
     uint8_t  sw[16];
+    uint32_t slot = 0;     // V_PLACE of a pointer in a SYCL kernel, see gpu_spirv_sycl.cuh
     // V_PLACE that is an element of a buffer or array: which one
     SpvVal2  at{};
 };
 
 static constexpr uint32_t SPV_LOCALS = 1024, SPV_TYPEDEFS = 128, SPV_SCOPES = 128, SPV_FUNCS = 4096, SPV_ARGS = 32, SPV_STRUCTS = 1024;
 static constexpr uint32_t SPV_HASH = 65536, SPV_CASES = 512, SPV_CALLS = 16384, SPV_GLOBALS = 1024, SPV_AS = 1024;
+static constexpr uint32_t SPV_FIELDS = 32768, SPV_KNOWN = 4096;
 static constexpr int SPV_DEPTH = 160;
 
-struct SpvLocal { uint32_t id; SpvRoot root; uint8_t cls, laid, is_ptr, set; };
+struct SpvLocal { uint32_t id; SpvRoot root; uint8_t cls, laid, is_ptr, set; uint32_t slot; };
 struct SpvFunc  { uint32_t job, id; SpvRoot roots[SPV_ARGS]; };
 struct SpvStruct { uint32_t fields, count, laid, id; };
 struct SpvGlobal { uint32_t sym, id; };
+struct SpvKnown  { uint64_t key; uint32_t tid; uint8_t state; };   // the type of a pointer variable or result in a SYCL kernel; 1 a guess, 2 corrected, 3 from the first value
 
 struct SpvScratch {
     DeclScratch       dscr;
@@ -99,6 +102,8 @@ struct SpvScratch {
     uint32_t          level[SPV_FUNCS];
     uint32_t          interned[SPV_HASH];      // position in `types` plus one
     uint32_t          as_key[SPV_AS], as_tid[SPV_AS];
+    uint8_t           member_state[SPV_FIELDS]; // SYCL: 0 not seen, 1 the address space is a guess, 2 it is not
+    SpvKnown          known[SPV_KNOWN];
 };
 
 __device__ __forceinline__ constexpr uint64_t spv_h(const char* s) { return decl_fnv1a_cstr(s); }
@@ -123,6 +128,10 @@ struct SpvCompiler {
     uint8_t  sized;                    // 1: kernels say their group size, 2: they do not, 4: not all have the same
     bool     pushed;                   // the types are for push constants
     uint8_t  wants_double;             // 1.0 is a double: the file uses the type
+    bool     sycl;                     // see gpu_spirv_sycl.cuh
+    uint32_t doubt, doubt_job;         // there: a token
+    uint64_t own_key;                  // of the function being compiled
+    uint32_t ret_slot;
     int64_t  group_size[3];
 
     uint32_t func;                     // being compiled
@@ -162,6 +171,10 @@ struct SpvCompiler {
     __device__ void alive() { if (dead) begin(next_id++); }  // nothing gets here, but it has to be in a block
     template <typename... A> __device__ void op(uint32_t o, A... a) { alive(); emit(body, o, a...); }
     template <typename... A> __device__ uint32_t val(uint32_t o, uint32_t type, A... a) { alive(); const uint32_t id = next_id++; emit(body, o, type, id, a...); return id; }
+    // C++ leaves open which argument is evaluated first, but the module must not depend on the compiler of gpucc. So of the
+    // arguments of a call, one at most writes instructions.
+    __device__ __noinline__ uint32_t opposite(uint32_t truth) { return val(OP_L_NOT, t_bool(), truth); }
+    __device__ __noinline__ uint32_t not_zero(uint32_t id, uint32_t tid) { const uint32_t zero = number(tid, 0); return val(OP_I_NE, t_bool(), id, zero); }
     __device__ void jump(uint32_t label) { if (!dead) emit(body, OP_BRANCH, label); dead = true; }
     __device__ void branch(uint32_t cond, uint32_t yes, uint32_t no) { emit(body, OP_BRANCH_IF, cond, yes, no); dead = true; }
 
@@ -288,6 +301,7 @@ struct SpvCompiler {
             case TY_STRUCT: case TY_UNION: {
                 ensure_type_complete(*env, ts, tid, &sc->dscr, 0);
                 const TypeRec s = ty(tid);
+                if (sycl) settle_members(s);
                 if (!s.is_complete || s.members_count == 0 || s.members_count > 250) { fail(FE_SPV_TYPE); return 1; }
                 for (uint32_t i = 0; i < num_structs; i++)
                     if (sc->structs[i].fields == s.members_start && sc->structs[i].count == s.members_count && sc->structs[i].laid == (laid ? 1u : 0u)) return sc->structs[i].id;
@@ -304,7 +318,7 @@ struct SpvCompiler {
                 for (uint32_t i = 0; i < s.members_count; i++) {
                     const FieldRec& f = env->fields[s.members_start + i];
                     if (f.bit_width) { fail(FE_SPV_TYPE); return 1; }
-                    m[i] = t_mem(f.type_id, laid, depth + 1);
+                    m[i] = t_mem(stored_type(f.type_id), laid, depth + 1);
                     // OpenCL places the members itself, by the size of their types.
                     const uint32_t al = s.is_packed ? 1 : natural_align(f.type_id);
                     end = (end + al - 1) & ~(al - 1);
@@ -469,7 +483,7 @@ struct SpvCompiler {
         uint32_t id = val(OP_LOAD, t_mem(v.mem, v.laid), v.id);
         if (v.laid && ty_has_parts(ty(v.mem))) id = relayout(id, v.mem, true, false);
         if (t.kind == TY_BOOL) {
-            SpvVal b = truth(val(OP_I_NE, t_bool(), id, number(v.mem, 0)));
+            SpvVal b = truth(not_zero(id, v.mem));
             b.tid = TID_BOOL;
             return b;
         }
@@ -482,6 +496,10 @@ struct SpvCompiler {
         if (to.cls == SC_CONSTANT || to.cls == SC_PUSH || ty(to.tid).kind == TY_ARRAY) { fail(FE_ASSIGN); return; }
         v = implicit(v, to.tid);
         if (error) return;
+        if (sycl && !same_memory(v.tid, to.tid)) {
+            if (!v.con) { again(to.slot, v.tid, to.tid); if (error) return; }
+            v = value(to.tid, null_of(t_mem(to.tid)));
+        }
         uint32_t id = v.id;
         if (to.nsw == 1) { op(OP_STORE, chain(to.id, lane_tid(to.mem), to.cls, to.laid, number(TID_U32, to.sw[0])), id); return; }
         if (to.nsw) {
@@ -496,7 +514,7 @@ struct SpvCompiler {
             op(OP_STORE, to.id, both);
             return;
         }
-        if (ty(to.tid).kind == TY_BOOL) id = val(OP_SELECT, t_mem(TID_BOOL), as_truth(v), number(TID_BOOL, 1), number(TID_BOOL, 0));
+        if (ty(to.tid).kind == TY_BOOL) { const uint32_t c = as_truth(v), yes = number(TID_BOOL, 1), no = number(TID_BOOL, 0); id = val(OP_SELECT, t_mem(TID_BOOL), c, yes, no); }
         else if (t_mem(to.mem) != t_mem(to.tid)) id = val(OP_BITCAST, t_mem(to.mem), id);
         if (to.laid && ty_has_parts(ty(to.mem))) id = relayout(id, to.mem, false, true);
         op(OP_STORE, to.id, id);
@@ -523,6 +541,7 @@ struct SpvCompiler {
         if (v.kind != V_PLACE || v.nsw > 1 || (shader() && v.nsw)) { fail(FE_ASSIGN); return integer(TID_I32, 0); }
         if (v.nsw) return value(pointer_to(v.tid, v.cls), chain(v.id, lane_tid(v.mem), v.cls, v.laid, number(TID_U32, v.sw[0])));
         const uint32_t tid = pointer_to(v.tid, v.cls);
+        if (sycl && t_mem(v.mem) != t_mem(v.tid)) return value(tid, val(OP_BITCAST, t_mem(tid), v.id));
         if (!shader()) return value(tid, v.id);
         SpvVal p = integer(TID_I32, 0);
         p.kind = V_PTR; p.tid = tid; p.cls = v.cls;
@@ -553,6 +572,7 @@ struct SpvCompiler {
             i = convert(i, shader() ? TID_I32 : ty(i.tid).size == 8 ? i.tid : TID_I64);
             const uint32_t tid = ty(a.tid).base;
             SpvVal v = place(chain(a.id, tid, a.cls, a.laid, i.id), tid, a.cls, a.laid);
+            v.slot = a.slot;
             if (shader() && ty(a.tid).kind == TY_ARRAY) v.at = {{a.id, tid, a.tid, 1, a.cls, a.laid, a.whole}, i.id, i.num, i.con, true};
             return v;
         }
@@ -571,17 +591,21 @@ struct SpvCompiler {
         if (v.truth) return v.id;
         const TypeRec& t = ty(v.tid);
         if (v.con && v.kind == V_VALUE) return intern(v.num ? OP_C_TRUE : OP_C_FALSE, t_bool(), nullptr, 0);
-        if (ty_is_int(t)) return val(OP_I_NE, t_bool(), v.id, number(v.tid, 0));
-        if (ty_is_float(t)) return val(OP_FU_NE, t_bool(), v.id, real(v.tid, 0));
+        if (ty_is_int(t)) return not_zero(v.id, v.tid);
+        if (ty_is_float(t)) { const uint32_t zero = real(v.tid, 0); return val(OP_FU_NE, t_bool(), v.id, zero); }
         if (v.kind == V_PTR) return intern(OP_C_TRUE, t_bool(), nullptr, 0);
-        if (t.kind == TY_PTR) return val(OP_I_NE, t_bool(), val(OP_PTR_TO_U, t_int(8), v.id), number(TID_U64, 0));
+        if (t.kind == TY_PTR) {   // The null pointer to private or local memory is not 0 in every driver, and 0 can be the address of a variable.
+            const uint32_t whole = t_int(8), null = val(OP_PTR_TO_U, whole, null_of(t_mem(v.tid))), p = val(OP_PTR_TO_U, whole, v.id);
+            return val(OP_I_NE, t_bool(), p, null);
+        }
         fail(FE_SPV_OPERANDS);
         return 1;
     }
     // An integer 0 or 1 instead of a truth value
     __device__ __noinline__ SpvVal as_int(SpvVal v, uint32_t tid = TID_I32) {
         if (!v.truth) return v;
-        return value(tid, val(OP_SELECT, t_mem(tid), v.id, splat_number(tid, 1), splat_number(tid, 0)));
+        const uint32_t one = splat_number(tid, 1), zero = splat_number(tid, 0);
+        return value(tid, val(OP_SELECT, t_mem(tid), v.id, one, zero));
     }
     __device__ __noinline__ uint32_t splat(uint32_t id, uint32_t tid) {
         const uint32_t n = lanes(tid), type = t_mem(tid);
@@ -599,13 +623,19 @@ struct SpvCompiler {
         const TypeRec a = ty(v.tid), b = ty(to);
         if (b.kind == TY_PTR) {
             if (v.kind == V_PTR) { v.tid = to; return v; }
+            if (a.kind == TY_PTR && sycl) {
+                if (v.con) { to = adopt(to, UINT32_MAX); SpvVal null = value(to, null_of(t_mem(to))); null.con = true; return null; }
+                to = adopt(to, v.tid, true);
+                return value(to, t_mem(v.tid) == t_mem(to) ? v.id : val(OP_BITCAST, t_mem(to), v.id));
+            }
             if (a.kind == TY_PTR) {
                 if (class_of(ty(a.base).addr_space) != class_of(ty(b.base).addr_space)) { fail(FE_SPV_SPACE); return v; }
                 return value(to, t_mem(v.tid) == t_mem(to) ? v.id : val(OP_BITCAST, t_mem(to), v.id));
             }
             if (!ty_is_int(a) || shader()) { fail(FE_SPV_OPERANDS); return v; }
-            if (v.con && v.num == 0) return value(to, null_of(t_mem(to)));
-            return value(to, val(OP_U_TO_PTR, t_mem(to), convert(v, TID_U64).id));
+            if (sycl) to = adopt(to, UINT32_MAX);
+            if (v.con && v.num == 0) { SpvVal null = value(to, null_of(t_mem(to))); null.con = sycl; return null; }
+            { const uint32_t whole = convert(v, TID_U64).id; return value(to, val(OP_U_TO_PTR, t_mem(to), whole)); }
         }
         if (a.kind == TY_PTR) {
             if (b.kind == TY_BOOL) { SpvVal r = truth(as_truth(v)); r.tid = TID_BOOL; return r; }
@@ -663,7 +693,8 @@ struct SpvCompiler {
         if (n == 1) return truth(id);
         const uint32_t size = ty(lane_tid(like)).size;
         const uint32_t tid = tu_vec_tid(size == 1 ? TID_I8 : size == 2 ? TID_I16 : size == 4 ? TID_I32 : TID_I64, n);
-        return value(tid, val(OP_SELECT, t_mem(tid), id, splat_number(tid, -1), splat_number(tid, 0)));
+        const uint32_t ones = splat_number(tid, -1), zero = splat_number(tid, 0);
+        return value(tid, val(OP_SELECT, t_mem(tid), id, ones, zero));
     }
 
     // ---- operators
@@ -696,8 +727,12 @@ struct SpvCompiler {
             return truth(val(compare_op(k, ty(TID_I32)), t_bool(), a.id, b.id));
         }
         const uint32_t type = t_int(8);
-        a = ty(a.tid).kind == TY_PTR ? value(TID_U64, val(OP_PTR_TO_U, type, a.id)) : convert(a, TID_U64);
-        b = ty(b.tid).kind == TY_PTR ? value(TID_U64, val(OP_PTR_TO_U, type, b.id)) : convert(b, TID_U64);
+        const uint32_t like = ty(a.tid).kind == TY_PTR && !a.con ? a.tid : b.tid;   // see as_truth
+        SpvVal* const both[] = {&a, &b};
+        for (SpvVal* v : both) {
+            if (ty(like).kind == TY_PTR && v->con && v->num == 0) *v = value(TID_U64, val(OP_PTR_TO_U, type, null_of(t_mem(like))));
+            else *v = ty(v->tid).kind == TY_PTR ? value(TID_U64, val(OP_PTR_TO_U, type, v->id)) : convert(*v, TID_U64);
+        }
         return truth(val(compare_op(k, ty(TID_U64)), t_bool(), a.id, b.id));
     }
     __device__ __noinline__ SpvVal arith(uint8_t k, SpvVal a, SpvVal b) {
@@ -712,7 +747,7 @@ struct SpvCompiler {
                 if (a.kind == V_PTR && b.kind == V_PTR && a.root.base == b.root.base) return value(TID_I32, val(OP_I_SUB, t_int(4), a.id, b.id));
                 const uint32_t size = ty(ty(a.tid).base).size;
                 if (a.kind != V_PTR && b.kind != V_PTR) {
-                    const uint32_t t = t_int(8), d = val(OP_I_SUB, t, val(OP_PTR_TO_U, t, a.id), val(OP_PTR_TO_U, t, b.id));
+                    const uint32_t t = t_int(8), x = val(OP_PTR_TO_U, t, a.id), y = val(OP_PTR_TO_U, t, b.id), d = val(OP_I_SUB, t, x, y);
                     return value(TID_I64, val(OP_S_DIV, t, d, number(TID_I64, size ? size : 1)));
                 }
             }
@@ -782,9 +817,10 @@ struct SpvCompiler {
         return value(v.tid, val(ty_is_float(ty(lane_tid(v.tid))) ? OP_F_NEGATE : OP_S_NEGATE, t_mem(v.tid), v.id));
     }
     // The highest bit of each component
-    __device__ uint32_t top_bits(const SpvVal& v) { return val(OP_S_LT, t_bool(lanes(v.tid)), v.id, splat_number(v.tid, 0)); }
+    __device__ uint32_t top_bits(const SpvVal& v) { const uint32_t zero = splat_number(v.tid, 0); return val(OP_S_LT, t_bool(lanes(v.tid)), v.id, zero); }
 
 #include "gpu_spirv_builtins.cuh"
+#include "gpu_spirv_sycl.cuh"
 
     // ---- expressions
     __device__ __noinline__ SpvVal read_type_cast(int depth) {  // at '(' before a type
@@ -840,6 +876,7 @@ struct SpvCompiler {
         for (uint32_t i = 0; i < num_globals; i++) if (sc->globals[i].sym == sym) return place(sc->globals[i].id, tid, cls, false, true);
         uint32_t inner = tid;
         while (ty(inner).kind == TY_ARRAY) inner = ty(inner).base;
+        if (sycl) for (uint32_t i = 0; i < env->num_data_relocs; i++) if (s.section == SEC_DATA && env->data_relocs[i].offset >= (uint32_t)s.val && env->data_relocs[i].offset < (uint32_t)s.val + ty(tid).size) { fail(FE_SPV_VARIABLE); return SpvVal{}; }
         if (ty(inner).addr_space != AS_CONSTANT || (s.section != SEC_DATA && s.section != SEC_BSS)) { fail(FE_SPV_VARIABLE); return SpvVal{}; }
         return place(data_variable(tid, s.section == SEC_DATA ? constant_at(tid, (uint32_t)s.val) : null_of(t_mem(tid)), sym), tid, cls, false, true);
     }
@@ -896,7 +933,9 @@ struct SpvCompiler {
                     if (m.root.mode == 0) { p = integer(TID_I32, 0); p.kind = V_PTR; p.tid = l.type_id; p.root = m.root; p.cls = m.root.cls; }
                     return p;
                 }
-                return place(m.id, l.type_id, m.cls, m.laid, true);
+                SpvVal v = place(m.id, l.type_id, m.cls, m.laid, true);
+                v.slot = m.slot;
+                return v;
             }
             if (cur.kind(1) == TK_LPAREN) return call(depth);
             const int32_t s = tu_find_sym(*env, ts->d_src, env->sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
@@ -946,6 +985,13 @@ struct SpvCompiler {
         if (shader()) { fail(FE_SPV_TYPE); return 1; }
         return val(OP_BITCAST, t_pointer(t_mem(tid), v.cls), v.id);
     }
+    __device__ __noinline__ SpvVal member_place(const SpvVal& v, const TypeRec& t, uint32_t index) {
+        const uint32_t at = t.members_start + index, tid = env->fields[at].type_id, mem = stored_type(tid);
+        SpvVal p = place(member_at(v, t, mem, index), mem, v.cls, v.laid);
+        p.tid = tid;
+        if (sycl && holds_pointer(tid)) p.slot = at + 1u;
+        return p;
+    }
     __device__ __noinline__ SpvVal member(SpvVal v, int depth) {
         const uint32_t tok = cur.pos;
         if (cur.kind() != TK_IDENT) { fail(FE_SYNTAX); return v; }
@@ -977,10 +1023,11 @@ struct SpvCompiler {
             if (at == UINT32_MAX) { fail(FE_NO_MEMBER, tok); return v; }
             const uint32_t tid = env->fields[t.members_start + at].type_id;
             if (is_union(t) && v.kind != V_PLACE) { const uint32_t t2 = variable(v.tid); op(OP_STORE, t2, v.id); v = place(t2, v.tid, SC_FUNCTION, false); }
-            if (v.kind == V_PLACE) v = place(member_at(v, t, tid, at), tid, v.cls, v.laid);
+            if (v.kind == V_PLACE) v = member_place(v, t, at);
+            else if (sycl && stored_type(tid) != tid) { const uint32_t stored = val(OP_EXTRACT, t_mem(stored_type(tid)), v.id, at); v = value(tid, val(OP_BITCAST, t_mem(tid), stored)); }
             else {
                 v = value(tid, val(OP_EXTRACT, t_mem(tid), v.id, at));
-                if (ty(tid).kind == TY_BOOL) { v = truth(val(OP_I_NE, t_bool(), v.id, number(TID_BOOL, 0))); v.tid = TID_BOOL; }
+                if (ty(tid).kind == TY_BOOL) { v = truth(not_zero(v.id, TID_BOOL)); v.tid = TID_BOOL; }
                 else if (ty(tid).kind == TY_ARRAY) { const uint32_t t2 = variable(tid); op(OP_STORE, t2, v.id); v = place(t2, tid, SC_FUNCTION, false, true); }
             }
             if (!inside) { cur.pos++; return v; }
@@ -1022,7 +1069,7 @@ struct SpvCompiler {
                 if (error) return v;
                 if (ty(v.tid).kind == TY_VEC) return arith(TK_EQ, v, value(v.tid, splat_number(v.tid, 0)));
                 if (v.con) return integer(TID_I32, v.num == 0);
-                return truth(val(OP_L_NOT, t_bool(), as_truth(v)));
+                return truth(opposite(as_truth(v)));
             }
             case TK_TILDE: {
                 cur.pos++;
@@ -1111,7 +1158,8 @@ struct SpvCompiler {
                 jump(merge);
                 begin(merge);
                 if (error) return a;
-                a = truth(val(OP_PHI, t_bool(), intern(k == TK_LAND ? OP_C_FALSE : OP_C_TRUE, t_bool(), nullptr, 0), from, y, to));
+                const uint32_t known = intern(k == TK_LAND ? OP_C_FALSE : OP_C_TRUE, t_bool(), nullptr, 0);
+                a = truth(val(OP_PHI, t_bool(), known, from, y, to));
                 continue;
             }
             a = rvalue(a);
@@ -1133,7 +1181,9 @@ struct SpvCompiler {
             if (ty(a.tid).kind != TY_VEC && ty(b.tid).kind != TY_VEC) a = convert(a, tu_vec_tid(plain(a.tid), lanes(c.tid)));
             const uint32_t tid = common(a, b);
             if (!error && lanes(tid) != lanes(c.tid)) fail(FE_SPV_OPERANDS);
-            return error ? a : value(tid, val(OP_SELECT, t_mem(tid), top_bits(c), a.id, b.id));
+            if (error) return a;
+            const uint32_t which = top_bits(c);
+            return value(tid, val(OP_SELECT, t_mem(tid), which, a.id, b.id));
         }
         // The type of the result needs both sides, so the first one is converted in a block of its own, written last.
         const uint32_t cond = as_truth(c), yes = next_id++, yes_end = next_id++, no = next_id++, merge = next_id++, first = cur.pos;
@@ -1154,11 +1204,14 @@ struct SpvCompiler {
         else if (ty_has_parts(ty(a.tid)) || lanes(a.tid) > 1) tid = a.tid;
         else if (ty_has_parts(ty(b.tid)) || lanes(b.tid) > 1) tid = b.tid;
         else tid = ty_usual_arith(*env, a.tid, b.tid);
+        if (sycl && tid != TID_VOID && ty(tid).kind == TY_PTR && a.con && ty(b.tid).kind == TY_PTR) tid = b.tid;   // c ? nullptr : p
         if (tid != TID_VOID) b = as_int(implicit(b, tid), tid);
+        if (sycl && tid != TID_VOID && !same_memory(b.tid, tid)) { if (b.con) b = value(tid, null_of(t_mem(tid))); else again(0, b.tid, tid); }
         const uint32_t from_b = block;
         jump_alive(merge);
         begin(yes_end);
         if (tid != TID_VOID && !error) a = as_int(implicit(a, tid), tid);
+        if (sycl && a.con && tid != TID_VOID && !same_memory(a.tid, tid)) a = value(tid, null_of(t_mem(tid)));
         jump_alive(merge);
         begin(merge);
         if (error || tid == TID_VOID) return SpvVal{};
@@ -1230,6 +1283,7 @@ struct SpvCompiler {
 
         uint32_t job = 0;
         while (job < num_jobs && jobs[job].sym_id != (uint32_t)s) job++;
+        if (job == num_jobs && sycl) return outside_function(tok, (uint32_t)s, arg, n);
         if (job == num_jobs) { fail(FE_SPV_BODY, tok); return SpvVal{}; }
         int64_t size[3];
         if (is_kernel(jobs[job].body_start, size)) { fail(FE_SPV_KERNEL, tok); return SpvVal{}; }
@@ -1248,10 +1302,11 @@ struct SpvCompiler {
                 if (!roots[i].whole) { fail(FE_SPV_POINTER, tok); return SpvVal{}; }
                 if (roots[i].cls == SC_FUNCTION) roots[i].base = 0;  // the function gets the variable as an argument
             } else if (arg[i].truth) arg[i] = as_int(arg[i], TID_BOOL);
+            else if (sycl && ty(p).kind == TY_PTR) roots[i].elem = arg[i].tid;   // the address spaces of the argument
         }
         const uint32_t fn = function(job, roots, n);
         if (num_calls < SPV_CALLS) sc->calls[num_calls++] = func << 16 | fn; else fail(FE_SPV_LARGE);
-        const uint32_t type = t_mem(f.base);
+        const uint32_t ret = sycl && ty(f.base).kind == TY_PTR ? known_type(result_slot(job, f, roots, n)) : f.base, type = t_mem(ret);
         alive();
         const uint32_t id = next_id++, at = body.n;
         body.put(0); body.put(type); body.put(id); body.put(sc->funcs[fn].id);
@@ -1262,8 +1317,8 @@ struct SpvCompiler {
         }
         if (at < body.cap) body.w[at] = OP_CALL | (body.n - at) << 16;
         if (ty(f.base).kind == TY_VOID) return SpvVal{};
-        if (ty(f.base).kind == TY_BOOL) { SpvVal v = truth(val(OP_I_NE, t_bool(), id, number(TID_BOOL, 0))); v.tid = TID_BOOL; return v; }
-        return value(plain(f.base), id);
+        if (ty(f.base).kind == TY_BOOL) { SpvVal v = truth(not_zero(id, TID_BOOL)); v.tid = TID_BOOL; return v; }
+        return value(plain(ret), id);
     }
     // The number of a function, which is compiled later. In shaders there is one for each combination of buffers.
     __device__ __noinline__ uint32_t function(uint32_t job, const SpvRoot* roots, uint32_t n) {
@@ -1332,7 +1387,8 @@ struct SpvCompiler {
                     }
                     next = f.env->fields[t.members_start + index].type_id; skip = f.env->fields[t.members_start + index].offset;
                 } else break;
-                p = f.place(f.member_at(p, t, next, index), next, p.cls, p.laid);
+                if (is_record(t)) p = f.member_place(p, t, index);
+                else { const uint32_t slot = p.slot; p = f.place(f.member_at(p, t, next, index), next, p.cls, p.laid); p.slot = slot; }
                 off -= skip;
             }
             return SpvVal{};
@@ -1473,9 +1529,12 @@ struct SpvCompiler {
                     if (error) return;
                     const int32_t li = add_local(name, tid, m);
                     if (init) set_pointer(li, convert(v, tid));
-                } else {
+                } else if (sycl && ty(tid).kind == TY_PTR) pointer_declaration(name, tid, init, depth);
+                else {
+                    if (sycl && holds_pointer(tid)) { m.slot = known_slot(own_key + name * 0x9E3779B1ull, adopt(tid, UINT32_MAX), 1); tid = known_type(m.slot); }
                     m.id = variable(tid); m.cls = SC_FUNCTION;
-                    const SpvVal to = place(m.id, tid, SC_FUNCTION, false, true);
+                    SpvVal to = place(m.id, tid, SC_FUNCTION, false, true);
+                    to.slot = m.slot;
                     // The name is visible in its own initial value.
                     add_local(name, tid, m);
                     if (init) initialize(to, true, depth + 1);
@@ -1484,6 +1543,26 @@ struct SpvCompiler {
             if (!cur.match(TK_COMMA)) break;
         }
         if (!error && !cur.match(TK_SEMI)) fail(FE_SEMI);
+    }
+
+    __device__ __noinline__ void pointer_declaration(uint32_t name, uint32_t tid, bool init, int depth) {
+        const bool braces = init && cur.kind() == TK_LBRACE;
+        SpvVal v;
+        if (braces) cur.pos++;
+        if (init && !(braces && cur.kind() == TK_RBRACE)) v = rvalue(assignment(depth + 1));
+        if (braces) { cur.match(TK_COMMA); if (!cur.match(TK_RBRACE)) fail(FE_SYNTAX); }
+        if (error) return;
+        if (init && v.kind != V_VOID) { v = implicit(v, tid); if (error) return; }
+        const bool sure = v.kind != V_VOID && !v.con;
+        const uint32_t slot = known_slot(own_key + name * 0x9E3779B1ull, adopt(tid, sure ? v.tid : UINT32_MAX), sure ? 3 : 1);
+        SpvLocal m{};
+        m.cls = SC_FUNCTION; m.slot = slot;
+        if (sure) sc->known[slot - SLOT_KNOWN].tid = adopt(tid, v.tid);
+        m.id = variable(known_type(slot));
+        add_local(name, known_type(slot), m);
+        SpvVal to = place(m.id, known_type(slot), SC_FUNCTION, false, true);
+        to.slot = slot;
+        if (init) store(to, v.kind == V_VOID ? integer(TID_I32, 0) : v);
     }
 
     // ---- statements
@@ -1697,6 +1776,11 @@ struct SpvCompiler {
                 if (ty(ret_tid).kind == TY_VOID) { op(OP_RETURN); dead = true; return; }
                 v = implicit(v, ret_tid);
                 if (error) return;
+                if (sycl && !same_memory(v.tid, ret_tid)) {
+                    if (!v.con) again(ret_slot, v.tid, ret_tid);
+                    v = value(ret_tid, null_of(t_mem(ret_tid)));
+                }
+                if (error) return;
                 if (v.kind == V_PTR) { fail(FE_SPV_POINTER); return; }
                 if (v.truth) v = as_int(v, ret_tid);
                 op(OP_RETURN_VALUE, v.id);
@@ -1845,6 +1929,11 @@ struct SpvCompiler {
         if (kernel) entry_point(fn.id, sym, size);
         func = index;
         ret_tid = f.base;
+        if (sycl) {
+            own_key = function_key(fn.job, fn.roots, SPV_ARGS) ^ 0x5555;
+            ret_slot = 0;
+            if (ty(f.base).kind == TY_PTR) { ret_slot = result_slot(fn.job, f, fn.roots, f.members_count < SPV_ARGS ? f.members_count : SPV_ARGS); ret_tid = known_type(ret_slot); }
+        }
         body.n = vars.n = 0;
         num_locals = num_typedefs = num_scopes = num_cases = 0;
         sw_first = sw_count = sw_default = brk = cont = 0;
@@ -1861,8 +1950,8 @@ struct SpvCompiler {
         uint32_t ptype[SPV_ARGS * 2], pid[SPV_ARGS * 2], params = 0;
         const bool args_in_buffers = kernel && shader();
         for (uint32_t i = 0; i < count && !args_in_buffers; i++) {
-            const uint32_t tid = ty_decay(*env, env->params[f.members_start + i].type_id);
             const SpvRoot& r = fn.roots[i];
+            const uint32_t tid = sycl && r.elem ? r.elem : ty_decay(*env, env->params[f.members_start + i].type_id);
             if (shader() && ty(tid).kind == TY_PTR) {
                 if (r.cls == SC_FUNCTION) {
                     // The caller's variable; an array of any length has its own type.
@@ -1872,7 +1961,7 @@ struct SpvCompiler {
             } else if (kernel && is_record(ty(tid))) ptype[params++] = t_pointer(t_mem(tid), SC_FUNCTION);
             else ptype[params++] = t_mem(tid);
         }
-        const uint32_t ret = t_mem(f.base);
+        const uint32_t ret = t_mem(ret_tid);
         uint32_t w[SPV_ARGS * 2 + 1];
         w[0] = ret;
         for (uint32_t i = 0; i < params; i++) w[i + 1] = ptype[i];
@@ -1888,7 +1977,7 @@ struct SpvCompiler {
         if (args_in_buffers) shader_arguments(f, count);
         for (uint32_t i = 0, k = 0; i < count && !args_in_buffers && !error; i++) {
             const FuncParamRec p = env->params[f.members_start + i];
-            const uint32_t tid = ty_decay(*env, p.type_id);
+            const uint32_t tid = sycl && fn.roots[i].elem ? fn.roots[i].elem : ty_decay(*env, p.type_id);
             SpvLocal m{};
             m.cls = SC_FUNCTION;
             if (shader() && ty(tid).kind == TY_PTR) {
@@ -1947,7 +2036,7 @@ struct SpvCompiler {
             }
         }
         // Functions of a file without kernels are checked at least for OpenCL.
-        for (uint32_t j = 0; j < num_jobs && !shader() && !error; j++) { const SpvRoot none[1] = {}; function(j, none, 0); }
+        for (uint32_t j = 0; j < num_jobs && !shader() && !sycl && !error; j++) { const SpvRoot none[1] = {}; function(j, none, 0); }
         for (uint32_t i = 0; i < num_funcs && !error; i++) compile(i);
         if (!error) check_recursion();
         if (error) return 0;

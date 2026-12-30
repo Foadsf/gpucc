@@ -70,6 +70,7 @@ enum CompileFlags : uint32_t {
     CF_OPENCL        = 1u << 3, // OpenCL C: vectors and address spaces
     CF_CXX           = 1u << 4, // C++, translated to C before the lexer
     CF_NO_EXCEPTIONS = 1u << 5, // -fno-exceptions
+    CF_SYCL          = 1u << 6, // the C text of a SYCL kernel, whose pointers do not say their address space
 };
 
 // ============================================================
@@ -450,7 +451,8 @@ enum FuncError : uint8_t {
     FE_PARALLEL, FE_ATOMIC, FE_TASK_VLA, FE_ARRAY_INIT, FE_ASM_TEXT, FE_VLA, FE_VLA_JUMP, FE_INIT_TYPE, FE_INCOMPLETE, FE_ALIGN,
     // SPIR-V
     FE_SPV_LARGE, FE_SPV_TYPE, FE_SPV_VECTOR, FE_SPV_POINTER, FE_SPV_SPACE, FE_SPV_OPERANDS, FE_SPV_ARGS, FE_SPV_BODY, FE_SPV_BUILTIN,
-    FE_SPV_CONSTANT, FE_SPV_CASE, FE_SPV_GOTO, FE_SPV_GROUP, FE_SPV_RECURSION, FE_SPV_KERNEL, FE_SPV_LOCAL_INIT, FE_SPV_VARIABLE
+    FE_SPV_CONSTANT, FE_SPV_CASE, FE_SPV_GOTO, FE_SPV_GROUP, FE_SPV_RECURSION, FE_SPV_KERNEL, FE_SPV_LOCAL_INIT, FE_SPV_VARIABLE, FE_SPV_MEMORIES,
+    FE_SPV_AGAIN   // no error: see again() in gpu_spirv_sycl.cuh
 };
 
 // Is the text at the position part of the message?

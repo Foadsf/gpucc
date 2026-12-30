@@ -45,6 +45,38 @@ inline float fmin(float x, float y) { return ::fminf(x, y); }
 using ::fmod;
 inline float fmod(float x, float y) { return ::fmodf(x, y); }
 using ::frexp;
+using ::cbrt;
+inline float cbrt(float x) { return ::cbrtf(x); }
+using ::expm1;
+inline float expm1(float x) { return ::expm1f(x); }
+using ::log1p;
+inline float log1p(float x) { return ::log1pf(x); }
+using ::asinh;
+inline float asinh(float x) { return ::asinhf(x); }
+using ::acosh;
+inline float acosh(float x) { return ::acoshf(x); }
+using ::atanh;
+inline float atanh(float x) { return ::atanhf(x); }
+using ::erf;
+inline float erf(float x) { return ::erff(x); }
+using ::erfc;
+inline float erfc(float x) { return ::erfcf(x); }
+using ::rint;
+inline float rint(float x) { return ::rintf(x); }
+using ::nearbyint;
+inline float nearbyint(float x) { return ::nearbyintf(x); }
+using ::tgamma;
+inline float tgamma(float x) { return ::tgammaf(x); }
+using ::lgamma;
+inline float lgamma(float x) { return ::lgammaf(x); }
+using ::fdim;
+inline float fdim(float x, float y) { return ::fdimf(x, y); }
+using ::remainder;
+inline float remainder(float x, float y) { return ::remainderf(x, y); }
+using ::nextafter;
+inline float nextafter(float x, float y) { return ::nextafterf(x, y); }
+using ::copysign;
+inline float copysign(float x, float y) { return ::copysignf(x, y); }
 using ::hypot;
 inline float hypot(float x, float y) { return ::hypotf(x, y); }
 using ::ldexp;

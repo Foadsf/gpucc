@@ -92,6 +92,7 @@ inline const char* text(uint32_t code) {
         case FE_SPV_KERNEL:  return "a kernel returns void and is not called by other functions";
         case FE_SPV_LOCAL_INIT: return "a local variable has no initial value, and a constant one needs it:";
         case FE_SPV_VARIABLE: return "a variable outside of functions has to be constant";
+        case FE_SPV_MEMORIES: return "in this kernel, one pointer or reference is used for different kinds of memory (global, local, private or constant); SPIR-V needs two";
         case FE_UNDECLARED:  return "undeclared identifier";
         case FE_NO_MEMBER:   return "no such member";
         case FE_SEMI:        return "expected ';'";

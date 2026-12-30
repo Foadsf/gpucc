@@ -140,6 +140,8 @@
     List<Func*> addressed;
     __device__ __noinline__ Name* address_name(Func* f) {
         use(f);
+        if (f->at.kernel && !device) return kernel_name(f);
+        if (device && !bad()) fail(writing ? writing->tok : f->tok, "a kernel cannot use the address of a function:", f->name);
         Name* own = link_name(f);
         if (f->address) return f->address;
         const bool shared = (f->tm || f->is_inline) && !(f->is_static && !f->cls) && !f->synth && f->body && !f->is_extern_c && !f->at.asm_label && !f->t->variadic && f->kind != F_CTOR && f->kind != F_DTOR &&
@@ -198,6 +200,14 @@
         parameter_names(t);
     }
     __device__ static bool hidden_scope(Scope* s) { for (; s; s = s->parent) if (s->anon || s->k == S_BLOCK) return true; return false; }
+    __device__ __noinline__ Name* asm_name(uint32_t tok) {   // the C library writes it as "" "name"
+        uint32_t len = 0, n = 0;
+        for (uint32_t i = tok; toks[i].k == T_STR; i++) len += toks[i].len;
+        char* s = make<char>(len + 1);   // the name keeps it
+        if (!s) return intern("");
+        for (; toks[tok].k == T_STR; tok++) for (uint32_t i = 1; i + 1 < toks[tok].len; i++) s[n++] = src[toks[tok].off + i];
+        return intern(s, n);
+    }
     __device__ __noinline__ Name* token_text(uint32_t tok) {   // of a string, without the quotes
         const Tok& t = toks[tok];
         return t.k == T_STR && t.len >= 2 ? intern(src + t.off + 1, t.len - 2) : intern("");
@@ -206,7 +216,7 @@
     __device__ static bool visible(Func* f) { return !f->is_inline && !f->tm && !(f->is_static && !f->cls) && (!f->synth || f->outside) && !f->scope->anon; }
     __device__ __noinline__ Name* link_name(Func* f) {
         if (f->link) return f->link;
-        if (f->at.asm_label) return f->link = token_text(f->at.asm_label);
+        if (f->at.asm_label) return f->link = asm_name(f->at.asm_label);
         const bool plain = f->is_extern_c || (f->kind == F_PLAIN && f->scope == global && is_word_(f->name, "main"));
         const bool own = f->body || f->synth;   // defined here
         if (!own || (visible(f) && !hidden_scope(f->scope))) return f->link = plain ? f->name : function_name(f, false);
@@ -225,7 +235,7 @@
     __device__ __noinline__ Name* link_name(Var* v) {
         if (v->link) return v->link;
         if (v->fn && !v->is_static) return v->link = numbered(v->name, v->id);
-        if (v->at.asm_label) return v->link = token_text(v->at.asm_label);
+        if (v->at.asm_label) return v->link = asm_name(v->at.asm_label);
         if (v->no_name) return v->link = numbered(v->name, v->id);
         if (v->fn) {   // static in a function
             if (!v->fn->is_inline && !v->fn->tm) return v->link = numbered(v->name, v->id);
@@ -265,8 +275,9 @@
         need_type(t->base, t->k == TY_ARRAY);
         for (uint32_t i = 0; t->k == TY_FUNC && i < t->nargs; i++) need_type(t->args[i], false);
         t = t->unq;
-        if (t->cname || t->base == nullptr) return;
-        t->cname = ++next_id;
+        if ((t->cname && t->era == era) || t->base == nullptr) return;
+        t->era = era;
+        if (!t->cname) t->cname = ++next_id;
         Buf* was = o;
         o = &text_types;
         w("typedef ");
@@ -288,12 +299,15 @@
     }
     __device__ __noinline__ void need_class(Class* c, bool whole) {
         if (c == va_class) return;
+        if (c->era != era) { c->era = era; c->emitted = 0; }
         if (!c->emitted) { c->emitted = 1; Buf* was = o; o = &text_types; tag(c); w(";\n"); o = was; }
         if (!whole || c->emitted == 2) return;
         complete(c);
         if (!c->complete) { if (!bad()) fail(c->tok, "this class is needed, but has no definition:", c->name); return; }
         c->emitted = 2;
         for (uint32_t i = 0; i < c->nfields; i++) need_type(c->fields[i]->t, true);
+        // An address space makes another type from the one behind the pointer, which has to be known then.
+        for (uint32_t i = 0; i < c->nfields; i++) if (device && c->fields[i]->argument) need_type(c->fields[i]->t->base, true);
         for (uint32_t i = 0; i < c->nfields; i++) if (tucked(c->fields[i]) == 1) need_part(c->fields[i]->t->cls);
         Buf* was = o;
         o = &text_types;
@@ -335,6 +349,7 @@
         o = was;
     }
     __device__ __noinline__ void field_c(Field* f, bool part) {
+        if (device && f->argument) w(f->argument == 1 ? "__attribute__((address_space(1))) " : "__attribute__((address_space(3))) ");
         if (part) { tag(f->t->cls); w("_part "); field_name(f); } else declare_c(f->t, nullptr, f, 0);
         if (f->is_bits) { wc(':'); wu(f->width); }
     }
@@ -417,7 +432,9 @@
     // ---- what the code uses
     Func *wanted_first, *wanted_last;
     __device__ __noinline__ void use(Func* f) {
+        if (f->era != era) { f->era = era; if (f->wanted || !f->emitted) f->proto = f->wanted = f->emitted = false; }   // not those of builtin()
         if (f->proto || bad()) return;
+        if (f->at.kernel && !device) { use_kernel(f); return; }
         f->proto = true;
         const bool own = f->body || f->synth;
         if (!own && (f->tm || f->cls) && !f->at.asm_label && (f->tm || of_template(f->scope))) { fail(f->tok, "this function is used, but has no definition:", f->name); return; }
@@ -425,7 +442,7 @@
             if (f->synth && !f->code) synthesize(f);
             else need_body(f);
             if (wanted_last) wanted_last->wnext = f; else wanted_first = f;
-            wanted_last = f;
+            wanted_last = f; f->wnext = nullptr;
             f->wanted = true;
         } else if (f->auto_ret) { fail(f->tok, "this function needs a definition first:", f->name); return; }
         Buf* was = o;
@@ -474,6 +491,7 @@
         wc(')');
     }
     __device__ __noinline__ void use(Var* v) {
+        if (v->era != era) { v->era = era; v->emitted = 0; }
         if (v->emitted || (v->fn && !v->is_static)) return;
         if (bad()) return;
         read_member_value(v);
@@ -482,6 +500,7 @@
         if (v->fn && v->is_static) return;   // written where it is declared
         need_type(v->t, v->defined || v->t->k != TY_CLASS);
         const bool own = v->defined || v->is_inline;
+        if (!own && device) { fail(v->tok, "a kernel can use only variables that are constant:", v->name); return; }
         Buf *was = o, *decls = temps_to;   // a function may be in the middle of its code
         List<Temp>* ends = pending;
         const bool eh = eh_on;
@@ -510,6 +529,7 @@
         const bool shared = (v->is_inline && !(v->is_static && !v->cls)) || (v->cls && of_template(v->scope)) || (v->fn && v->fn->is_inline);
         const bool internal = !shared && ((v->is_static && !v->cls) || hidden_scope(v->scope) || v->no_name);
         const bool dtor = !trivial_dtor(v->t);
+        if (device && !bad() && !constant_everywhere(v, constant && !dtor)) return;
         // so that functions can use it before
         o = &text_protos;
         w(internal ? "static " : "extern ");
@@ -544,6 +564,7 @@
         if (shared && !v->at.weak) w("__attribute__((weak)) ");
         attributes_c(v->at, false);
         if (v->is_tls) w("__thread ");
+        if (device) w("__attribute__((address_space(2))) ");
         Type* e = v->t;
         while (e->k == TY_ARRAY) e = e->base;
         if (constant && (e->cv & CV_CONST) && v->e && !has_mutable(e)) w("const ");
@@ -974,6 +995,7 @@
         const bool mem_ret = by_pointer(e->t);
         before_call(e);
         if (e->fn && e->arrow && !exact(e->a, e->fn)) {   // through the table
+            if (not_in_kernel(e->tok, "a virtual call")) return;
             need_class(e->fn->cls, true);
             const uint32_t id = new_temp(ptr(e->fn->cls->t));
             w("(_t"); wu(id); wc('='); val(e->a); w(",(("); method_pointer(e->fn); w(")(*(const void***)_t"); wu(id); w(")["); wu(e->fn->vslot); w("])(");
@@ -1163,6 +1185,7 @@
         Name* n = e->name;
         if (is_word_(n, "__builtin_alloca")) alloca_at = e->tok;
         if (is_word_(n, "__builtin_is_constant_evaluated")) { wc('0'); return; }
+        if (is_word_(n, "__builtin_gpucc_device")) { wc(device ? '1' : '0'); return; }
         wn(n); wc('(');
         if (is_word_(n, "__builtin_va_arg")) { lval(e->a); wc(','); need_type(e->t2, true); type(e->t2); wc(')'); return; }
         const bool va = n->len > 12 && differ(n->s, "__builtin_va", 12) == 0;
@@ -1170,6 +1193,7 @@
         wc(')');
     }
     __device__ __noinline__ void new_c(Expr* e) {
+        if (not_in_kernel(e->tok, "`new`")) return;
         need_type(e->t2, true);
         const uint32_t id = new_temp(e->t);
         w("({");
@@ -1232,6 +1256,7 @@
         w("):0))");
     }
     __device__ __noinline__ void delete_c(Expr* e) {
+        if (not_in_kernel(e->tok, "`delete`")) return;
         const uint32_t id = new_temp(e->a->t);
         w("({_t"); wu(id); wc('='); val(e->a); w(";if(_t"); wu(id); w("){");
         if (e->flag && !e->post && e->t2->cls->dtor && e->t2->cls->dtor->is_virtual && !e->t2->cls->is_final) {
@@ -1362,9 +1387,9 @@
     }
     __device__ __noinline__ void static_local(Var* v) {
         Func* f = v->fn;
-        if (f) { Var** l = make<Var*>(f->nstatics + 1); for (uint32_t i = 0; i < f->nstatics; i++) l[i] = f->statics[i]; l[f->nstatics++] = v; f->statics = l; }
+        if (f && !device) { Var** l = make<Var*>(f->nstatics + 1); for (uint32_t i = 0; i < f->nstatics; i++) l[i] = f->statics[i]; l[f->nstatics++] = v; f->statics = l; }
         if (v->ext) v->ext->fn = v->fn;
-        v->emitted = 1;
+        v->emitted = 1; v->era = era;
         Buf* was = o;
         define(v);
         o = was;
@@ -1404,7 +1429,7 @@
             case ST_TRY: try_c(s); return;
             case ST_VAR: var_c(s->var); return;
             case ST_BLOCK: block_c(s); return;
-            case ST_IF: w("if("); whole_value(s->e); wc(')'); body_c(s->a); if (s->b) { w("else "); body_c(s->b); } last_region = -1; return;
+            case ST_IF: if (one_side(s)) return; w("if("); whole_value(s->e); wc(')'); body_c(s->a); if (s->b) { w("else "); body_c(s->b); } last_region = -1; return;
             case ST_WHILE: case ST_FOR: case ST_DO: {
                 Loop l{};
                 l.base = live.n;
@@ -1513,6 +1538,7 @@
         w("return _t"); wu(id); w(";\n");
     }
     __device__ __noinline__ void asm_c(Stmt* s) {
+        if (not_in_kernel(s->tok, "assembly")) return;
         uint32_t v = 0;
         for (uint32_t q = s->tok; q <= s->tok2; q++) {
             const Tok& t = toks[q];
@@ -1594,7 +1620,7 @@
         return e;
     }
     __device__ __noinline__ Expr* bytes(Expr* to, Expr* from, Type* t, uint32_t tok) {
-        Expr* f = builtin(intern("__builtin_memcpy"), tok);
+        Expr* f = find(global, intern("__builtin_memcpy")) ? nullptr : builtin(intern("__builtin_memcpy"), tok);
         if (!f || f->k != E_OVERLOADS) { f = ex(E_OVERLOADS, basic[TY_VOID], 0, tok); f->d = find(global, intern("__builtin_memcpy")); f->name = intern("__builtin_memcpy"); }
         Expr* a[3] = { address(to), address(from), int_ex((int64_t)size_of(t), basic[TY_ULONG], tok) };
         return call_expr(f, a, 3, tok);
@@ -1735,7 +1761,7 @@
         Func** l = make<Func*>(n + 1);
         for (Func* f = all_functions; f; f = f->next) l[--n] = f;
         for (uint32_t i = 0; l[i] && !bad(); i++) if ((l[i]->body || l[i]->outside) && !dependent(l[i]) && ((visible(l[i]) && !hidden_scope(l[i]->scope)) || l[i]->at.used || l[i]->at.constructor)) use(l[i]);
-        while (wanted_first && !bad()) { Func* f = wanted_first; wanted_first = f->wnext; if (!wanted_first) wanted_last = nullptr; write_function(f); }
+        write_wanted();
         o = &text_code;
         for (uint32_t i = 0; i < addressed.n && !bad(); i++) {
             Func* f = addressed.p[i];
@@ -1750,6 +1776,7 @@
             w(");}\n");
         }
         if (bad()) return;
+        kernel_descriptions();
         Buf all{};
         o = &all;
         ws(text_types.p, (uint32_t)text_types.n);
@@ -1768,6 +1795,10 @@
         }
         wc('\n');
         res->out = (uint64_t)(all.p - mem); res->out_len = all.n;
+        write_kernels();
+    }
+    __device__ __noinline__ void write_wanted() {
+        while (wanted_first && !bad()) { Func* f = wanted_first; wanted_first = f->wnext; if (!wanted_first) wanted_last = nullptr; write_function(f); }
     }
     __device__ __noinline__ bool trivial_start(Var* v) {   // the value needs no code
         Buf b{};

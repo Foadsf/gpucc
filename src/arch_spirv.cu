@@ -39,6 +39,8 @@ __global__ void k_spirv_files(
     SpvCompiler c{};
     c.ts = &ts; c.env = &env; c.sc = sc; c.jobs = jobs; c.num_jobs = n; c.target = target;
     c.tu_start = d_tus[tu].tok_start;
+    c.sycl = (env.compile_flags & CF_SYCL) != 0;
+    if (c.sycl) c.wants_double = 1;
     c.cur = {&ts, d_tus[tu].tok_start, d_tus[tu].tok_start + d_tus[tu].tok_count, &sc->dscr};
     // 1.0 is a float in a file that has no double, for devices without them. The types of the built-in header do not count.
     bool own = false;
@@ -53,7 +55,7 @@ __global__ void k_spirv_files(
     SpvBuf* const bufs[] = {&c.names, &c.decos, &c.types, &c.funcs, &c.body, &c.vars, &c.entries, &c.modes};
     const uint32_t caps[] = {m.names, m.decos, m.types, m.funcs, m.body, m.vars, m.entries, m.modes};
     for (int i = 0; i < 8; i++) { *bufs[i] = {w, 0, caps[i]}; w += caps[i]; }
-    const uint32_t words = c.run(w, m.out);
+    const uint32_t words = c.sycl ? c.run_sycl(w, m.out) : c.run(w, m.out);
     if (!c.error) { d_size[tu] = words; return; }
     if (n == 0) return;
     FuncJob& j = jobs[c.job_now < n ? c.job_now : 0];

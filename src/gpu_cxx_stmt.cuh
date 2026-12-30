@@ -250,6 +250,7 @@
     // The type for `auto` from the value; t is the declared type around it
     __device__ __noinline__ Type* auto_type(Type* t, Expr* e) {
         if (!bare_auto(t)) return t;
+        if (t->k == TY_AUTO && t->tm) return class_for(t, &e, 1, e->tok);
         if (e->k == E_LIST) { if (e->n == 1 && t->k == TY_AUTO) return auto_type(t, e->list[0]); fail(e->tok, "'auto' needs one value"); return t; }
         if (e->k == E_OVERLOADS) { e = rv(e); if (bad()) return t; }
         if (t == t_auto_as_is) return decltype_of(e);
@@ -450,7 +451,8 @@
             if (k == P_ASSIGN) p++;
             e = kind() == P_LBC ? list() : assignment();
             if (bad()) return;
-            if (bare_auto(t)) { t = auto_type(t, e); if (e->k == E_LIST && e->n == 1) e = e->list[0]; }
+            if (t->k == TY_AUTO && t->tm) t = e->k == E_LIST ? class_for(t, e->list, e->n, tok) : class_for(t, &e, 1, tok);
+            else if (bare_auto(t)) { t = auto_type(t, e); if (e->k == E_LIST && e->n == 1) e = e->list[0]; }
             if (bad()) return;
             if (t->k == TY_ARRAY && e->k == E_STR && size_of(t->base) == size_of(e->t->base)) e = string_array(e, t);
             else if (t->k == TY_ARRAY && e->k != E_LIST && !(e->t->k == TY_ARRAY && !e->vc)) { fail(e->tok, "an array needs a list of values"); return; }
@@ -459,12 +461,14 @@
             List<Expr*> l{};
             argument_list(l);
             if (bad()) return;
-            if (bare_auto(t)) { if (l.n != 1) { fail(tok, "'auto' needs one value"); return; } t = auto_type(t, l.p[0]); }
+            if (t->k == TY_AUTO && t->tm) t = class_for(t, l.p, l.n, tok);
+            else if (bare_auto(t)) { if (l.n != 1) { fail(tok, "'auto' needs one value"); return; } t = auto_type(t, l.p[0]); }
             if (bad()) return;
             if (t->k == TY_CLASS) e = make_object(t, l.p, l.n, tok);
             else if (l.n != 1) { fail(tok, "expected one value"); return; }
             else { const bool was = explicit_ok; explicit_ok = true; e = convert(l.p[0], t); explicit_ok = was; }
         } else {
+            if (t->k == TY_AUTO && t->tm) { t = class_for(t, nullptr, 0, tok); if (bad()) return; }
             if (bare_auto(t)) { fail(tok, "'auto' needs an initial value:", v->name); return; }
             if (is_ref(t)) { fail(tok, "this reference needs an initial value:", v->name); return; }
             Type* el = t;
@@ -612,6 +616,12 @@
         if (kind() == P_LPAR) { p++; parameters(d); }
         else d.t = func_type(t_auto, nullptr, 0, false);
         if (!bad() && d.t) d.t = func_type(d.t->base, d.t->args, d.t->nargs, d.t->variadic, !d.is_mutable);
+    }
+    __device__ __noinline__ void guide_head(Declr& d) {   // C(parameters) -> C<...>, or a constructor of a class template
+        d.named = true; d.q.name = toks[p].name; d.q.kind = F_PLAIN; d.q.tok = p;
+        d.t = basic[TY_VOID]; d.is_fn = true; d.has_params = true;
+        p += 2;
+        parameters(d);
     }
     __device__ __noinline__ Expr* lambda() {
         const uint32_t tok = p, end = match[p];

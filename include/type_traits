@@ -92,6 +92,24 @@ template <class T> struct decay {
     typedef typename conditional<is_array<__u>::value, typename remove_extent<__u>::type*, typename remove_cv<__u>::type>::type type;
 };
 
+template <class T> struct make_unsigned;
+template <class T> struct make_signed;
+#define _GPUCC_SIGNS(S, U) \
+    template <> struct make_unsigned<S> { using type = U; }; template <> struct make_unsigned<U> { using type = U; }; \
+    template <> struct make_signed<S> { using type = S; }; template <> struct make_signed<U> { using type = S; };
+_GPUCC_SIGNS(signed char, unsigned char) _GPUCC_SIGNS(short, unsigned short) _GPUCC_SIGNS(int, unsigned) _GPUCC_SIGNS(long, unsigned long) _GPUCC_SIGNS(long long, unsigned long long)
+#undef _GPUCC_SIGNS
+template <> struct make_unsigned<char> { using type = unsigned char; };
+template <> struct make_signed<char> { using type = signed char; };
+template <class T> using make_unsigned_t = typename make_unsigned<T>::type;
+template <class T> using make_signed_t = typename make_signed<T>::type;
+template <class T> T&& declval() noexcept;
+template <class F, class... A> struct __invocable {
+    template <class G, class = decltype(declval<G>()(declval<A>()...))> static char test(int);
+    template <class G> static int test(...);
+    static constexpr bool value = sizeof(test<F>(0)) == 1;
+};
+template <class F, class... A> struct is_invocable : integral_constant<bool, __invocable<F, A...>::value> {};
 template <bool B, class T = void> using enable_if_t = typename enable_if<B, T>::type;
 template <bool B, class T, class F> using conditional_t = typename conditional<B, T, F>::type;
 template <class T> using remove_const_t = typename remove_const<T>::type;
@@ -112,6 +130,7 @@ template <class T> inline constexpr bool is_polymorphic_v = is_polymorphic<T>::v
 template <class T> inline constexpr bool is_abstract_v = is_abstract<T>::value;
 template <class T> inline constexpr bool is_final_v = is_final<T>::value;
 template <class T> inline constexpr bool has_virtual_destructor_v = has_virtual_destructor<T>::value;
+template <class F, class... A> inline constexpr bool is_invocable_v = is_invocable<F, A...>::value;
 template <class T> inline constexpr bool is_trivially_copyable_v = is_trivially_copyable<T>::value;
 }
 

@@ -7,6 +7,8 @@
 extern const void* const gpucc_frontend_templates[] = {(const void*)k_idx_fused_emit<uint32_t>, (const void*)k_idx_fused_emit<uint64_t>, (const void*)k_link_matched_braces<uint32_t>, (const void*)k_link_matched_braces<uint64_t>};
 #else
 #include "host_omp.hpp"
+#include "host_diag.hpp"
+#include <algorithm>
 
 // Replaces the preprocessed text of files with OpenMP directives by plain C.
 static void lower_openmp(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus) {
@@ -57,6 +59,50 @@ void gpu_run_frontend(
     run_gpu_structural_indexer(ts, d_tus, num_tus, prof.gpu_struct_idx_ms);
     prof.total_tokens = ts.total_tokens;
     if (tr) { fprintf(stderr, "[TRACE] Idx done (%.2fms)\n", prof.gpu_struct_idx_ms); fflush(stderr); }
+}
+
+void gpu_run_kernels(const std::vector<std::string>& text, uint32_t compile_flags, std::vector<std::vector<uint8_t>>& modules)
+{
+    static TokenStreamSoA ts{};
+    std::vector<std::string> names = host_diag::files();
+    std::vector<std::vector<uint8_t>> made;
+    constexpr size_t BATCH = 16;   // each kernel has tables of its own
+    for (size_t first = 0; first < text.size(); first += BATCH) {
+        const uint32_t n = (uint32_t)std::min(BATCH, text.size() - first);
+        host_diag::files().assign(names.begin() + first, names.begin() + first + n);
+        std::vector<TuDesc> tus(n);
+        std::string all;
+        for (uint32_t i = 0; i < n; i++) {
+            memset(&tus[i], 0, sizeof(TuDesc));
+            tus[i].tu_id = i;
+            tus[i].pp_off = (uint32_t)all.size();
+            all += text[first + i];
+            all += '\n';
+            all += '\0';
+            tus[i].pp_len = (uint32_t)(all.size() - tus[i].pp_off);
+        }
+        if (all.size() + 64 > ts.src_cap) {
+            if (ts.d_src) cudaFree(ts.d_src);
+            ts.src_cap = (uint32_t)(all.size() + all.size() / 8 + 65536);
+            CUDA_CHECK(cudaMalloc(&ts.d_src, ts.src_cap));
+        }
+        ts.src_size = (uint32_t)all.size();
+        CUDA_CHECK(cudaMemcpy(ts.d_src, all.data(), all.size(), cudaMemcpyHostToDevice));
+        TuDesc* d_tus = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_tus, sizeof(TuDesc) * n));
+        CUDA_CHECK(cudaMemcpy(d_tus, tus.data(), sizeof(TuDesc) * n, cudaMemcpyHostToDevice));
+        double t1 = 0, t2 = 0;
+        CompileProfile prof{};
+        CompiledObjResult out;
+        run_gpu_data_parallel_lexer(ts, d_tus, n, t1, t2);
+        run_gpu_structural_indexer(ts, d_tus, n, t1);
+        gpu_run_backend_spirv(ts, d_tus, n, prof, out, (compile_flags & ~CF_CXX) | CF_SYCL, 0);
+        cudaFree(d_tus);
+        if (host_diag::count() != 0 || out.tu_off.size() != n) break;
+        for (uint32_t i = 0; i < n; i++) made.emplace_back(out.elf_buf.begin() + out.tu_off[i], out.elf_buf.begin() + out.tu_off[i] + out.tu_size[i]);
+    }
+    host_diag::files() = names;
+    if (made.size() == text.size()) modules = std::move(made);
 }
 
 void gpu_run_frontend_pchs(

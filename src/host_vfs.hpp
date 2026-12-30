@@ -1821,6 +1821,7 @@ struct HostVfsBuilder {
             "#define __SIZEOF_PTRDIFF_T__ 8\n"
             "#define __SIZEOF_WCHAR_T__ 4\n"
             "#define __CHAR_BIT__ 8\n"
+            "#define __USER_LABEL_PREFIX__\n"
             "#define __SCHAR_MAX__ 127\n"
             "#define __SHRT_MAX__ 32767\n"
             "#define __INT_MAX__ 2147483647\n"

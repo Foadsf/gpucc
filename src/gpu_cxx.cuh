@@ -8,6 +8,7 @@
 //   gpu_cxx_stmt.cuh    statements and lambdas
 //   gpu_cxx_eval.cuh    constant expressions: runs constexpr functions
 //   gpu_cxx_emit.cuh    names of the ABI, and the C text
+//   gpu_cxx_kernel.cuh  SYCL: a C text of its own for each kernel
 //
 // Templates are kept as tokens and parsed again for each set of arguments. Function bodies become trees when they are
 // needed, and only functions that something uses are written.
@@ -83,6 +84,7 @@ struct Type {
     Type*     unq;              // without const and volatile
     Type*     hnext;
     uint32_t  cname;            // emit: number of the typedef in C, 0 if none yet
+    uint32_t  era;              // the text that has the typedef, see write_kernels
 };
 
 enum DeclKind : uint8_t { D_NS, D_TYPE, D_VAR, D_FUNC, D_TEMPLATE, D_CONST, D_FIELD, D_PACK, D_VARPACK };
@@ -122,6 +124,8 @@ struct Attrs {
     uint32_t align;
     bool     no_unique, packed, noinline_, always_inline, weak, used, noreturn, constructor, unused;
     uint32_t section, alias, visibility, asm_label;   // tokens of the strings, 0 if there is none
+    bool     kernel;            // gpucc_kernel, see gpu_cxx_kernel.cuh
+    uint8_t  argument;          // gpucc_argument(1 or 2)
 };
 struct Field {
     Name*    name;
@@ -131,6 +135,7 @@ struct Field {
     uint32_t index, align, cell;
     bool     is_base, is_bits, anon, is_mutable, is_public;   // is_public: for bases
     bool     shares;            // others may use the end of it: a base, or [[no_unique_address]]
+    uint8_t  argument;          // of a kernel: 1 a pointer to global memory, 2 to local memory
     Class*   cls;
 };
 template <class T> struct List {   // grows in the arena
@@ -144,6 +149,7 @@ enum { VE_NUMBER, VE_TYPE, VE_FUNC };
 struct VEntry { uint8_t k, part; int64_t v; Func* fn; int64_t adjust, result; };
 struct VPoint { uint64_t off, index; };                         // where a pointer to the table is in the object, and to which entry
 struct Class {
+    uint32_t era;               // the text that `emitted` is about
     Name*     name;
     Type*     t;
     Scope*    scope;            // of the members
@@ -212,6 +218,7 @@ struct Var {
     uint8_t  constant;          // 0 not known yet, 1 yes, 2 no
     Var*     ext;               // the object behind a reference that was bound to a value
     Name*    link;
+    uint32_t era;
 };
 enum FnKind : uint8_t { F_PLAIN, F_CTOR, F_DTOR, F_CONV, F_OP };
 enum Synth : uint8_t { SY_NONE, SY_DEFAULT, SY_COPY, SY_MOVE, SY_ASSIGN, SY_MOVE_ASSIGN, SY_DTOR, SY_INVOKER };
@@ -249,6 +256,8 @@ struct Func {
     uint8_t  throws_known;      // see nothrow() in gpu_cxx_throw.cuh
     uint32_t try_at;            // `try` in front of the body
     Stmt*    whole;             // then: the body and its handlers
+    uint32_t era;               // `wanted`, `emitted` and `proto` are about this text
+    uint32_t kernel;            // its number, from 1
 };
 struct TParam {
     Name*    name;
@@ -271,6 +280,9 @@ struct Template {
     Inst*    inst;
     Func*    pat;               // function: its declaration with the parameters standing for themselves
     Class*   generic_of;        // operator() of a generic lambda
+    Decl*    guides;            // class: how its arguments follow from those of a constructor
+    Template* builds;           // function: a constructor of this class template, read for that
+    bool     looked;            // its constructors were
     bool     is_friend;
     bool     stands_in;         // for parameter `at` of a template, which is a template itself, while the pattern is read
     uint32_t at;
@@ -320,12 +332,15 @@ struct Buf {
     uint64_t n, cap;
 };
 
+struct KernelText { uint64_t out, out_len, at; };   // at: where the kernel is in the text   // the C text of one kernel
 struct Result {
     uint32_t error;             // 0 fine, 1 wrong or not supported, 2 out of memory
     uint32_t at;                // position in the preprocessed text
     uint32_t note_at;
     char     msg[300];
     uint64_t out, out_len;      // the C text, from the start of the memory
+    uint64_t kernels;           // there: KernelText[num_kernels]
+    uint32_t num_kernels;
 };
 
 struct Compiler {
@@ -780,6 +795,7 @@ struct Compiler {
 #include "gpu_cxx_emit.cuh"
 #include "gpu_cxx_virtual.cuh"
 #include "gpu_cxx_throw.cuh"
+#include "gpu_cxx_kernel.cuh"
 
     __device__ __noinline__ void run(const char* text, uint32_t len, char* memory, uint64_t memory_cap, bool without_exceptions, Result* r) {
         no_exceptions = without_exceptions; open_region = last_region = -1;

@@ -5,6 +5,7 @@ bin=$1 need=$2 failed=0
 out=$(mktemp -d) || exit 1
 trap 'rm -rf "$out"' EXIT
 export EGL_PLATFORM="${EGL_PLATFORM:-surfaceless}"
+own_rusticl=$RUSTICL_ENABLE
 export RUSTICL_ENABLE="${RUSTICL_ENABLE:-llvmpipe}"  # OpenCL of Mesa on the processor, which is off otherwise
 
 missing() { echo "$1: $2"; if [ "$need" ]; then failed=1; fi; }
@@ -41,4 +42,23 @@ if has kernels CL/cl.h && has kernels vulkan/vulkan.h && has kernels EGL/egl.h &
     run "$f.cl" "$out/kernels" tests/hpc/$f.cl "$out/$f"
   done
 fi
+# SYCL: one program with the kernels inside. The driver for llvmpipe crashes in some loops that read global memory and in sin(),
+# with kernels of its own compiler too, so it gets only the programs without them.
+on_device() { # on_device DEVICE NAME
+  rusticl=$RUSTICL_ENABLE; [ $1 = gpu ] && rusticl=$own_rusticl   # the GPU as this computer is set up
+  if [ "$rusticl" ]; then GPUCC_SYCL=$1 RUSTICL_ENABLE=$rusticl "$out/sycl-$2"; else (unset RUSTICL_ENABLE; GPUCC_SYCL=$1 "$out/sycl-$2"); fi > "$out/sycl.txt" 2>&1; r=$?
+  if grep -q 'no such device takes SPIR-V' "$out/sycl.txt"; then echo "sycl $2: no $1 with SPIR-V here, left out"; return; fi
+  echo "sycl on $1: $(tail -n 1 "$out/sycl.txt")"
+  [ $r = 0 ] || { echo "sycl $2: failed on $1 ($r)"; failed=1; }
+}
+for f in buffers groups pointers usm; do
+  mkdir -p "$out/$f"
+  GPUCC_SAVE_SPIRV="$out/$f" "$bin" -fsycl "tests/sycl/$f.cpp" -o "$out/sycl-$f" || { echo "sycl $f: does not compile"; failed=1; continue; }
+  if [ -n "$(command -v spirv-val)" ]; then
+    for m in "$out/$f"/*.spv; do spirv-val --target-env opencl2.1 "$m" || { echo "sycl $f: ${m##*/} is not valid"; failed=1; }; done
+  fi
+  on_device host $f
+  on_device gpu $f
+  case $f in buffers | pointers) on_device llvmpipe $f ;; esac
+done
 exit $failed

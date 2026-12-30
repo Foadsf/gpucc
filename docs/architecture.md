@@ -91,7 +91,7 @@ src/
 ├── gpu_x86_enc.cuh         # x86-64 / SSE2 / kernel-model machine-code encoder
 ├── gpu_elf.cuh             # Parallel GPU ELF64 .o emitter
 ├── arch_cxx.cu             # C++ to C, with gpu_cxx.cuh and gpu_cxx_{decl,expr,stmt,eval,emit}.cuh; host_cxx.hpp starts it
-├── arch_spirv.cu           # OpenCL C to SPIR-V, with gpu_spirv.cuh and gpu_spirv_builtins.cuh
+├── arch_spirv.cu           # OpenCL C to SPIR-V, with gpu_spirv.cuh, gpu_spirv_builtins.cuh and gpu_spirv_sycl.cuh
 ├── arch_d.cu               # Default Architecture D backend
 ├── arch_abc.cu             # Experimental Architectures A, B, and C backends
 ├── host_mini_x86_asm.hpp   # In-process AT&T x86-64 assembler for inline-asm slices

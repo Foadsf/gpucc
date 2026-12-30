@@ -1501,7 +1501,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         args.push_back(exe_out);
         if (!opt.sysroot.empty()) args.push_back("--sysroot=" + opt.sysroot);
         for (const auto& lf : opt.link_flags) args.push_back(lf);
-        if (any_cxx) for (const char* l : {"-lstdc++", "-lm"}) args.push_back(l);
+        if (any_cxx) for (const char* l : {"-lstdc++", "-lm", "-ldl"}) args.push_back(l);
         rc = host_os::run_first(host_os::linkers(), args);
         if (rc < 0) {
             fprintf(stderr, "gpucc: no C compiler for x86-64 Linux found to link with; use -c, or name one in GPUCC_CC\n");

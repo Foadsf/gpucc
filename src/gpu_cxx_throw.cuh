@@ -203,6 +203,7 @@
         return bad() ? error(tok) : e;
     }
     __device__ __noinline__ void throw_c(Expr* e) {
+        if (not_in_kernel(e->tok, "`throw`: there are no exceptions on a device")) return;
         if (!e->a) { runtime("__cxa_rethrow", "__attribute__((noreturn)) void ", "(void)"); w("__cxa_rethrow()"); return; }
         Type* t = e->a->t->unq;
         runtime("__cxa_allocate_exception", "void* ", "(unsigned long)");

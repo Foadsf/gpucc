@@ -3,12 +3,17 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 
 **New since 0.2.0**
 
+* **SYCL, first stage:** a C++ file with `<sycl/sycl.hpp>` becomes one program with its kernels as SPIR-V inside. It uses
+  the OpenCL of the computer, or runs the kernels on the processor. No SYCL library is needed.
 * C++, first stage: the part of C++17 that gpucc's own kernels use. Objects link with those of g++ and clang++. No
-  standard containers yet.
+  `<iostream>` yet; `<vector>` and `<string>` are small ones of gpucc's own.
 * C++: virtual functions, `dynamic_cast` and `typeid`, with the tables and thunks of the Itanium ABI. Classes can be
   shared with g++ and clang++ in both directions. Virtual base classes are refused.
 * C++: exceptions, which can cross code of g++, clang++ and gpucc in both directions, `std::nothrow`, `<stdexcept>` and
   `std::exception_ptr`. `-fexceptions` makes C functions that exceptions can pass.
+* C++: the arguments of a class template can follow from the values, as in `Box b{1}`, with deduction guides.
+* Fixed: C++ files that copy two classes with arrays were refused, and so were C library functions with another name in
+  the library, such as `sscanf`, when linking.
 * Fixed: a `switch` on a constant lost what follows a case that ends with `if (x) break;`, and refused labels and
   declarations in its body. `case -1` in a `switch` on an `unsigned` never matched.
 * Fixed: an assignment in the branch of a constant condition that is not taken, as in `1 ? a : (b = 5)`, counted for the
@@ -16,6 +21,9 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 * Fixed: functions with more than 128 addresses of variables could stop the compiler with an internal error.
 * Fixed: static initial values such as `&a[3] - a` or `(size_t)&((struct s *)0)->m / 4` were wrong.
 * Fixed: assigning a class whose base has tail padding could run a destructor once too often.
+* Fixed in OpenCL kernels: `if (p)` and `p == 0` were wrong for the first variable in private or local memory, on drivers
+  whose null pointer there is not 0 (Intel's).
+* Fixed: the SPIR-V of a kernel had other numbers when another C++ compiler had built gpucc.
 * gpucc compiles all of its own kernels: `make -f portable/Makefile self`.
 
 **Wrong code of 0.2.0 fixed**
@@ -79,6 +87,6 @@ chmod +x gpucc-linux-x86_64
 * gpucc does not optimize much, hardly checks types, and calculates `long double` as `double`. `-E`, `-S` and `-M` are
   not supported.
 * OpenMP: no user-defined reductions, no `task_reduction`, no `ordered` with `depend`. gpucc says so when it meets them.
-* SYCL needs more C++ than gpucc knows. The CUDA build needs `nvcc` and is not included.
+* SYCL: no reductions, group algorithms, `vec` or sub-groups yet. The CUDA build needs `nvcc` and is not included.
 
 More in [portable/README.md](https://github.com/Foadsf/gpucc/blob/portable/portable/README.md).
