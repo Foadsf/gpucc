@@ -6,15 +6,16 @@ bin=$1
 out=${2:-smoke-out}
 case $bin in */*) ;; *) bin=./$bin ;; esac
 mkdir -p "$out"
+failed() { echo "$1: exit code $2"; exit 1; }
 "$bin" --version
 
 # With one worker the output is reproducible. The headers are the ones inside the executable.
 for f in portable/tools/chevron.c tests/portable/*.c tests/cxx/*.cpp tests/cxx/abi/*.cpp; do
   case $f in *.cpp) o=$out/$(basename "$f" .cpp).cxx.obj ;; *) o=$out/$(basename "$f" .c).o ;; esac   # .obj: not linked by compare.sh
-  GPURT_WORKERS=1 "$bin" -c -nostdinc "-I<gpucc>/libc" "$f" -o "$o"
-  "$bin" -c -nostdinc "-I<gpucc>/libc" "$f" -o "$out/parallel.tmp"   # all processors
+  GPURT_WORKERS=1 "$bin" -c -nostdinc "-I<gpucc>/libc" "$f" -o "$o" || failed "$f with one worker" $?
+  "$bin" -c -nostdinc "-I<gpucc>/libc" "$f" -o "$out/parallel.tmp" || failed "$f with all processors" $?
 done
-GPURT_WORKERS=1 "$bin" -c -fopenmp -nostdinc "-I<gpucc>/libc" tests/openmp.c -o "$out/openmp.obj"  # needs libgomp, so not run here
+GPURT_WORKERS=1 "$bin" -c -fopenmp -nostdinc "-I<gpucc>/libc" tests/openmp.c -o "$out/openmp.obj" || failed tests/openmp.c $?  # needs libgomp, so not run here
 rm -f "$out/parallel.tmp"
 
 # Wrong programs are refused, with the place, and leave no object file.
