@@ -31,6 +31,22 @@
 //   - Fast paths: CHK_TMPL_BLOB, CHK_RAW_COPY_SAFE, VMD_EMPTY, VMD_SIMPLE_LIT
 //   - Single-pass staging buffer with exact rare-overflow retry + uint4 gather
 
+// Which lanes of the whole warp have the same value? Cards before Volta (sm_70) have no instruction for it.
+static __device__ __forceinline__ uint32_t warp_match_any(uint32_t value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    uint32_t same = 0u;
+    for (uint32_t left = 0xFFFFFFFFu; left != 0u;) {
+        const bool equal = __shfl_sync(0xFFFFFFFFu, value, __ffs(left) - 1) == value;
+        const uint32_t lanes = __ballot_sync(0xFFFFFFFFu, equal);
+        if (equal) same = lanes;
+        left &= ~lanes;
+    }
+    return same;
+#else
+    return __match_any_sync(0xFFFFFFFFu, value);
+#endif
+}
+
 static constexpr uint32_t PP_MAX_PARAMS     = 64;
 static constexpr uint32_t PP_MAX_HIDESET    = 16;
 static constexpr uint32_t PP_MAX_INC_DEPTH  = 32;
@@ -284,6 +300,10 @@ struct PpDepLog {
 __device__ __forceinline__ uint32_t ld_acquire_u32(const uint32_t* p) {
 #if defined(GPUCC_PORTABLE)
     return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    const uint32_t v = *(const volatile uint32_t*)p;
+    __threadfence();
+    return v;
 #else
     uint32_t v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
@@ -294,6 +314,9 @@ __device__ __forceinline__ uint32_t ld_acquire_u32(const uint32_t* p) {
 __device__ __forceinline__ void st_release_u32(uint32_t* p, uint32_t v) {
 #if defined(GPUCC_PORTABLE)
     __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    __threadfence();
+    *(volatile uint32_t*)p = v;
 #else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v));
 #endif
@@ -5717,7 +5740,7 @@ __global__ void k_vfs_dir_count(
     uint8_t* __restrict__ chunk_st_out,
     uint32_t num_chunks)
 {
-    __shared__ uint32_t s_buf[4096]; // 16 KB = 64 * 256 bytes
+    alignas(16) __shared__ uint32_t s_buf[4096]; // 16 KB = 64 * 256 bytes
     uint32_t block_byte0 = (blockIdx.x * 64u) * VFS_DFA_CHUNK;
     uint32_t rem = (block_byte0 < n) ? (n - block_byte0) : 0u;
     if (rem > 16384u) rem = 16384u;
@@ -9059,7 +9082,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         }
                     }
                     uint32_t bkey   = active ? b : (0x80000000u | lane);
-                    uint32_t same_b = __match_any_sync(0xFFFFFFFFu, bkey);
+                    uint32_t same_b = warp_match_any(bkey);
                     uint32_t lt_m   = (1u << lane) - 1u;
                     bool dup_b      = active && ((same_b & lt_m) != 0u);
                     uint32_t bad_m  = __ballot_sync(0xFFFFFFFFu, (!active) || bad_def || dup_b);
@@ -9163,7 +9186,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         }
                         // Intra-batch hash-bucket collision check via Ampere __match_any_sync!
                         uint32_t bkey   = is_def ? b : (0x80000000u | lane);
-                        uint32_t same_b = __match_any_sync(0xFFFFFFFFu, bkey);
+                        uint32_t same_b = warp_match_any(bkey);
                         uint32_t lt_m   = (1u << lane) - 1u;
                         bool dup_b      = is_def && ((same_b & lt_m) != 0u);
                         uint32_t bad_m  = __ballot_sync(0xFFFFFFFFu, (lane >= run) || bad_def || dup_b);

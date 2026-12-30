@@ -4,10 +4,12 @@
     // a reference type is the address, and E_DEREF of it is the object.
 
     int depth;
+    uintptr_t stack_floor;   // the stack must not grow below this address (0: unknown)
     struct Deeper {   // against running out of stack
         Compiler* c;
         __device__ Deeper(Compiler* cc) : c(cc) {
-            if (++c->depth <= 5000) return;
+            const char here = 0;
+            if (++c->depth <= 5000 && (uintptr_t)&here >= c->stack_floor) return;
             c->trial = 0;   // an error also where the program may try something
             c->fail("this is nested too deeply");
         }

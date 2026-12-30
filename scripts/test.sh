@@ -1,5 +1,6 @@
 #!/bin/sh
 # All tests that need a Linux machine with a C compiler and its libraries:  sh scripts/test.sh GPUCC [OUTPUT_DIR]
+# ARCHS="A D" runs only some code generators, DEPTH=200 nests C++ templates less deeply, for cards with a small stack.
 # CC links with gpucc's objects, so both must agree on calls, thread-local variables and OpenMP.
 gpucc=$1
 out=${2:-test-out}
@@ -29,7 +30,7 @@ tls() {
 }
 # C++: programs that test themselves, and one in halves by gpucc and by CXX, both ways
 cxx() {
-  for f in tests/cxx/*.cpp; do n=$(basename "$f" .cpp); program "cxx-$n$1" "--arch=$1" "$f" || return 1; done
+  for f in tests/cxx/*.cpp; do n=$(basename "$f" .cpp); program "cxx-$n$1" "--arch=$1" "-DDEPTH=${DEPTH:-1024}" "$f" || return 1; done
   for f in defs uses; do
     "$gpucc" "--arch=$1" -c tests/cxx/abi/$f.cpp -o "$out/abi$1$f.1.o" && "$cxx" -std=c++17 -w -c tests/cxx/abi/$f.cpp -o "$out/abi$1$f.2.o" || return 1
   done
@@ -75,7 +76,7 @@ check asm program asm tests/asm_torture.c &
 check asm_file_scope program asm_file_scope tests/asm_file_scope.c &
 check refused_kernels refused_kernels &
 wait
-for a in A B C D; do
+for a in ${ARCHS:-A B C D}; do
   asm=-DNO_ASM; [ $a = D ] && asm=
   check "known-$a" program "known-$a" --arch=$a $asm tests/portable/known.c &
   check "syntax-$a" program "syntax-$a" --arch=$a tests/portable/syntax.c &

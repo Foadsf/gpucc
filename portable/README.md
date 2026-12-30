@@ -53,7 +53,7 @@ run `make spirv` and copy `build-portable/lexer.spv` there. `CPU=-march=native` 
 | MPI | the whole compiler, files spread over ranks | works; needs a common file system |
 | OpenCL with SPIR-V | 4 of 5 lexer kernels, **used by the compiler** | same object files as with the CPU backend on Intel HD 4400 and Mesa llvmpipe |
 | SYCL compiler (AdaptiveCpp PCUDA) | the same 4 kernels | same results on its CPU device and, through PTX, on a GeForce GT 735M; not on Intel |
-| CUDA (`nvcc`) | the whole compiler | compiles with nvcc 11.8 for `sm_80`; not linked or run, for lack of such a GPU |
+| CUDA (`nvcc`) | the whole compiler | runs on a GeForce GT 735M (`sm_35`, 2 GB), see [Old NVIDIA cards](#old-nvidia-cards); compiles for `sm_80`, not run there |
 | Vulkan, OpenGL | nothing of the compiler itself | see below; gpucc generates code for them, though |
 
 SQLite 3.50.4, one file of 262,916 lines, on an i7-4500U laptop from 2013 (2 cores, 4 threads): gpucc
@@ -233,7 +233,7 @@ wrong.c:4: error: in function 'main': undeclared identifier 'missing'
 ```
 
 This covers undeclared names, missing semicolons, members, labels and headers, `#error`, braces, nesting that is
-too deep, and every table that is full. The tables are much larger than in the CUDA build. Still open:
+too deep, and every table that is full. Most tables are much larger than in the CUDA build. Still open:
 
 * Not every error is found. gpucc checks the syntax of the whole file, but hardly checks types, so use another compiler
   to check a program.
@@ -272,6 +272,23 @@ meet at different operations, the program stops and names the kernel.
 
 Settings: `GPURT_WORKERS=n` sets the number of threads, `GPURT_TRACE=1` prints the time of each kernel.
 
+## Old NVIDIA cards
+
+`make GPU_ARCH=sm_35` builds gpucc for a Kepler card. It is tested on a GeForce GT 735M with 2 GB. CUDA 11.8 is the last
+version that knows these cards; it needs g++ 11 or older and, for the check below, the package `cuda-nvdisasm-11-8`. The
+Makefile takes the same way for `sm_5x` and `sm_6x`, which nobody has tested yet.
+
+* **ptxas 11.8 generates wrong code for `sm_35`** unless all optimization is off. In a function that calls itself, one
+  thread does an `atomicAdd` for its whole warp and the others do not wait for the result (`tests/kepler.cu` shows it on
+  the card). In some loops, threads that diverged meet again at the wrong place. gpucc's source avoids both, and
+  `scripts/kepler.py` searches the machine code for them. The build stops if it finds one.
+* C++ templates nest up to about 200 levels, because a thread has 511 KB of stack at most: `DEPTH=200 sh scripts/test.sh
+  build/gpucc` runs the tests like that. Deeper code gets an error message.
+* With less than 4 GB, only one gpucc uses the card at a time. With `make -j` the others wait.
+* Kernels that gpucc makes for OpenCL and Vulkan compute the right results on this card. **NVIDIA's OpenGL driver 470 does
+  not translate all SPIR-V correctly**: all kernels in `tests/hpc` are right there, but of 40 large random ones 9 were
+  wrong, and it takes 16 different buffers in a file at most. Use Vulkan on such a card.
+
 ## What limits the GPU backends
 
 * **Recursion.** SPIR-V forbids it, for OpenCL and for Vulkan. A kernel that reaches a recursive function
@@ -291,6 +308,6 @@ own kernels.
 
 The other half of gpucc, which reads files, starts the kernels and calls the linker, uses the C++ standard library and is
 still compiled by the system's C++ compiler. gpucc needs much more of the library for
-that. The compiler that gpucc builds is about 3.4 times slower than the one by `g++ -O1`, because gpucc hardly optimizes.
+that; [docs/self-hosting.md](../docs/self-hosting.md) has the steps to a gpucc that needs no other compiler at all. The compiler that gpucc builds is about 3.4 times slower than the one by `g++ -O1`, because gpucc hardly optimizes.
 
 `make selfhost` checks the C part: `chevron.c`, `gpucc_client.c` and `gpucc_mpi.c`.

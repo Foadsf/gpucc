@@ -17,6 +17,7 @@
 #endif
 #if defined(__linux__)
 #include <sys/syscall.h>
+#include <sys/file.h>
 #endif
 
 #ifndef GPUCC_VERSION
@@ -40,6 +41,21 @@ static std::string resolve_builtin_inc() {
         }
     }
     return "include";
+}
+
+// A card with little memory has room for one gpucc. Others that run at the same time (make -j) wait here until it ends.
+static void wait_for_small_card() {
+#if !defined(GPUCC_PORTABLE) && !defined(_WIN32)
+    if (gpu_dev_info().vram_bytes >= (4ULL << 30)) return;
+    const char* path = "/tmp/gpucc-card.lock";
+    int fd = ::open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) fd = ::open(path, O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    // A process that ends closes its files in order. The lock must be the last, when the memory of the card is free again.
+    const int last = ::fcntl(fd, F_DUPFD_CLOEXEC, 1000);
+    if (last >= 0) { ::close(fd); fd = last; }
+    while (::flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
+#endif
 }
 
 struct CliOpts {
@@ -308,7 +324,7 @@ struct DaemonState {
 
     void init_once() {
         cudaFree(0);
-        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
+        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, GPU_STACK));
         (void)gpu_dev_info();
         bool high_vram = (gpu_dev_info().vram_bytes >= (20ULL << 30));
         h_pinned_cap = high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024);
@@ -490,8 +506,9 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     std::thread cuda_init_thr;
     if (!daemon) {
         cuda_init_thr = std::thread([]() {
+            wait_for_small_card();
             cudaFree(0);
-            CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
+            CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, GPU_STACK));
             (void)gpu_dev_info();
         });
     }

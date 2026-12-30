@@ -215,7 +215,7 @@ struct DeclHotCache {
 #if defined(GPUCC_PORTABLE)
 constexpr uint32_t MAX_TOP_ASMS = 4096u;
 #else
-constexpr uint32_t MAX_TOP_ASMS = 64u;
+constexpr uint32_t MAX_TOP_ASMS = 512u;
 #endif
 
 // Counters keep counting when a table is full, so that the error can be reported. Loops over a table must use this.

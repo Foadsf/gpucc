@@ -25,7 +25,11 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
   whose null pointer there is not 0 (Intel's).
 * Fixed: the SPIR-V of a kernel had other numbers when another C++ compiler had built gpucc.
 * Fixed on macOS: memory that kernels share could be misaligned by 8 bytes, depending on the build.
+* Fixed in kernels for Vulkan and OpenGL: `%` with negative numbers, and functions that get two pointers to the same
+  array, such as `swap(t, t + 1)`, depended on the driver and were wrong on NVIDIA's.
 * gpucc compiles all of its own kernels: `make -f portable/Makefile self`.
+* The CUDA build runs on cards from 2013 on (`make GPU_ARCH=sm_35`, tested on a GeForce GT 735M), and compiles structures
+  with up to 1,024 members. It still has to be built with `nvcc`.
 
 **Wrong code of 0.2.0 fixed**
 

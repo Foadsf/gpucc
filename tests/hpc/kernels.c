@@ -376,7 +376,7 @@ static int vulkan(const uint32_t *code, size_t size) {
 #define FUNCTIONS(F) F(PFNGLGETSTRINGPROC, glGetString) F(PFNGLCREATESHADERPROC, glCreateShader) F(PFNGLSHADERBINARYPROC, glShaderBinary) \
     F(PFNGLSPECIALIZESHADERPROC, glSpecializeShader) F(PFNGLGETSHADERIVPROC, glGetShaderiv) F(PFNGLGETSHADERINFOLOGPROC, glGetShaderInfoLog) \
     F(PFNGLCREATEPROGRAMPROC, glCreateProgram) F(PFNGLATTACHSHADERPROC, glAttachShader) F(PFNGLLINKPROGRAMPROC, glLinkProgram) \
-    F(PFNGLGETPROGRAMIVPROC, glGetProgramiv) F(PFNGLUSEPROGRAMPROC, glUseProgram) F(PFNGLGENBUFFERSPROC, glGenBuffers) \
+    F(PFNGLGETPROGRAMIVPROC, glGetProgramiv) F(PFNGLGETPROGRAMINFOLOGPROC, glGetProgramInfoLog) F(PFNGLUSEPROGRAMPROC, glUseProgram) F(PFNGLGENBUFFERSPROC, glGenBuffers) \
     F(PFNGLBINDBUFFERBASEPROC, glBindBufferBase) F(PFNGLBUFFERDATAPROC, glBufferData) F(PFNGLDISPATCHCOMPUTEPROC, glDispatchCompute) \
     F(PFNGLMEMORYBARRIERPROC, glMemoryBarrier) F(PFNGLGETBUFFERSUBDATAPROC, glGetBufferSubData) F(PFNGLDELETEBUFFERSPROC, glDeleteBuffers) F(PFNGLGETERRORPROC, glGetError)
 #define DECLARE(type, name) static type name;
@@ -396,7 +396,7 @@ static void run_opengl(const void *code, size_t size, const struct kernel *k, co
     glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
     glAttachShader(program, shader);
     if (ok) { glLinkProgram(program); glGetProgramiv(program, GL_LINK_STATUS, &ok); }
-    if (!ok) { char log[2000] = ""; glGetShaderInfoLog(shader, sizeof log, NULL, log); printf("OpenGL on %s: kernel %s: %s\n", name, k->name, log); bad++; return; }
+    if (!ok) { char log[2000] = ""; glGetShaderInfoLog(shader, sizeof log, NULL, log); if (!log[0]) glGetProgramInfoLog(program, sizeof log, NULL, log); printf("OpenGL on %s: kernel %s: %s\n", name, k->name, log); bad++; return; }
     glGenBuffers(k->buffers + 1, mem);
     for (int i = 0, b = 0; i < k->args; i++) {
         if (k->arg[i].kind != BUFFER) continue;

@@ -4,6 +4,7 @@
 #include "gpu_types.cuh"
 #include "gpu_decl_pass.cuh"
 #include "gpu_spirv.cuh"
+#include "gpu_stack.cuh"
 #if GPUCC_PART != 1
 #include <algorithm>
 #include <chrono>
@@ -21,7 +22,7 @@ __global__ void k_spirv_files(
     TokenStreamSoA ts, TuDesc* __restrict__ d_tus, uint32_t num_tus, TuEnv* __restrict__ d_envs,
     FuncJob* __restrict__ d_jobs, uint32_t max_jobs, SpvScratch* __restrict__ d_scratch,
     uint32_t* __restrict__ d_words, const uint64_t* __restrict__ d_word_off, const SpvMemory* __restrict__ d_memory,
-    uint32_t* __restrict__ d_size, uint8_t target)
+    uint32_t* __restrict__ d_size, uint8_t target, uint32_t stack)
 {
     const uint32_t tu = blockIdx.x;
     if (tu >= num_tus) return;
@@ -36,9 +37,11 @@ __global__ void k_spirv_files(
     d_tus[tu].func_count = n;
     d_size[tu] = 0;
 
+    const char here = 0;
     SpvCompiler c{};
     c.ts = &ts; c.env = &env; c.sc = sc; c.jobs = jobs; c.num_jobs = n; c.target = target;
     c.tu_start = d_tus[tu].tok_start;
+    c.stack_floor = gpu_stack_floor(&here, stack);
     c.sycl = (env.compile_flags & CF_SYCL) != 0;
     if (c.sycl) c.wants_double = 1;
     c.cur = {&ts, d_tus[tu].tok_start, d_tus[tu].tok_start + d_tus[tu].tok_count, &sc->dscr};
@@ -141,8 +144,11 @@ void gpu_run_backend_spirv(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num
     CUDA_CHECK(cudaMemcpy(d_envs, envs.data(), sizeof(TuEnv) * num_tus, cudaMemcpyHostToDevice));
 
     const auto t0 = std::chrono::high_resolution_clock::now();
-    k_spirv_files<<<num_tus, 1>>>(ts, d_tus, num_tus, d_envs, d_jobs, JOBS, d_scratch, d_words, d_off, d_memory, d_size, (uint8_t)target);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    {
+        const GpuDeepStack stack;
+        k_spirv_files<<<num_tus, 1>>>(ts, d_tus, num_tus, d_envs, d_jobs, JOBS, d_scratch, d_words, d_off, d_memory, d_size, (uint8_t)target, stack.bytes);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
     const auto t1 = std::chrono::high_resolution_clock::now();
     prof.gpu_func_parse_ir_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 

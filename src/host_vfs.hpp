@@ -22,6 +22,9 @@
 #include <thread>
 #include <atomic>
 #if defined(__AVX2__) || defined(__SSE2__)
+#if defined(__CUDACC__) && !defined(_AMXTILEINTRIN_H_INCLUDED)
+#define _AMXTILEINTRIN_H_INCLUDED   // nvcc 11.8 cannot read this header of g++ 11, and nothing here uses it
+#endif
 #include <immintrin.h>
 #endif
 

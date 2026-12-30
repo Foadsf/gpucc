@@ -110,6 +110,7 @@
         if (error) return SpvVal{};
         const bool u = ty(lane_tid(tid)).is_unsigned, gl = shader(), f = is_fp(tid);
         const uint32_t t = t_mem(tid), size = ty(lane_tid(tid)).size;
+        const bool by_hand = gl && (size != 4 || (!u && wants_sign(tid)));
         if (f) {
             if (h == spv_h("max")) return value(tid, inst(gl ? 40 : 97, tid, a[0].id, a[1].id));
             if (h == spv_h("min")) return value(tid, inst(gl ? 37 : 98, tid, a[0].id, a[1].id));
@@ -118,8 +119,8 @@
         }
         auto less = [&](uint32_t x, uint32_t y) { return val(u ? OP_U_LT : OP_S_LT, t_bool(lanes(tid)), x, y); };
         switch (h) {
-            case spv_h("max"): return value(tid, gl && size != 4 ? val(OP_SELECT, t, less(a[0].id, a[1].id), a[1].id, a[0].id) : inst(gl ? (u ? 41 : 42) : u ? 157 : 156, tid, a[0].id, a[1].id));
-            case spv_h("min"): return value(tid, gl && size != 4 ? val(OP_SELECT, t, less(a[1].id, a[0].id), a[1].id, a[0].id) : inst(gl ? (u ? 38 : 39) : u ? 159 : 158, tid, a[0].id, a[1].id));
+            case spv_h("max"): return value(tid, by_hand ? val(OP_SELECT, t, less(a[0].id, a[1].id), a[1].id, a[0].id) : inst(gl ? (u ? 41 : 42) : u ? 157 : 156, tid, a[0].id, a[1].id));
+            case spv_h("min"): return value(tid, by_hand ? val(OP_SELECT, t, less(a[1].id, a[0].id), a[1].id, a[0].id) : inst(gl ? (u ? 38 : 39) : u ? 159 : 158, tid, a[0].id, a[1].id));
             case spv_h("clamp"): {
                 if (!gl) return value(tid, inst(u ? 150 : 149, tid, a[0].id, a[1].id, a[2].id));
                 const uint32_t low = val(OP_SELECT, t, less(a[0].id, a[1].id), a[1].id, a[0].id);
@@ -142,7 +143,12 @@
                 else {
                     if (size != 4) return unknown(tok);
                     const uint32_t pair[2] = {t, t};
-                    hi = val(OP_EXTRACT, t, val(u ? OP_U_MUL_EXT : OP_S_MUL_EXT, intern(OP_T_STRUCT, 0, pair, 2, 3), a[0].id, a[1].id), 1u);
+                    const bool fix = !u && wants_sign(tid);  // NVIDIA's driver has only the unsigned one
+                    hi = val(OP_EXTRACT, t, val(u || fix ? OP_U_MUL_EXT : OP_S_MUL_EXT, intern(OP_T_STRUCT, 0, pair, 2, 3), a[0].id, a[1].id), 1u);
+                    for (int i = 0; i < 2 && fix; i++) {
+                        const uint32_t zero = splat_number(tid, 0), below = less(a[i].id, zero), part = val(OP_SELECT, t, below, a[1 - i].id, zero);
+                        hi = val(OP_I_SUB, t, hi, part);
+                    }
                 }
                 return value(tid, h == spv_h("mad_hi") ? val(OP_I_ADD, t, hi, a[2].id) : hi);
             }
@@ -243,6 +249,27 @@
         return SpvVal{};
     }
 
+    // atomic_min and atomic_max of int for OpenGL, where NVIDIA's driver compares without the sign: exchange until nobody was faster
+    __device__ __noinline__ uint32_t signed_atomic(bool max, uint32_t at, uint32_t scope, uint32_t v) {
+        const uint32_t type = t_int(4), zero = number(TID_U32, 0), old = variable(TID_I32);
+        const uint32_t head = next_id++, inside = next_id++, next = next_id++, merge = next_id++;
+        op(OP_STORE, old, val(OP_A_OR, type, at, scope, zero, zero));
+        jump(head);
+        begin(head);
+        op(OP_LOOP_MERGE, merge, next, 0u);
+        jump(inside);
+        begin(inside);
+        const uint32_t was = val(OP_LOAD, type, old), less = val(OP_S_LT, t_bool(), was, v);
+        const uint32_t want = max ? val(OP_SELECT, type, less, v, was) : val(OP_SELECT, type, less, was, v);
+        const uint32_t now = val(OP_A_CMP_EXCHANGE, type, at, scope, zero, zero, want, was);
+        op(OP_STORE, old, now);
+        branch(val(OP_I_EQ, t_bool(), now, was), merge, next);
+        begin(next);
+        jump(head);
+        begin(merge);
+        return val(OP_LOAD, type, old);
+    }
+
     // ---- atomic operations: `what` is the name without atomic_ or atom_
     __device__ __noinline__ SpvVal atomic(uint64_t what, uint32_t tok, SpvVal* a, uint32_t n) {
         uint32_t o = 0, args = 2;
@@ -267,6 +294,7 @@
         for (uint32_t i = 1; i < n; i++) a[i] = convert(a[i], tid);
         if (error) return SpvVal{};
         if (args == 1) return value(tid, val(o, type, p.id, scope, relaxed));
+        if (target == SPV_OPENGL && (o == OP_A_S_MIN || o == OP_A_S_MAX)) return value(tid, signed_atomic(o == OP_A_S_MAX, p.id, scope, a[1].id));
         if (args == 3) return value(tid, val(o, type, p.id, scope, relaxed, relaxed, a[2].id, a[1].id));
         return value(tid, val(o, type, p.id, scope, relaxed, a[1].id));
     }

@@ -467,17 +467,19 @@ struct SyntaxChecker {
     }
     __device__ __noinline__ void assignment() {
         if (!enter()) return;
-        for (;;) {
+        // One way back to the start of the loop: ptxas for sm_35 makes wrong code of several (see scripts/kepler.py).
+        bool more;
+        do {
             operand();
             const uint8_t k = kind();
+            more = k == TK_QUEST || k == TK_AMP || k == TK_STAR || k == TK_PLUS || k == TK_MINUS || (k >= TK_SLASH && k <= TK_LOR) ||
+                   (k >= TK_ASSIGN && k <= TK_OR_ASSIGN);
+            if (more) pos++;
             if (k == TK_QUEST) {
-                pos++;
                 if (kind() != TK_COLON) expression();
                 expect(TK_COLON);
-            } else if (k == TK_AMP || k == TK_STAR || k == TK_PLUS || k == TK_MINUS || (k >= TK_SLASH && k <= TK_LOR) ||
-                       (k >= TK_ASSIGN && k <= TK_OR_ASSIGN)) pos++;
-            else break;
-        }
+            }
+        } while (more);
         depth--;
     }
     __device__ __noinline__ void postfix() {

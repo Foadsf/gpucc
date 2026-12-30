@@ -86,12 +86,12 @@ static constexpr uint32_t DECL_FIELDS_DEEP  = 1024;
 static constexpr uint32_t DECL_PARAMS       = 256;
 static constexpr uint32_t DECL_LOCAL_PARAMS = 256;
 #else
-static constexpr uint32_t DECL_FIELD_STACK  = 2048;
+static constexpr uint32_t DECL_FIELD_STACK  = 6144;
 __host__ __device__ static constexpr int DECL_DEPTH(int cuda) { return cuda; }
 static constexpr uint32_t DECL_PARAM_STACK  = 256;
-static constexpr uint32_t DECL_FIELDS_TOP   = 256;
-static constexpr uint32_t DECL_FIELDS_INNER = 128;
-static constexpr uint32_t DECL_FIELDS_DEEP  = 64;
+static constexpr uint32_t DECL_FIELDS_TOP   = 1024;
+static constexpr uint32_t DECL_FIELDS_INNER = 512;
+static constexpr uint32_t DECL_FIELDS_DEEP  = 128;
 static constexpr uint32_t DECL_PARAMS       = 32;
 static constexpr uint32_t DECL_LOCAL_PARAMS = 24;
 #endif

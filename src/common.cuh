@@ -19,6 +19,8 @@
     } \
 } while (0)
 
+constexpr size_t GPU_STACK = 49152;   // bytes for each thread
+
 struct GpuDevInfo {
     int    sm_count;
     int    cc_major;
@@ -49,6 +51,32 @@ inline void gpu_prefer_max_l1(KernelT kernel) {
             cudaFuncAttributePreferredSharedMemoryCarveout,
             cudaSharedmemCarveoutMaxL1);
     }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+// These bounds are tuned for new cards. Here the functions that a kernel calls may need more registers than they leave.
+#undef __launch_bounds__
+#define __launch_bounds__(...)
+// Reads through the texture cache, which does not see what the running kernel has written. gpucc uses it for such data too.
+template <typename T> __device__ __forceinline__ T gpu_load(const T* p) { return *p; }
+#define __ldg gpu_load
+// In a function that calls itself, ptxas for sm_35 takes it for granted that all threads of a warp do the same. It lets one
+// of them add for all, and the others read the result before it is there: several get the same number. It is right in a
+// function that does not call itself. See scripts/kepler.py, and tests/kepler.cu for the proof.
+template <typename T> struct GpuSame { using type = T; };
+template <typename T> __device__ __noinline__ T gpu_atomic_add(T* p, typename GpuSame<T>::type v) { return atomicAdd(p, v); }
+template <typename T> __device__ __noinline__ T gpu_atomic_sub(T* p, typename GpuSame<T>::type v) { return atomicSub(p, v); }
+#define atomicAdd gpu_atomic_add
+#define atomicSub gpu_atomic_sub
+#endif
+
+// Lets other threads of the card work. Cards before Volta (sm_70) have no instruction for it.
+static __device__ __forceinline__ void gpu_pause(uint32_t ns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    for (const uint32_t start = (uint32_t)clock(); (uint32_t)clock() - start < ns;) {}
+#else
+    __nanosleep(ns);
+#endif
 }
 
 // ============================================================

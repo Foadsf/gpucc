@@ -1,6 +1,7 @@
 // C++: one thread per file translates its preprocessed text to GNU C, which then goes through the normal pipeline.
 #include "compiler_api.hpp"
 #include "gpu_cxx.cuh"
+#include "gpu_stack.cuh"
 #if GPUCC_PART != 1
 #include "host_diag.hpp"
 #include <algorithm>
@@ -17,12 +18,15 @@ struct CxxFile {
     uint32_t    len;
     uint32_t    done;      // translated, or refused with a message
     uint32_t    no_exceptions;
+    uint32_t    stack;     // bytes of stack that a thread has, 0: enough
 };
 
 __global__ void k_cxx_files(const CxxFile* __restrict__ d_files, cxx::Compiler* __restrict__ d_compilers, cxx::Result* __restrict__ d_results, uint32_t n)
 {
     const uint32_t i = blockIdx.x;
     if (i >= n || d_files[i].done) return;
+    const char here = 0;
+    d_compilers[i].stack_floor = gpu_stack_floor(&here, d_files[i].stack);
     d_compilers[i].run(d_files[i].text, d_files[i].len, d_files[i].memory, d_files[i].cap, d_files[i].no_exceptions != 0, &d_results[i]);
 }
 
@@ -104,7 +108,7 @@ void gpu_run_cxx(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, uint32_t c
     std::vector<CxxFile> files(num_tus);
     std::vector<cxx::Result> results(num_tus);
     for (uint32_t t = 0; t < num_tus; t++)
-        files[t] = {d_text + off[t], nullptr, std::max<uint64_t>(96ull << 20, (uint64_t)text[t].size() * 128), (uint32_t)text[t].size(), 0, (compile_flags & CF_NO_EXCEPTIONS) != 0};
+        files[t] = {d_text + off[t], nullptr, std::max<uint64_t>(96ull << 20, (uint64_t)text[t].size() * 128), (uint32_t)text[t].size(), 0, (compile_flags & CF_NO_EXCEPTIONS) != 0, 0};
     // The memory that a file needs is not known before: files that ran out of it are done again with more.
     for (uint32_t left = num_tus; left;) {
         std::vector<uint32_t> now;
@@ -114,7 +118,8 @@ void gpu_run_cxx(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, uint32_t c
         CUDA_CHECK(cudaMalloc(&d_memory, bytes));
         std::vector<CxxFile> some;
         uint64_t at = 0;
-        for (uint32_t t : now) { some.push_back(files[t]); some.back().memory = d_memory + at; at += files[t].cap; }
+        const GpuDeepStack stack;
+        for (uint32_t t : now) { some.push_back(files[t]); some.back().memory = d_memory + at; some.back().stack = stack.bytes; at += files[t].cap; }
         const uint32_t n = (uint32_t)now.size();
         CUDA_CHECK(cudaMemcpy(d_files, some.data(), sizeof(CxxFile) * n, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemset(d_compilers, 0, sizeof(cxx::Compiler) * n));
