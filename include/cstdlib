@@ -4,12 +4,11 @@
 #include <stdlib.h>
 
 namespace std {
-using ::size_t; using ::div_t; using ::ldiv_t; using ::abort; using ::atexit; using ::atof; using ::atoi;
+using ::size_t; using ::div_t; using ::abs; using ::ldiv_t; using ::abort; using ::atexit; using ::atof; using ::atoi;
 using ::atol; using ::atoll; using ::bsearch; using ::calloc; using ::div; using ::exit; using ::free;
 using ::getenv; using ::labs; using ::llabs; using ::ldiv; using ::malloc; using ::qsort; using ::rand;
 using ::realloc; using ::srand; using ::strtod; using ::strtof; using ::strtol; using ::strtoll; using ::strtoul;
 using ::strtoull; using ::system;
-inline int abs(int x) { return x < 0 ? -x : x; }
 inline long abs(long x) { return x < 0 ? -x : x; }
 inline long long abs(long long x) { return x < 0 ? -x : x; }
 }

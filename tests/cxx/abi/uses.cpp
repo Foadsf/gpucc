@@ -38,6 +38,17 @@ int main() {
         CHECK(shared_count == sizeof mine / sizeof *mine);
         for (int i = 0; i < shared_count; i++) CHECK(mine[i] == shared_functions[i]);
     }
+    {
+        Tight t = tight(5), s = t;
+        CHECK(sizeof(Tight) == 12 && t.sum() == 10 && t.c == 4);
+        CHECK(empties(Nothing(), 1, Nothing(), 2.0, t, half(1), pads(6), Nothing()) == 6341021);
+        Closed o; o.a = 7; o.b = 1; o.hide(1);
+        copy_base(s, o);
+        CHECK(s.c == 4 && s.sum() == 9);
+        static_cast<Closed&>(t) = o;
+        CHECK(t.c == 4 && t.sum() == 9);
+        CHECK(through([](Nothing, int x, Half h) { return x * 100 + (int)(h.f * 10 + h.d); }, 2) == 218);
+    }
     printf(failures ? "%d failed\n" : "abi ok\n", failures);
     return failures != 0;
 }

@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <cstdlib>
+#include <type_traits>
 #undef isnan
 #undef isinf
 #undef isfinite
@@ -72,6 +73,14 @@ using ::trunc;
 inline float trunc(float x) { return ::truncf(x); }
 inline double abs(double x) { return ::fabs(x); }
 inline float abs(float x) { return ::fabsf(x); }
+// Whole numbers become double, and so do two different types
+#define _GPUCC_MATH(f) template <class T, class = typename enable_if<is_integral<T>::value>::type> inline double f(T x) { return ::f((double)x); }
+_GPUCC_MATH(acos) _GPUCC_MATH(asin) _GPUCC_MATH(atan) _GPUCC_MATH(ceil) _GPUCC_MATH(cos) _GPUCC_MATH(cosh) _GPUCC_MATH(exp) _GPUCC_MATH(exp2) _GPUCC_MATH(fabs) _GPUCC_MATH(floor) _GPUCC_MATH(log) _GPUCC_MATH(log10) _GPUCC_MATH(log2) _GPUCC_MATH(round) _GPUCC_MATH(sin) _GPUCC_MATH(sinh) _GPUCC_MATH(sqrt) _GPUCC_MATH(tan) _GPUCC_MATH(tanh) _GPUCC_MATH(trunc)
+#undef _GPUCC_MATH
+#define _GPUCC_MATH(f) template <class T, class U, class = typename enable_if<is_arithmetic<T>::value && is_arithmetic<U>::value && !(is_same<T, U>::value && is_floating_point<T>::value)>::type> \
+    inline double f(T x, U y) { return ::f((double)x, (double)y); }
+_GPUCC_MATH(atan2) _GPUCC_MATH(fmax) _GPUCC_MATH(fmin) _GPUCC_MATH(fmod) _GPUCC_MATH(hypot) _GPUCC_MATH(pow)
+#undef _GPUCC_MATH
 }
 
 #endif

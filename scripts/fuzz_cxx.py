@@ -3,8 +3,8 @@
 
 usage: fuzz_cxx.py "GPUCC [FLAGS]" SEED SECONDS DIRECTORY [PROGRAM.cpp...]
 
-Fails if gpucc crashes or hangs, refuses what g++ accepts (other than with "gpucc does not know"), or if both programs
-end well with different output. Wrong programs that only g++ refuses are counted, not reported as failures."""
+Fails if gpucc crashes or hangs, refuses what g++ accepts (other than with "gpucc does not know"), or if the two
+programs end differently. Wrong programs that only g++ refuses are counted, not reported as failures."""
 import collections
 import glob
 import os
@@ -50,6 +50,16 @@ def change(tokens, places, rng):
     return ''.join(t), 1 + sum(x.count('\n') for x in t[:i]), what
 
 
+def defined(base, result):
+    """Do other compilers agree with g++ -O0, and do the sanitizers find nothing?"""
+    for command in (['g++', '-O2'], ['g++', '-O1', '-fsanitize=address,undefined', '-fno-sanitize-recover=all'], ['clang++', '-O1']):
+        a, _, _ = run(command + ['-std=c++17', '-w', '-ftemplate-depth=1100', base + '.cpp', '-o', base + '.d'], 90)
+        if a != 0: continue
+        r = run([base + '.d'], 10)
+        if r[0] != result[0] or r[0] == 0 and r[1] != result[1]: return False
+    return True
+
+
 def main():
     gpucc, seed, seconds, out = sys.argv[1].split(), int(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
@@ -65,7 +75,7 @@ def main():
         name, tokens, places = rng.choice(programs)
         text, line, what = change(tokens, places, rng)
         open(base + '.cpp', 'w').write(text)
-        a, _, _ = run(['g++', '-std=c++17', '-w', '-O0', '-fno-exceptions', '-ftemplate-depth=1100', base + '.cpp', '-o', base + '.g'], 60)
+        a, _, _ = run(['g++', '-std=c++17', '-Werror=write-strings', '-O0', '-fno-exceptions', '-ftemplate-depth=1100', base + '.cpp', '-o', base + '.g'], 60)
         b, _, said = run(gpucc + [base + '.cpp', '-o', base + '.x'])
         count['programs'] += 1
         problem = None
@@ -77,7 +87,10 @@ def main():
         elif a == 0:
             p, q = run([base + '.g'], 5), run([base + '.x'], 5)
             count['both run'] += 1
-            if p[0] in (0, 1) and p[:2] != q[:2]: problem = f'other output: {q[0]} {q[1][-80:]!r}, not {p[0]} {p[1][-80:]!r}'
+            # The text of a failed check may differ: gpucc has no separators and raw strings in #x.
+            if p[0] in (0, 1) and (p[0] != q[0] or p[0] == 0 and p[1] != q[1]):
+                if defined(base, p): problem = f'other result: {q[0]} {q[1][-80:]!r}, not {p[0]} {p[1][-80:]!r}'
+                else: count['no defined result'] += 1
         else: count['both refuse'] += 1
         if problem:
             failed += 1

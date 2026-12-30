@@ -45,3 +45,10 @@ extern "C" int c_name(Point p) { return p.x * p.y; }
 using namespace shared;
 const void* const shared_functions[] = SHARED_FUNCTIONS;
 const int shared_count = sizeof shared_functions / sizeof *shared_functions;
+
+int empties(Nothing, int a, Nothing, double d, Tight t, Half h, Pads p, Nothing) { return a + (int)d * 10 + t.sum() * 100 + t.c * 10000 + (int)(h.f + h.d) * 100000 + (int)p.l * 1000000; }
+Tight tight(int a) { Tight t; t.a = a; t.b = 2; t.hide(3); t.c = 4; return t; }
+Half half(float f) { Half h; h.f = f; h.d = 2 * f; return h; }
+Pads pads(long l) { Pads p; p.l = l; return p; }
+void copy_base(Closed& to, const Closed& from) { to = from; }
+int through(int (*f)(Nothing, int, Half), int x) { return f(Nothing(), x, half(1.5f)); }

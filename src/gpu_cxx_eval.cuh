@@ -260,6 +260,7 @@
                     return true;
                 }
                 Class* c = e->t->cls;
+                if (e->fn) { int64_t* q = ev_alloc(1); if (!q || !ev_bind(e->fn->this_var, q)) return false; *q = (int64_t)out; }
                 for (uint32_t i = 0; i < e->n && i < c->nfields; i++) if (e->list[i]) { if (!ev(e->list[i], out + c->fields[i]->cell)) return false; if (c->fields[i]->is_bits) out[c->fields[i]->cell] = ev_field(c->fields[i], out[c->fields[i]->cell]); }
                 return true;
             }
@@ -306,9 +307,9 @@
         if (!f->is_constexpr && f->synth == SY_NONE) { constant_problem = "a function that is not constexpr is called for the value of"; return false; }
         if (f->t->variadic || ev_depth > 200) return false;
         if (f->synth == SY_INVOKER) return ev_call(f->outer, nullptr, args, n, out);
-        if (f->synth) return false;
-        need_body(f);
-        if (bad() || f->state != 2 || !f->code) return false;
+        if (f->synth == SY_DTOR) return false;
+        if (!f->synth) need_body(f); else if (!f->code) synthesize(f);
+        if (bad() || (f->state != 2 && !f->synth) || !f->code) return false;
         Local* const vars = ev_vars;
         const uint32_t base = ev_base, count = ev_nvars;
         const uint64_t mark = ev_used;

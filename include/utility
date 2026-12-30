@@ -11,6 +11,20 @@ template <class T> T&& declval() noexcept;
 template <class T> void swap(T& a, T& b) { T t = move(a); a = move(b); b = move(t); }
 template <class T, class U = T> T exchange(T& a, U&& b) { T old = move(a); a = forward<U>(b); return old; }
 
+template <class T, T... I> struct integer_sequence {
+    typedef T value_type;
+    static constexpr unsigned long size() noexcept { return sizeof...(I); }
+};
+template <class T, class A, class B> struct __join;
+template <class T, T... I, T... J> struct __join<T, integer_sequence<T, I...>, integer_sequence<T, J...>> { typedef integer_sequence<T, I..., (T(sizeof...(I)) + J)...> type; };
+template <class T, unsigned long N> struct __count { typedef typename __join<T, typename __count<T, N / 2>::type, typename __count<T, N - N / 2>::type>::type type; };
+template <class T> struct __count<T, 0> { typedef integer_sequence<T> type; };
+template <class T> struct __count<T, 1> { typedef integer_sequence<T, T(0)> type; };
+template <class T, T N> using make_integer_sequence = typename __count<T, (unsigned long)N>::type;
+template <unsigned long... I> using index_sequence = integer_sequence<unsigned long, I...>;
+template <unsigned long N> using make_index_sequence = make_integer_sequence<unsigned long, N>;
+template <class... T> using index_sequence_for = make_index_sequence<sizeof...(T)>;
+
 template <class A, class B> struct pair {
     typedef A first_type;
     typedef B second_type;

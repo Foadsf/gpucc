@@ -120,7 +120,7 @@ struct Scope {
 
 struct Attrs {
     uint32_t align;
-    bool     packed, noinline_, always_inline, weak, used, noreturn, constructor, unused;
+    bool     no_unique, packed, noinline_, always_inline, weak, used, noreturn, constructor, unused;
     uint32_t section, alias, visibility, asm_label;   // tokens of the strings, 0 if there is none
 };
 struct Field {
@@ -129,7 +129,8 @@ struct Field {
     uint32_t off, bit, width;   // width 0: no bit field
     uint32_t init;              // token of the default value
     uint32_t index, align, cell;
-    bool     is_base, is_bits, anon;
+    bool     is_base, is_bits, anon, is_mutable;
+    bool     shares;            // others may use the end of it: a base, or [[no_unique_address]]
     Class*   cls;
 };
 struct Class {
@@ -141,6 +142,10 @@ struct Class {
     uint32_t  tok;              // of the name, for messages
     uint32_t  body;             // token of the `{`, for instances
     uint64_t  size; uint32_t align;
+    uint64_t  used;             // size without the padding at the end that a derived class may use
+    bool      empty, pod, provided, hiding, hides, odd;   // provided: a constructor or assignment by the program; hides: private members; odd: see gpu_cxx_emit.cuh
+    uint8_t   part;             // of the C struct for `used`
+    bool      copies_made;      // the implicit constructors that copy and move are declared
     uint32_t  id;
     uint64_t  cells;            // for constant expressions
     bool      is_union, is_struct, complete, completing, closure, local, dynamic;
@@ -242,6 +247,8 @@ struct Template {
     Func*    pat;               // function: its declaration with the parameters standing for themselves
     Class*   generic_of;        // operator() of a generic lambda
     bool     is_friend;
+    bool     stands_in;         // for parameter `at` of a template, which is a template itself, while the pattern is read
+    uint32_t at;
 };
 
 enum Ex : uint8_t {
@@ -538,7 +545,7 @@ struct Compiler {
     // ---- types
     Type** ttab; uint32_t cap_ttab; uint32_t next_id;
     Type* basic[TY_NULLPTR + 1];
-    Type *t_auto, *t_dep;
+    Type *t_auto, *t_auto_as_is, *t_dep;   // auto, decltype(auto)
 
     __device__ static uint32_t mix(uint32_t h, uint64_t v) { h ^= (uint32_t)v ^ (uint32_t)(v >> 32); h *= 0x9E3779B1u; return h ^ h >> 15; }
     __device__ static uint32_t type_id(const Type* t) { return t ? t->id : 0; }
@@ -672,16 +679,62 @@ struct Compiler {
         for (uint32_t i = 0; i < c->nfields && depth < 16; i++) if (c->fields[i]->is_base) if (Decl* d = find_in_class(c->fields[i]->t->cls, n, depth + 1)) return d;
         return nullptr;
     }
+    // Its own names and those of its inline namespaces
+    __device__ __noinline__ Decl* find_own(Scope* s, Name* n, int depth = 0) {
+        Decl* d = find(s, n);
+        for (uint32_t i = 0; i < s->nused && depth < 8; i++) if (s->used[i]->inline_ns && s->used[i]->parent == s) if (Decl* m = find_own(s->used[i], n, depth + 1)) d = d ? merged(d, m) : m;
+        return d;
+    }
+    // ns::n; what `using namespace` shows counts only if there is nothing else
     __device__ __noinline__ Decl* find_in_ns(Scope* s, Name* n, int depth = 0) {
-        if (Decl* d = find(s, n)) return d;
-        for (uint32_t i = 0; i < s->nused && depth < 8; i++) if (Decl* d = find_in_ns(s->used[i], n, depth + 1)) return d;
-        return nullptr;
+        Decl* d = find_own(s, n);
+        if (d) return d;
+        for (uint32_t i = 0; i < s->nused && depth < 8; i++) if (Decl* m = find_in_ns(s->used[i], n, depth + 1)) d = d ? merged(d, m) : m;
+        return d;
     }
     __device__ static Decl* as_type(Decl* d) { while (d && d->k != D_TYPE && !(d->k == D_TEMPLATE && d->tm->k != 0) && d->k != D_NS) d = d->next; return d; }
+    // `using namespace` shows the names as if they were in the innermost namespace around both
+    struct Visible { Scope *ns[64], *in[64]; uint32_t n; };
+    __device__ __noinline__ static void make_visible(Visible& all, Scope* from, Scope* s, int depth) {   // the directives of s, as if written in `from`
+        for (uint32_t i = 0; i < s->nused && depth < 8; i++) {
+            Scope *u = s->used[i], *in = from;
+            for (;; in = in->parent) {
+                if (in->k != S_NS) continue;
+                Scope* q = u;
+                while (q && q != in) q = q->parent;
+                if (q || !in->parent) break;
+            }
+            bool known = all.n == 64;
+            for (uint32_t k = 0; k < all.n && !known; k++) known = all.ns[k] == u && all.in[k] == in;
+            if (known) continue;
+            all.ns[all.n] = u; all.in[all.n++] = in;
+            make_visible(all, from, u, depth + 1);
+        }
+    }
+    // The functions of both
+    __device__ __noinline__ Decl* merged(Decl* a, Decl* b) {
+        auto function = [](Decl* d) { return d->k == D_FUNC || (d->k == D_TEMPLATE && d->tm->k == 0); };
+        if (a == b || !function(a) || !function(b)) return a;
+        Decl *first = nullptr, *last = nullptr;
+        for (int k = 0; k < 2; k++) for (Decl* d = k ? b : a; d; d = d->next) {
+            bool twice = false;
+            for (Decl* o = first; o && !twice; o = o->next) twice = o->k == d->k && o->fn == d->fn && o->tm == d->tm && o->t == d->t;
+            if (twice) continue;
+            Decl* c = make<Decl>();
+            *c = *d; c->next = nullptr;
+            if (last) last->next = c; else first = c;
+            last = c;
+        }
+        return first;
+    }
     // `want_type`: struct stat and the function stat
     __device__ __noinline__ Decl* lookup(Name* n, bool want_type = false) {
+        Visible all;
+        all.n = 0;
         for (Scope* s = sc; s; s = s->parent) {
-            Decl* d = s->k == S_CLASS ? (s->cls->completing ? find_while_open(s->cls, n) : find_in_class(s->cls, n)) : find_in_ns(s, n);
+            if (s->nused && s->k != S_CLASS) make_visible(all, s, s, 0);
+            Decl* d = s->k == S_CLASS ? (s->cls->completing ? find_while_open(s->cls, n) : find_in_class(s->cls, n)) : find(s, n);
+            if (s->k == S_NS) for (uint32_t i = 0; i < all.n; i++) if (all.in[i] == s) if (Decl* m = find(all.ns[i], n)) d = d ? merged(d, m) : m;
             if (d && want_type) d = as_type(d);
             else if (d && d->k == D_TYPE && d->next && !d->t->dep) { Decl* o = d; while (o && o->k == D_TYPE) o = o->next; if (o && s->k != S_PARAMS) d = o; }
             if (d) return d;
@@ -708,7 +761,7 @@ struct Compiler {
         cap_names = 1u << 16; names = make<Name*>(cap_names);
         cap_ttab = 1u << 16; ttab = make<Type*>(cap_ttab);
         for (uint8_t k = TY_VOID; k <= TY_NULLPTR; k++) { Type w{}; w.k = k; basic[k] = make_type(w); }
-        { Type w{}; w.k = TY_AUTO; t_auto = make_type(w); w.k = TY_DEP; t_dep = make_type(w); }
+        { Type w{}; w.k = TY_AUTO; t_auto = make_type(w); w.n = 1; t_auto_as_is = make_type(w); w.n = 0; w.k = TY_DEP; t_dep = make_type(w); }
         keywords();
         tokenize();
         if (bad()) return;

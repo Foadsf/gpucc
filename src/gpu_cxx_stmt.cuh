@@ -241,11 +241,18 @@
         }
         push(l, s);
     }
+    __device__ __noinline__ Type* decltype_of(Expr* e) {
+        if (!e->paren && e->k == E_DEREF && e->a->k == E_VAR && is_ref(e->a->var->t)) return e->a->var->t;
+        if (!e->paren && e->k == E_DEREF && e->a->k == E_MEMBER && is_ref(e->a->field->t)) return e->a->field->t;
+        if (!e->paren && (e->k == E_VAR || e->k == E_MEMBER || e->k == E_FUNC)) return e->t;
+        return e->vc == 1 ? lref(e->t) : e->vc == 2 ? rref(e->t) : e->t;
+    }
     // The type for `auto` from the value; t is the declared type around it
     __device__ __noinline__ Type* auto_type(Type* t, Expr* e) {
         if (!bare_auto(t)) return t;
         if (e->k == E_LIST) { if (e->n == 1 && t->k == TY_AUTO) return auto_type(t, e->list[0]); fail(e->tok, "'auto' needs one value"); return t; }
         if (e->k == E_OVERLOADS) { e = rv(e); if (bad()) return t; }
+        if (t == t_auto_as_is) return decltype_of(e);
         if (t->k == TY_AUTO) { e = rv(e); if (is_void(e->t)) { if (fn && fn->auto_ret) return e->t; fail(e->tok, "a value is needed here, and this is void"); } return qual(e->t->unq, t->cv); }
         if (t->k == TY_LREF) return t->base->k == TY_AUTO ? lref(qual(e->t, t->base->cv)) : lref(auto_type(t->base, e));
         if (t->k == TY_RREF) return e->vc == 1 && t->base->k == TY_AUTO && !t->base->cv ? lref(e->t) : t->base->k == TY_AUTO ? rref(qual(e->t, t->base->cv)) : rref(auto_type(t->base, e));
@@ -585,7 +592,7 @@
         for (uint32_t i = 0; i < c->nfields && !bad(); i++) {
             Field* m = c->fields[i];
             if (done[i] || (c->is_union && any)) continue;
-            if (m->init) f->ctor_inits[i] = field_default(m, f->tok);
+            if (m->init) { Func* self = f; f->ctor_inits[i] = field_default(m, self); }
             else if (is_ref(m->t)) fail(f->tok, "this reference needs an initial value:", m->name);
             else f->ctor_inits[i] = m->anon && m->t->cls->defaults ? value_init(m->t, f->tok, true) : default_init(m->t, f->tok);
         }

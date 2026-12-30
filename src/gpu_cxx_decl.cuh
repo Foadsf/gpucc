@@ -56,6 +56,7 @@
             else { p = arg; const int64_t v = constant(); if (v > 0 && (uint64_t)v > a.align) a.align = (uint32_t)v; if (kind() != P_RPAR) fail("expected ')'"); p++; return; }
         }
         else if (is("packed")) a.packed = true;
+        else if (is("no_unique_address")) a.no_unique = true;
         else if (is("noinline")) a.noinline_ = true;
         else if (is("always_inline")) a.always_inline = true;
         else if (is("weak")) a.weak = true;
@@ -242,7 +243,12 @@
             else p++;
             bool yes = true;
             if (kind() == P_LBC) yes = false;
-            else if (kind() == P_LPAR) yes = (kind(1) == P_STAR || kind(1) == P_AND) && (kind(2) == T_ID || kind(2) == K_CONST) && (kind_at(match[p] + 1) == P_LPAR || kind_at(match[p] + 1) == P_LBR);
+            else if (kind() == P_LPAR) {
+                uint32_t q = p + 1;
+                while (kind_at(q) == P_STAR || kind_at(q) == P_AND || kind_at(q) == P_LAND || kind_at(q) == K_CONST || kind_at(q) == K_VOLATILE || kind_at(q) == K_RESTRICT) q++;
+                // T (*), T (&)[n]: a parameter without a name. T (*x)(...): most likely a declaration
+                yes = q > p + 1 && (q == match[p] || (kind_at(q) == T_ID && (kind_at(match[p] + 1) == P_LPAR || kind_at(match[p] + 1) == P_LBR)));
+            }
             trial--;
             restore(s);
             return yes;
@@ -327,16 +333,14 @@
                 if (kind() != P_LPAR) { fail("expected '('"); return; }
                 const uint32_t end = match[p];
                 p++;
-                if (k == K_DECLTYPE && kind() == K_AUTO) { s.t = t_auto; p = end + 1; continue; }
+                if (k == K_DECLTYPE && kind() == K_AUTO) { s.t = t_auto_as_is; p = end + 1; continue; }
                 if (pattern) { s.t = t_dep; p = end + 1; continue; }
                 if (k == K_TYPEOF && type_ahead()) s.t = unref(type_id_());
                 else {
                     Expr* e = no_code(expression());
                     if (bad()) return;
                     if (k == K_TYPEOF) s.t = e->t->unq;
-                    else if (!e->paren && e->k == E_DEREF && e->a->k == E_VAR && is_ref(e->a->var->t)) s.t = e->a->var->t;
-                    else if (!e->paren && (e->k == E_VAR || e->k == E_MEMBER || e->k == E_FUNC)) s.t = e->t;
-                    else s.t = e->vc == 1 ? lref(e->t) : e->vc == 2 ? rref(e->t) : e->t;
+                    else s.t = decltype_of(e);
                 }
                 if (p != end) { fail("expected ')'"); return; }
                 p++;
@@ -422,6 +426,8 @@
     // How many elements the packs in a range of tokens have, or -1 if there is none
     __device__ __noinline__ int64_t pack_size(uint32_t from, uint32_t to) {
         for (uint32_t q = from; q < to; q++) {
+            if (toks[q].k == K_SIZEOF && toks[q + 1].k == P_ELL && match[q + 2]) { q = match[q + 2]; continue; }
+            if (q + 1 < to && toks[q + 1].k == P_ELL) continue;   // these have an expansion of their own
             if ((toks[q].k != T_ID && !(toks[q].k == K_AUTO && generic_lambdas)) || toks[q - 1].k == P_DOT || toks[q - 1].k == P_ARROW) continue;
             Decl* d = lookup(toks[q].k == K_AUTO ? auto_name(q) : toks[q].name);
             if (d && (d->k == D_PACK || d->k == D_VARPACK)) return d->pack->n;
@@ -731,6 +737,7 @@
         }
         Field* f = make<Field>();
         f->name = n; f->t = t; f->cls = c; f->index = c->nfields;
+        if (c->hiding) c->hides = true;
         c->fields[c->nfields++] = f;
         if (n) { if (Decl* d = find(c->scope, n)) if (d->k == D_FIELD) fail(tok, "this member is declared twice:", n); declare(c->scope, n, D_FIELD, tok)->field = f; }
         return f;
@@ -751,10 +758,12 @@
                 if (!s.t || s.t->k != TY_CLASS) { fail(tok, "a base has to be a class"); return; }
                 complete(s.t->cls);
                 if (!s.t->cls->complete) { fail(tok, "this needs the definition of", s.t->cls->name); return; }
-                add_field(c, nullptr, s.t->unq, tok)->is_base = true;
+                Field* base = add_field(c, nullptr, s.t->unq, tok);
+                base->is_base = base->shares = true;
             } while (accept(P_COMMA));
         }
         if (kind() != P_LBC) { fail("expected '{'"); return; }
+        c->hiding = !c->is_struct && !c->is_union;
         const uint32_t end = match[p];
         p++;
         Scope* was = sc;
@@ -773,7 +782,7 @@
     __device__ __noinline__ void member(Class* c) {
         const uint8_t k = kind();
         if (k == P_SEMI) { p++; return; }
-        if (k == K_PUBLIC || k == K_PRIVATE || k == K_PROTECTED) { p++; expect(P_COLON, "expected ':'"); return; }
+        if (k == K_PUBLIC || k == K_PRIVATE || k == K_PROTECTED) { c->hiding = k != K_PUBLIC; p++; expect(P_COLON, "expected ':'"); return; }
         if (k == K_USING) { using_declaration(); return; }
         if (k == K_STATIC_ASSERT) { static_assertion(); return; }
         if (k == K_TEMPLATE) { template_declaration(c); return; }
@@ -827,7 +836,7 @@
                 }
             } else {
                 if (d.t->k == TY_AUTO) { fail(tok, "a member has a type"); return; }
-                Field* f = add_field(c, d.q.name, s.is_mutable ? d.t : d.t, tok);
+                Field* f = add_field(c, d.q.name, d.t, tok); f->is_mutable = s.is_mutable; f->shares = s.at.no_unique || d.at.no_unique;
                 f->align = s.at.align > d.at.align ? s.at.align : d.at.align;
                 if (accept(P_COLON)) { f->is_bits = true; f->width = (uint32_t)constant(); if (f->width > size_of(f->t) * 8) fail(tok, "this bit field is wider than its type:", d.q.name); }
                 if (kind() == P_ASSIGN || kind() == P_LBC) { f->init = p; c->defaults = true; if (kind() == P_ASSIGN) p++; skip_value(); }
@@ -846,17 +855,61 @@
             for (Decl* d = in->scope->tab[i]; d; d = d->hnext) if (d->k == D_FIELD) { if (find(c->scope, d->name)) fail(tok, "this member is declared twice:", d->name); declare(c->scope, d->name, D_FIELD, tok)->field = d->field; }
     }
     // As the System V ABI and the C compiler behind this do it
+    // The layout is that of the Itanium C++ ABI. An empty base takes no room, and what follows a base may begin in the
+    // padding at its end; but no two objects of the same empty class have the same address.
+    __device__ static uint8_t tucked(Field* f) {   // 0: a plain member in C, 1: it shares its padding, 2: it is empty
+        if (!f->shares || f->t->k != TY_CLASS) return 0;
+        const Class* c = f->t->cls;
+        return c->empty ? 2 : c->used < c->size ? 1 : 0;
+    }
+    __device__ __noinline__ bool occupied(Class* c, uint32_t n, Class* e, uint64_t at) {   // is there an e at this offset?
+        Deeper deeper(this);
+        for (uint32_t i = 0; i < n && !bad(); i++) {
+            Field* f = c->fields[i];
+            if (f->is_bits || at < f->off) continue;
+            uint64_t rel = at - f->off;
+            Type* t = f->t;
+            while (t->k == TY_ARRAY && t->base->k == TY_ARRAY) t = t->base;
+            if (t->k == TY_ARRAY && t->base->k == TY_CLASS) { if (rel >= size_of(f->t)) continue; rel %= t->base->cls->size; t = t->base; }
+            if (t->k == TY_CLASS && ((t->cls == e && !rel) || (rel < t->cls->size && occupied(t->cls, t->cls->nfields, e, rel)))) return true;
+        }
+        return false;
+    }
+    // Would t at `off` put an empty object where one of the first n members has the same one? Those end at `ext`.
+    __device__ __noinline__ bool clash(Class* c, uint32_t n, Type* t, uint64_t off, uint64_t ext) {
+        Deeper deeper(this);
+        if (off >= ext || bad()) return false;
+        if (t->k == TY_ARRAY) {
+            const uint64_t each = t->n > 0 ? size_of(t->base) : 0;
+            for (uint64_t i = 0; each && i < (uint64_t)t->n && off + i * each < ext; i++) if (clash(c, n, t->base, off + i * each, ext)) return true;
+            return false;
+        }
+        if (t->k != TY_CLASS) return false;
+        if (t->cls->empty && occupied(c, n, t->cls, off)) return true;
+        for (uint32_t i = 0; i < t->cls->nfields; i++) if (!t->cls->fields[i]->is_bits && clash(c, n, t->cls->fields[i]->t, off + t->cls->fields[i]->off, ext)) return true;
+        return false;
+    }
     __device__ __noinline__ void layout(Class* c, Attrs& at) {
-        uint64_t bits = 0, most = 0;
+        uint64_t bits = 0, most = 0, ext = 0;   // ext: the end with the empty objects
         uint32_t al = 1;
+        bool pod = !(c->provided || c->user_dtor || c->defaults || c->hides);
+        c->empty = !c->is_union;
         for (uint32_t i = 0; i < c->nfields && !bad(); i++) {
             Field* f = c->fields[i];
             Type* t = f->t;
             if (t->k == TY_ARRAY && t->n < 0) { if (i + 1 != c->nfields) { fail(c->tok, "only the last member can be an array without a length"); return; } t = t->base; f->t = array(t, 0); }
             if (is_void(t) || t->k == TY_FUNC) { fail(c->tok, "a member cannot have this type:", f->name); return; }
-            const uint64_t size = is_ref(t) ? 8 : f->t->k == TY_ARRAY && f->t->n == 0 ? 0 : size_of(t);
-            uint32_t a = at.packed ? 1 : is_ref(t) ? 8 : align_of(t);
+            if (c->is_union) f->shares = false;
+            const uint8_t tuck = tucked(f);
+            const uint64_t size = is_ref(t) ? 8 : f->t->k == TY_ARRAY && f->t->n == 0 ? 0 : tuck == 1 ? t->cls->used : size_of(t);
+            Type* e = t;
+            while (e->k == TY_ARRAY) e = e->base;
+            const bool loose = at.packed && !f->is_base && (e->k != TY_CLASS || e->cls->pod);
+            uint32_t a = loose ? 1 : is_ref(t) ? 8 : align_of(t);
             if (f->align > a) a = f->align;
+            if (f->is_base || is_ref(t) || (e->k == TY_CLASS && !e->cls->pod)) pod = false;
+            if (tuck) c->odd = true;
+            if (tuck != 2 && !(f->is_bits && !f->width)) c->empty = false;
             if (c->is_union) bits = 0;
             if (f->is_bits) {
                 const uint64_t unit = size * 8;
@@ -866,19 +919,24 @@
                 bits += f->width;
                 if (!f->name) a = 1;
             } else {
-                bits = (bits + 7) / 8 * 8;
-                bits = (bits / 8 + a - 1) / a * a * 8;
-                f->off = (uint32_t)(bits / 8);
-                bits += size * 8;
+                uint64_t off = ((bits + 7) / 8 + a - 1) / a * a;
+                if (tuck == 2 && !clash(c, i, t, 0, ext)) off = 0;
+                else while (!c->is_union && clash(c, i, t, off, ext)) off += a;
+                f->off = (uint32_t)off;
+                if (tuck != 2) bits = (off + size) * 8;
+                if (off + size > ext) ext = off + size;
             }
             if (a > al) al = a;
             if (bits > most) most = bits;
         }
         if (at.align > al) al = at.align;
-        const uint64_t bytes = (most + 7) / 8;
+        uint64_t bytes = (most + 7) / 8;
+        if (ext > bytes) bytes = ext;
         c->align = al;
         c->size = (bytes + al - 1) / al * al;
         if (c->size == 0) c->size = al;   // C++ has no empty objects
+        c->pod = pod;
+        c->used = pod || !bytes ? c->size : bytes;
     }
     __device__ __noinline__ void complete(Class* c) {
         if (c->complete || c->completing || !c->tm || bad()) return;
@@ -927,21 +985,38 @@
         if (a.k == TArg::PACK) { Decl* d = declare(s, q.name, D_PACK, p); d->pack = make<TArg>(); *d->pack = a; d->val = q.k; }
         else if (a.k == TArg::TYPE) declare(s, q.name, D_TYPE, p)->t = a.t;
         else if (a.k == TArg::TEMPLATE) declare(s, q.name, D_TEMPLATE, p)->tm = a.tm;
-        else { Decl* d = declare(s, q.name, D_CONST, p); d->t = a.k == TArg::VALUE ? a.t : t_dep; d->val = a.k == TArg::VALUE ? a.v : (int64_t)i; }
+        else { Decl* d = declare(s, q.name, D_CONST, p); d->t = a.k == TArg::VALUE ? a.t : t_dep; d->val = a.k == TArg::VALUE ? a.v : a.k == TArg::PARAM ? (int64_t)a.n : -1; }
+        (void)i;
     }
     __device__ __noinline__ TArg* own_args(TParam* ps, uint32_t n) {   // the parameters as their own arguments
         TArg* a = make<TArg>(n + 1);
         for (uint32_t i = 0; i < n; i++) {
             if (ps[i].k == TArg::TYPE) { Type w{}; w.k = TY_PARAM; w.n = i; w.pack = ps[i].pack; a[i].k = TArg::TYPE; a[i].t = make_type(w); }
-            else { a[i].k = TArg::PARAM; a[i].n = i; }
+            else if (ps[i].k == TArg::TEMPLATE && !ps[i].pack && i < 16) {   // the same one for each declaration
+                if (!stand_ins[i]) { Template* t = stand_ins[i] = make<Template>(); t->k = 1; t->n = 1; t->stands_in = true; t->at = i; t->scope = global; t->id = ++next_id; }
+                a[i].k = TArg::TEMPLATE; a[i].tm = stand_ins[i];
+            }
+            else { a[i].k = TArg::PARAM; a[i].n = i; a[i].v = ps[i].pack; }
         }
         return a;
     }
+    Template* stand_ins[16];
     __device__ __noinline__ TArg pack_element(Decl* d) {
         if (pack_at >= 0 && (uint32_t)pack_at < d->pack->n) return d->pack->pack[pack_at];
         fail("a pack needs '...' here:", d->name);
         TArg a{}; a.k = TArg::TYPE; a.t = basic[TY_INT];
         return a;
+    }
+    __device__ __noinline__ bool made_value() {   // T(1) or T{}, at the type
+        const State s = save();
+        trial++;
+        Specs sp{};
+        specifiers(sp, false);
+        bool yes = !bad() && (kind() == P_LBC || (kind() == P_LPAR && kind(1) != P_RPAR && kind(1) != P_STAR && kind(1) != P_AND && kind(1) != P_LAND && kind(1) != P_ELL));
+        if (yes && kind() == P_LPAR) { p++; yes = !type_ahead(); }
+        trial--;
+        restore(s);
+        return yes;
     }
     __device__ __noinline__ TArg template_arg() {
         TArg a{};
@@ -949,13 +1024,13 @@
         const bool alone = kind(1) == P_COMMA || kind(1) == P_GT || kind(1) == P_ELL;
         if (d && d->k == D_PACK && alone && !pattern) { a = pack_element(d); p++; return a; }
         if (d && d->k == D_TEMPLATE && d->tm->k == 1 && alone) { a.k = TArg::TEMPLATE; a.tm = d->tm; p++; return a; }
-        if (type_ahead()) {
+        if (type_ahead() && !made_value()) {
             // T() is a function type here, T{} and T(1) are values
             a.k = TArg::TYPE; a.t = type_id_();
             return a;
         }
         if (pattern) {
-            if (d && d->k == D_CONST && d->t == t_dep && alone) { a.k = TArg::PARAM; a.n = (uint32_t)d->val; p++; return a; }
+            if (d && d->k == D_CONST && d->t == t_dep && d->val >= 0 && alone) { a.k = TArg::PARAM; a.n = (uint32_t)d->val; a.v = kind(1) == P_ELL; p++; return a; }
             if (range_depends(p, arg_end())) { a.k = TArg::UNKNOWN; p = arg_end(); return a; }
         }
         const bool was = no_gt;
@@ -987,7 +1062,14 @@
                 if (pattern) {   // A...: the parameter itself, or something that depends
                     const bool simple = end == p + 2;
                     TArg a{};
-                    if (simple) a = template_arg(); else a.k = TArg::UNKNOWN;
+                    Decl* d = simple && kind() == T_ID ? lookup(toks[p].name) : nullptr;
+                    if (d && d->k == D_PACK && d->pack->k == TArg::PACK) {   // of an alias
+                        for (uint32_t i = 0; i < d->pack->n; i++) push(l, d->pack->pack[i]);
+                        p = end;
+                        if (!accept(P_COMMA)) break;
+                        continue;
+                    }
+                    if (simple) a = template_arg(); else { a.k = TArg::UNKNOWN; a.v = 1; }
                     push(l, a);
                 } else {
                     const int64_t many = pack_size(start, end - 1);
@@ -1007,6 +1089,7 @@
     __device__ static bool depends(const TArg& a) {
         if (a.k == TArg::PARAM || a.k == TArg::UNKNOWN) return true;
         if (a.k == TArg::TYPE) return a.t->dep;
+        if (a.k == TArg::TEMPLATE) return a.tm->stands_in;
         for (uint32_t i = 0; a.k == TArg::PACK && i < a.n; i++) if (depends(a.pack[i])) return true;
         return false;
     }
@@ -1033,12 +1116,17 @@
                 restore(st);
                 failed = failed || f;
             } else { fail(deducing ? "a template argument cannot be deduced:" : "this template needs more arguments:", deducing ? ps[i].name : t->name); return a; }
-            if (ps[i].k == TArg::VALUE && a[i].k == TArg::VALUE && ps[i].type && !bad()) {   // the type may not exist: enable_if
+            if (ps[i].k == TArg::VALUE && (a[i].k == TArg::VALUE || (a[i].k == TArg::PACK && a[i].n)) && ps[i].type && !bad()) {   // the type may not exist: enable_if
                 const State st = save();
                 p = ps[i].type; sc = s; no_gt = false;
                 Specs sp{};
                 specifiers(sp, false);
-                if (sp.t && !sp.t->dep && sp.t->k != TY_AUTO) { while (kind() == P_STAR) sp.t = pointer_part(sp.t); a[i].t = sp.t->unq; a[i].v = wrap(a[i].v, a[i].t); }
+                if (sp.t && !sp.t->dep && sp.t->k != TY_AUTO) {
+                    while (kind() == P_STAR) sp.t = pointer_part(sp.t);
+                    TArg* v = a[i].k == TArg::PACK ? make<TArg>(a[i].n) : &a[i];
+                    if (a[i].k == TArg::PACK) { for (uint32_t j = 0; j < a[i].n; j++) v[j] = a[i].pack[j]; a[i].pack = v; }
+                    for (uint32_t j = 0; j < (a[i].k == TArg::PACK ? a[i].n : 1); j++) if (v[j].k == TArg::VALUE) { v[j].t = sp.t->unq; v[j].v = wrap(v[j].v, v[j].t); }
+                }
                 const bool f = failed;
                 restore(st);
                 failed = failed || f;
@@ -1050,7 +1138,7 @@
     }
     __device__ __noinline__ Type* instance_type(Template* t, TArg* args, uint32_t n) {
         if (t->n == 0 && t->k != 2) { fail("this is no template:", t->name); return nullptr; }
-        bool dep = false;
+        bool dep = t->stands_in;
         for (uint32_t i = 0; i < n; i++) dep = dep || depends(args[i]);
         if (dep && t->k == 1) { Type w{}; w.k = TY_SPEC; w.tm = t; w.targs = args; w.nargs = n; return make_type(w); }
         TArg* a = full_args(t, t->params, t->n, args, n, false);
@@ -1081,18 +1169,28 @@
         return same_arg(to, v);
     }
     __device__ __noinline__ bool deduce_arg(const TArg& P, const TArg& A, TArg* out) {
-        if (P.k == TArg::PARAM) return A.k == TArg::VALUE && set_arg(out[P.n], A);
+        if (P.k == TArg::PARAM) return A.k == TArg::VALUE && set_arg(out[P.n], A);   // P.v: it is a pack
         if (P.k == TArg::UNKNOWN) return true;
         if (P.k == TArg::TYPE && P.t->k == TY_PARAM && P.t->pack && A.k == TArg::PACK) return set_arg(out[P.t->n], A);
         if (P.k == TArg::PACK && A.k == TArg::PACK) {
-            if (P.n == 1 && P.pack[0].k == TArg::TYPE && P.pack[0].t->k == TY_PARAM && P.pack[0].t->pack) return set_arg(out[P.pack[0].t->n], A);
+            if (P.n) {   // the last one may be a pack, for all the others
+                const TArg& last = P.pack[P.n - 1];
+                const uint32_t own = P.n - 1;
+                const bool type = last.k == TArg::TYPE && last.t->k == TY_PARAM && last.t->pack, unknown = last.k == TArg::UNKNOWN && last.v;
+                if (type || unknown || (last.k == TArg::PARAM && last.v)) {
+                    if (A.n < own) return false;
+                    for (uint32_t i = 0; i < own; i++) if (!deduce_arg(P.pack[i], A.pack[i], out)) return false;
+                    TArg rest{}; rest.k = TArg::PACK; rest.n = A.n - own; rest.pack = A.pack + own;
+                    return unknown || set_arg(out[type ? last.t->n : last.n], rest);
+                }
+            }
             if (P.n != A.n) return false;
             for (uint32_t i = 0; i < P.n; i++) if (!deduce_arg(P.pack[i], A.pack[i], out)) return false;
             return true;
         }
         if (P.k != A.k) return false;
         if (P.k == TArg::TYPE) return P.t->dep ? deduce(P.t, A.t, out, true) : P.t == A.t;
-        if (P.k == TArg::TEMPLATE) return P.tm == A.tm;
+        if (P.k == TArg::TEMPLATE) return P.tm->stands_in ? set_arg(out[P.tm->at], A) : P.tm == A.tm;
         return P.v == A.v;
     }
     // Finds the template arguments that make P the type A. `exact`: qualifiers have to agree.
@@ -1112,19 +1210,33 @@
         if (P->k == TY_SPEC) {
             if (A->k != TY_CLASS) return false;
             Class* c = A->cls;
-            if (c->tm != P->tm) {
+            if (P->tm->stands_in) { TArg v{}; v.k = TArg::TEMPLATE; v.tm = c->tm; if (!c->tm || !set_arg(out[P->tm->at], v)) return false; }
+            else if (c->tm != P->tm) {
                 complete(c);
                 for (uint32_t i = 0; i < c->nfields; i++) if (c->fields[i]->is_base && deduce(P, c->fields[i]->t, out, exact)) return true;
                 return false;
             }
-            uint32_t at = 0;
+            // the arguments one by one, those in packs too
+            uint32_t n = 0, at = 0;
+            for (uint32_t i = 0; i < c->ntargs; i++) n += c->targs[i].k == TArg::PACK ? c->targs[i].n : 1;
+            TArg* flat = make<TArg>(n + 1);
+            for (uint32_t i = 0; i < c->ntargs; i++) {
+                if (c->targs[i].k != TArg::PACK) { flat[at++] = c->targs[i]; continue; }
+                for (uint32_t j = 0; j < c->targs[i].n; j++) flat[at++] = c->targs[i].pack[j];
+            }
+            at = 0;
             for (uint32_t i = 0; i < P->nargs; i++) {
                 const TArg& q = P->targs[i];
-                if (q.k == TArg::TYPE && q.t->k == TY_PARAM && q.t->pack) { if (at < c->ntargs && c->targs[at].k == TArg::PACK) return set_arg(out[q.t->n], c->targs[at]); return false; }
-                if (at >= c->ntargs || !deduce_arg(q, c->targs[at], out)) return false;
+                if (q.k == TArg::UNKNOWN && q.v) return true;
+                const bool types = q.k == TArg::TYPE && q.t->k == TY_PARAM && q.t->pack;
+                if (types || (q.k == TArg::PARAM && q.v)) {
+                    TArg v{}; v.k = TArg::PACK; v.n = n > at ? n - at : 0; v.pack = flat + at;
+                    return set_arg(out[types ? q.t->n : q.n], v);
+                }
+                if (at >= n || !deduce_arg(q, flat[at], out)) return false;
                 at++;
             }
-            return true;
+            return at == n || !c->tm->params[c->tm->n - 1].pack;   // the others have a default
         }
         if (P->k != A->k) return false;
         switch (P->k) {
@@ -1308,7 +1420,8 @@
         sc = home; pattern = pat;
         if (!ok) return;
         t->name = d.q.name;
-        if (d.q.in && d.q.in != home) { fail(tok, "gpucc wants member templates defined inside their class:", d.q.name); return; }
+        if (d.q.in && d.q.in != home) { fail(tok, "gpucc does not know member templates defined outside of their class:", d.q.name); return; }
+        if (d.q.dep) { fail(tok, "gpucc does not know members of class templates defined outside of the class:", d.q.name); return; }
         if (!d.is_fn) {
             t->k = 3; t->tok = tok;
             declare(home, d.q.name, D_TEMPLATE, tok)->tm = t;
@@ -1326,7 +1439,7 @@
         f->is_method = c && !s.is_static;
         t->pat = f;
         t->is_friend = s.is_friend;
-        if (d.q.kind == F_CTOR) c->ctors = true;
+        if (d.q.kind == F_CTOR) c->ctors = c->provided = true;
         // The same template declared before?
         Decl* old = find(home, f->name);
         for (Decl* o = old; o; o = o->next) if (o->k == D_TEMPLATE && o->tm->k == 0 && o->tm->n == n && o->tm->pat->t == f->t && !o->tm->pat->body) {
@@ -1395,7 +1508,7 @@
         f->at = s.at;
         merge(f->at, d.at);
         f->auto_ret = d.t->k == TY_FUNC && bare(d.t->base)->k == TY_AUTO;
-        while (f->auto_ret && false) { }
+        for (uint32_t i = 0; i < d.t->nargs && d.t->k == TY_FUNC; i++) if (bare_auto(d.t->args[i])) { fail(d.q.tok, "gpucc knows parameters with the type auto only in lambdas:", d.q.name); return f; }
         f->outer = fn;
         push_function(f);
         return f;
@@ -1448,9 +1561,9 @@
     }
     __device__ __noinline__ void special_member(Func* f) {
         Class* c = f->cls;
-        if (f->kind == F_CTOR) { c->ctors = true; if (copies(f)) c->user_copy = true; }
+        if (f->kind == F_CTOR) { c->ctors = true; if (kind() != P_ASSIGN || f->is_explicit) c->provided = true; if (copies(f)) c->user_copy = true; }
         else if (f->kind == F_DTOR) { c->dtor = f; c->user_dtor = true; }
-        else if (f->kind == F_OP && f->op == P_ASSIGN && copies(f)) c->user_assign = true;
+        else if (f->kind == F_OP && f->op == P_ASSIGN && copies(f)) { c->user_assign = true; if (kind() != P_ASSIGN) c->provided = true; }
     }
     __device__ __noinline__ static bool copies(Func* f) {   // takes a reference to its own class
         if (f->t->nargs < 1 || !is_ref(f->t->args[0]) || f->t->args[0]->base->k != TY_CLASS || f->t->args[0]->base->cls != f->cls) return false;

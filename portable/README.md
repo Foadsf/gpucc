@@ -160,14 +160,17 @@ kernel translates the C++ into C, which then takes the usual way through all fou
 * **Works:** classes with constructors, destructors, bases, operators and conversions; overloading; references and moves;
   templates with specializations, packs, deduction and `if constexpr`; lambdas; `constexpr` functions; `auto`, structured
   bindings, range `for`; `new` and `delete`; namespaces; the usual `__builtin` and `__atomic` functions.
-* **Binary interface:** names, calls and classes are those of g++ and clang++ (Itanium ABI), so objects can be mixed. One
+* **Binary interface:** names, calls and classes are those of g++ and clang++ (Itanium ABI), so objects can be mixed. That
+  includes empty bases, members in the padding of a base, and `[[no_unique_address]]`. One
   gap: when the *address* of a template function is taken whose parameters depend on `T` through an array or another
   class template, like `f(Box<T>)`, its name differs from g++'s.
 * **Library:** gpucc brings the headers that need no library: `<cstdint>`, `<cstring>` and the other C ones,
   `<type_traits>`, `<utility>`, `<new>` and a small `<algorithm>`. There is no `<vector>`, `<string>` or `<iostream>`.
 * **Refused with a message:** virtual functions, exceptions, `dynamic_cast` and `typeid`, pointers to members, inherited
-  constructors, explicit instantiations, `initializer_list`, user-defined literals, template lambdas, `[*this]`,
-  static arrays of objects with destructors, `goto` beside objects with destructors, C++ with `-fopenmp`.
+  constructors, explicit instantiations, members of class templates defined outside of the class, pointers as template
+  arguments, deduction of class arguments (`Box b{1}` for `Box<int>`), `auto` parameters outside of lambdas, `initializer_list`, user-defined literals, template
+  lambdas, `[*this]`, static arrays of objects with destructors, `goto` beside objects with destructors, C++ with
+  `-fopenmp`.
 * Exceptions from other compilers' code cannot pass through functions by gpucc: they end the program. So does `new` without
   memory, and there is no `std::nothrow`.
 * `#x` in a macro shows numbers without their separators: `1000` for `1'000`.

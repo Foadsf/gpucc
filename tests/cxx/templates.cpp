@@ -1,4 +1,5 @@
 // Function, class, alias and variable templates, packs, specializations, if constexpr, SFINAE
+#include <utility>
 #include <stdio.h>
 #include <stdint.h>
 
@@ -76,7 +77,65 @@ struct Two { static constexpr int n = 2; };
 template<int N> int number() { return N; }
 template<int N> int fewer() { if constexpr (N > 1) return 1 + fewer<N < 9>(); else return N; }
 
+// Parameters without a name, and templates as parameters
+template<class T, unsigned N> unsigned size_by_ref(T (&)[N]) { return N; }
+template<class R, class A> int result_size(R (*)(A)) { return sizeof(R); }
+static short halve(int x) { return (short)(x / 2); }
+static int twice_of(int (&)[2], int (*)(int)), pair_of[2];
+static int twice_of(int (&a)[2], int (*f)(int)) { return 2 * f(a[0]); }
+template<class T> struct Holder { T v; };
+template<class T, class U> struct Couple { T a; U b; };
+template<template<class> class H, class T> int hold(H<T>);
+template<template<class> class H, class T> int hold(H<T> h) { return sizeof(h.v); }
+template<class T> struct Parts;
+template<template<class, class> class H, class A, class B> struct Parts<H<A, B>> { using first = A; static constexpr int n = sizeof(B); };
+
+// Packs of values, packs behind other arguments, aliases, decltype(auto)
+namespace packs {
+template<int... I> struct Seq { };
+template<int N, int... I> struct Make : Make<N - 1, N - 1, I...> { };
+template<int... I> struct Make<0, I...> { using type = Seq<I...>; };
+template<int F, int... R> int head(Seq<F, R...>) { return F * 10 + sizeof...(R); }
+template<int... I> int count(Seq<I...>, Seq<(I * 2)...>) { return sizeof...(I); }
+template<class T, T... V> struct Values { static constexpr int n = sizeof...(V); };
+template<class T> struct Sum;
+template<class T, T A, T... V> struct Sum<Values<T, A, V...>> { static constexpr T v = A + Sum<Values<T, V...>>::v; };
+template<class T> struct Sum<Values<T>> { static constexpr T v = 0; };
+template<class T, class A, class B> struct Join;
+template<class T, T... I, T... J> struct Join<T, Values<T, I...>, Values<T, J...>> { typedef Values<T, I..., (T(sizeof...(I)) + J)...> type; };
+static_assert(std::is_same_v<Join<long, Values<long, 0, 1>, Values<long, long(0)>>::type, Values<long, 0, 1, 2>>);
+template<class... T, unsigned long... I> int backwards(std::index_sequence<I...>, T... t) { int a[] = {t...}; int s = 0; ((s = s * 10 + a[sizeof...(I) - 1 - I]), ...); return s; }
+static_assert(std::is_same_v<std::make_index_sequence<5>, std::index_sequence<0, 1, 2, 3, 4>> && std::make_integer_sequence<int, 300>::size() == 300);
+template<class A, int N> struct Array { A d[N]; };
+template<int K, class B> using Turned = Array<B, K>;
+template<class T, int M> int length_of(Turned<M, T>&) { return M * 10 + sizeof(T); }
+template<class... T> struct Tuple;
+template<> struct Tuple<> { int size() const { return 0; } };
+template<class H, class... T> struct Tuple<H, T...> : Tuple<T...> { H h; Tuple(H a, T... t) : Tuple<T...>(t...), h(a) { } int size() const { return 1 + Tuple<T...>::size(); } };
+template<int N, class H, class... T> auto& get(Tuple<H, T...>& t) { if constexpr (N == 0) return t.h; else return get<N - 1>(static_cast<Tuple<T...>&>(t)); }
+}
+static int shared = 5;
+static int& reference() { return shared; }
+static int value() { return shared; }
+struct Way { int m = 3; int& r = m; decltype(auto) a() { return (m); } decltype(auto) b() { return m; } decltype(auto) c() { return r; } auto d() -> decltype(auto) { return m; } };
+static decltype(auto) onward() { return reference(); }
+template<class F> decltype(auto) calls(F f) { return f(); }
+
 int main() {
+    {
+        using namespace packs;
+        CHECK(head(Seq<4, 5, 6>{}) == 42 && head(Seq<7>{}) == 70 && head(Make<3>::type{}) == 2 && count(Seq<1, 2>{}, Seq<2, 4>{}) == 2 && Sum<Values<int, 1, 2, 3>>::v == 6);
+        CHECK(backwards(std::make_index_sequence<3>{}, 1, 2, 3) == 321);
+        Array<short, 3> a; CHECK(length_of(a) == 32);
+        Tuple<int, char, double> t(1, 'a', 2.5); get<1>(t) = 9; get<2>(t) *= 2;
+        CHECK(get<0>(t) == 1 && get<1>(t) == 9 && get<2>(t) == 5 && t.size() == 3 && sizeof t == 16);
+    }
+    {
+        onward() = 7; decltype(auto) x = reference(); x++; decltype(auto) y = value(); y = 1; Way w; w.a() = 9; w.c()++; calls(reference) += 2; CHECK(shared == 10 && w.b() + w.d() == 20);
+        decltype(auto) z = shared; z = 0; CHECK(shared == 10 && y == 1 && z == 0);
+    }
+    { int five[5]; CHECK(size_by_ref(five) == 5 && result_size(halve) == 2); pair_of[0] = 4; CHECK(twice_of(pair_of, [](int x) { return x + 1; }) == 10); }
+    CHECK(hold(Holder<short>{3}) == 2 && hold<Holder>(Holder<char>{1}) == 1 && Parts<Couple<char, long>>::n == 8 && sizeof(Parts<Couple<char, long>>::first) == 1);
     CHECK(number<1 < 2>() == 1 && number<Two::n < 2>() == 0 && number<(Two::n < 3) + 4>() == 5 && fewer<4>() == 2);
     CHECK(largest(3, 4) == 4 && largest<double>(3, 4.5) == 4.5 && largest('a', 'b') == 'b');
     int v[7];

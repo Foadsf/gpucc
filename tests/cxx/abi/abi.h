@@ -26,3 +26,16 @@ extern int global_number;
 namespace shapes { extern const int in_namespace; extern Point origin; }
 extern "C" int c_name(Point);
 int run_calls();
+
+// Classes that share the padding of their bases, and empty ones, in registers and in memory
+struct Nothing { };
+class Closed { public: int a; char b; int sum() const { return a + b + hidden; } void hide(short x) { hidden = x; } private: short hidden; };
+struct Tight : Closed, Nothing { char c; };
+struct Half : Nothing { float f; double d; };
+struct Pads { [[no_unique_address]] Nothing n; long l; };
+int empties(Nothing, int a, Nothing, double d, Tight t, Half h, Pads p, Nothing);
+Tight tight(int a);
+Half half(float f);
+Pads pads(long l);
+void copy_base(Closed& to, const Closed& from);
+int through(int (*f)(Nothing, int, Half), int x);

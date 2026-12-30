@@ -76,7 +76,19 @@ static int eat(Loud l) { return l.id; }
 static int look(const Loud& l) { return l.id; }
 static int leave_early(int k) { Loud a(1); for (int i = 0; i < 3; i++) { Loud b(20 + i); if (i == k) return b.id; if (i == 1) break; } Loud c(3); return 0; }
 
+// Members that change in constant objects
+struct Counted { int v; mutable int hits; int get() const { hits++; return v; } };
+static const Counted counted{5, 0}, several[2] = {{1, 2}, {3, 4}};
+
+// Default values that use other members of an aggregate
+struct Linked { int a; int b = a * 2; int* p = &b; int c = *p + 1; };
+static Linked linked{4};
+struct Doubled { int a; int b = a * 2; };
+constexpr Doubled doubled{5}; static_assert(doubled.b == 10);
+
 int main() {
+    { Linked l{3}, m{1, 1}; CHECK(l.b == 6 && l.p == &l.b && l.c == 7 && m.c == 2 && linked.c == 9 && linked.p == &linked.b); }
+    { const Counted own{6, 1}; counted.hits = 3; several[1].hits++; CHECK(counted.get() + own.get() == 11 && counted.hits == 4 && own.hits == 2 && several[1].get() + several[1].hits == 9); }
     Point p;
     CHECK(p.sum() == 3 && p.move(1, 1).move(1, 0).sum() == 6);
     Point q{4}, r = {5, 6};

@@ -10,6 +10,8 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 **Wrong code of 0.2.0 fixed**
 
 * Static initial values with `c ? a : b`: a chosen address or string became a null pointer, without a message.
+* Static initial values such as `&((struct s *)&x)->y` became a wrong address, and `int a = b;` outside functions, with a
+  variable `b`, was accepted. The first now works, the second is an error.
 * A chain of 32 or more `static inline` functions that call each other stopped the compiler forever.
 * Attributes (`packed`, `aligned`, `cleanup`, `constructor` and all others) had no effect after a header of glibc.
 * `constructor` and `destructor` functions never ran. `cleanup` functions did not run after `goto` or after an assignment

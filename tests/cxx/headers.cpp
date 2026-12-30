@@ -49,6 +49,7 @@ int main() {
     auto p = std::make_pair(1, 2.5);
     CHECK(p.first == 1 && p.second == 2.5 && p == std::pair<int, double>(1, 2.5) && std::pair<int, int>(1, 2) < std::pair<int, int>(1, 3));
     CHECK(std::abs(-3) == 3 && std::abs(-2.5) == 2.5 && std::sqrt(4.0f) == 2.0f && sizeof(std::sqrt(4.0f)) == 4 && std::floor(2.7) == 2 && std::isnan(NAN) && !std::isinf(1.0) && std::pow(2.0, 10) == 1024);
+    CHECK(std::sqrt(4) == 2 && std::pow(2, 10) == 1024 && sizeof(std::pow(2.0f, 3)) == 8 && sizeof(std::pow(2.0f, 3.0f)) == 4 && std::fmax(1, 2.5) == 2.5 && std::floor(7u) == 7 && std::pow(2.0, 3) == 8);
     CHECK(std::strlen("abc") == 3 && std::isdigit('4') && INT_MAX == 2147483647 && std::memcmp("a", "a", 1) == 0);
     std::size_t n = 0; std::nullptr_t none = nullptr;
     CHECK(n == 0 && none == nullptr);

@@ -275,11 +275,13 @@
         o = was;
     }
     __device__ bool by_pointer_now(Type* t) { return t->k == TY_CLASS && (complete(t->cls), t->cls->complete) && by_pointer(t); }
+    // An empty object is no argument in the ABI: C gets neither the parameter nor the value
+    __device__ bool no_argument(Type* t) { return t->k == TY_CLASS && (complete(t->cls), t->cls->complete) && t->cls->empty && !by_pointer(t); }
     __device__ __noinline__ void parameter_types(Type* t, bool mem_ret) {
         wc('(');
         bool any = false;
         if (mem_ret) { type(t->base); wc('*'); any = true; }
-        for (uint32_t i = 0; i < t->nargs; i++) { if (any) wc(','); type(t->args[i]); if (by_pointer_now(t->args[i])) wc('*'); any = true; }
+        for (uint32_t i = 0; i < t->nargs; i++) if (!no_argument(t->args[i])) { if (any) wc(','); type(t->args[i]); if (by_pointer_now(t->args[i])) wc('*'); any = true; }
         if (t->variadic) w(any ? ",..." : ""); else if (!any) w("void");
         wc(')');
     }
@@ -291,24 +293,37 @@
         if (!c->complete) { if (!bad()) fail(c->tok, "this class is needed, but has no definition:", c->name); return; }
         c->emitted = 2;
         for (uint32_t i = 0; i < c->nfields; i++) need_type(c->fields[i]->t, true);
+        for (uint32_t i = 0; i < c->nfields; i++) if (tucked(c->fields[i]) == 1) need_part(c->fields[i]->t->cls);
         Buf* was = o;
         o = &text_types;
         tag(c);
         w("{");
         bool packed = false;
         uint32_t natural = 1;
+        uint64_t bits = 0;
+        uint32_t pads = 0;
         for (uint32_t i = 0; i < c->nfields; i++) {
             Field* f = c->fields[i];
+            const uint8_t tuck = tucked(f);
+            if (tuck == 2) continue;
             const uint32_t a = is_ref(f->t) ? 8 : align_of(f->t);
-            if (!f->is_bits && f->off % a) packed = true;
+            if (!f->is_bits) {
+                if (f->off % a) packed = true;
+                const uint64_t end = (bits + 7) / 8, m = f->align > a ? f->align : a;
+                if (c->odd && f->off > (end + m - 1) / m * m) pad_c(f->off - end, pads++);
+                bits = 8 * ((uint64_t)f->off + (tuck ? f->t->cls->used : size_of(f->t)));
+            } else if (f->width) bits = 8 * (uint64_t)f->off + f->bit + f->width;
+            else bits = (bits + 8 * size_of(f->t) - 1) / (8 * size_of(f->t)) * (8 * size_of(f->t));
             if (a > natural) natural = a;
-            declare_c(f->t, nullptr, f, 0);
-            if (f->is_bits) { wc(':'); wu(f->width); }
+            field_c(f, tuck == 1);
+            if (tuck == 1 && !(f->off % a) && f->align <= a) { w(" __attribute__((aligned("); wu(a); w(")))"); }
             if (f->align > a) { w(" __attribute__((aligned("); wu(f->align); w(")))"); if (f->align > natural) natural = f->align; }
             wc(';');
         }
         if (!c->nfields) w("char e;");
         else if (natural > c->align) packed = true;
+        const uint64_t end = (bits + 7) / 8;
+        if (c->odd && (end + c->align - 1) / c->align * c->align < c->size) pad_c(c->used - end, pads);
         wc('}');
         if (packed) w("__attribute__((packed))");
         if (c->align > natural || packed) { w("__attribute__((aligned("); wu(c->align); w(")))"); }
@@ -316,6 +331,52 @@
         if (check_layout) { w("_Static_assert(sizeof("); tag(c); w(")=="); wu(c->size); w(",\"size of "); if (c->name) wn(c->name); w("\");\n"); }
         o = was;
     }
+    __device__ __noinline__ void field_c(Field* f, bool part) {
+        if (part) { tag(f->t->cls); w("_part "); field_name(f); } else declare_c(f->t, nullptr, f, 0);
+        if (f->is_bits) { wc(':'); wu(f->width); }
+    }
+    __device__ void pad_c(uint64_t n, uint32_t no) { w("char _pad"); wu(no); wc('['); wu(n); w("];"); }
+    // Where others use the padding of a class, its place in their struct has another type: the same members, and nothing
+    // behind them. Its objects are accessed through a pointer to the class itself, see sub_begin.
+    __device__ __noinline__ void need_part(Class* c) {
+        if (c->part) return;
+        c->part = 1;
+        for (uint32_t i = 0; i < c->nfields; i++) if (tucked(c->fields[i]) == 1) need_part(c->fields[i]->t->cls);
+        Buf* was = o;
+        o = &text_types;
+        tag(c); w("_part{");
+        uint64_t bits = 0;
+        uint32_t pads = 0;
+        for (uint32_t i = 0; i < c->nfields; i++) {
+            Field* f = c->fields[i];
+            const uint8_t tuck = tucked(f);
+            if (tuck == 2 || (f->is_bits && !f->width)) continue;
+            const uint64_t at = 8 * (uint64_t)f->off + (f->is_bits ? f->bit : 0);
+            if (c->is_union) bits = at;
+            if (at > bits && (bits + 7) / 8 * 8 < at) pad_c((at - bits) / 8, pads++); else if (at > bits) w("char:0;");
+            field_c(f, tuck == 1);
+            wc(';');
+            const uint64_t end = at + (f->is_bits ? f->width : 8 * (tuck ? f->t->cls->used : is_ref(f->t) ? 8 : f->t->k == TY_ARRAY && f->t->n == 0 ? 0 : size_of(f->t)));
+            if (end > bits) bits = end;
+        }
+        if ((bits + 7) / 8 < c->used) pad_c(c->used - (bits + 7) / 8, pads);
+        w("}__attribute__((packed));\n");
+        o = was;
+    }
+    // Around the C code of the object that has the member f
+    __device__ __noinline__ void sub_begin(Field* f) {
+        const uint8_t tuck = tucked(f);
+        if (!tuck) return;
+        w("(*("); type(f->t); w("*)"); w(tuck == 2 ? "((char*)&" : "&");
+    }
+    __device__ __noinline__ void sub_end(Field* f) {
+        const uint8_t tuck = tucked(f);
+        if (tuck == 2) { wc('+'); wu(f->off); w("))"); return; }
+        wc('.'); field_name(f);
+        if (tuck) wc(')');
+    }
+    __device__ static bool by_name(Class* c) { return c->is_union || c->odd || c->used < c->size; }   // its struct can have padding of its own
+    __device__ static bool left_out(Field* f) { return (f->is_bits && !f->name) || tucked(f) == 2; }    // no part of a list of values
     bool check_layout;
     __device__ __noinline__ void type(Type* t) {
         const char* s = nullptr;
@@ -396,8 +457,9 @@
         if (mem_ret) { type(t->base); w("*"); if (names) w(" _r"); any = true; }
         if (f->is_method) { if (any) wc(','); need_class(f->cls, true); tag(f->cls); wc('*'); if (names) { wc(' '); wn(link_name(this_var(f))); } any = true; }
         for (uint32_t i = 0; i < t->nargs; i++) {
-            if (any) wc(',');
             Type* a = t->args[i];
+            if (no_argument(a)) continue;
+            if (any) wc(',');
             type(a);
             if (by_pointer(a)) wc('*');
             if (names) { wc(' '); if (f->params[i].var) wn(link_name(f->params[i].var)); else { w("_a"); wu(i); } }
@@ -415,7 +477,8 @@
         if (v->fn && v->is_static) return;   // written where it is declared
         need_type(v->t, v->defined || v->t->k != TY_CLASS);
         const bool own = v->defined || v->is_inline;
-        Buf* was = o;
+        Buf *was = o, *decls = temps_to;   // a function may be in the middle of its code
+        List<Temp>* ends = pending;
         if (!own) {
             o = &text_protos;
             w("extern ");
@@ -425,7 +488,7 @@
             if (t->k == TY_ARRAY && t->n < 0) { type(t->base); wc(' '); wn(link_name(v)); w("[]"); } else declare_c(t, link_name(v), nullptr, 0);
             w(";\n");
         } else define(v);
-        o = was;
+        o = was; temps_to = decls; pending = ends;
     }
     // The definition of a variable that exists all the time
     __device__ __noinline__ void define(Var* v) {
@@ -463,13 +526,19 @@
         }
     }
     __device__ void use_hidden(Var* h) { Buf* was = o; use(h); o = was; }
+    __device__ __noinline__ bool has_mutable(Type* t) {   // a constant of this class still has to be in writable memory
+        while (t->k == TY_ARRAY) t = t->base;
+        if (t->k != TY_CLASS) return false;
+        for (uint32_t i = 0; i < t->cls->nfields; i++) if (t->cls->fields[i]->is_mutable || has_mutable(t->cls->fields[i]->t)) return true;
+        return false;
+    }
     __device__ __noinline__ void definition_head(Var* v, bool shared, bool constant) {
         if (shared && !v->at.weak) w("__attribute__((weak)) ");
         attributes_c(v->at, false);
         if (v->is_tls) w("__thread ");
         Type* e = v->t;
         while (e->k == TY_ARRAY) e = e->base;
-        if (constant && (e->cv & CV_CONST) && v->e) w("const ");
+        if (constant && (e->cv & CV_CONST) && v->e && !has_mutable(e)) w("const ");
         if (v->at.align) { w("__attribute__((aligned("); wu(v->at.align); w("))) "); }
         declare_c(v->t, link_name(v), nullptr, 0);
     }
@@ -494,6 +563,7 @@
         if (bad()) return false;
         if (e->k == E_AGG) {
             if (e->c) return false;
+            if (e->fn) { int64_t* q = make<int64_t>(cells_of(t)); return evaluate(e, q) && cells_c(q, t); }
             wc('{');
             bool any = false;
             if (e->t->k == TY_ARRAY) {
@@ -505,10 +575,10 @@
             Class* c = e->t->cls;
             for (uint32_t i = 0; i < c->nfields && i < e->n; i++) {
                 Field* f = c->fields[i];
-                if (f->is_bits && !f->name) continue;
+                if (left_out(f)) continue;
                 if (c->is_union && !e->list[i]) continue;
                 if (any) wc(',');
-                if (c->is_union) { wc('.'); field_name(f); wc('='); }
+                if (by_name(c)) { wc('.'); field_name(f); wc('='); }
                 if (!e->list[i]) zero_c(f->t); else if (!fixed(e->list[i], f->t)) return false;
                 any = true;
             }
@@ -530,7 +600,13 @@
         return true;
     }
     __device__ __noinline__ void zero_c(Type* t) {
-        if (t->k == TY_CLASS || t->k == TY_ARRAY) { wc('{'); Type* f = t->k == TY_ARRAY ? t->base : nullptr; if (t->k == TY_CLASS) { Class* c = t->cls; for (uint32_t i = 0; i < c->nfields && !f; i++) if (!c->fields[i]->is_bits || c->fields[i]->name) f = c->fields[i]->t; } if (f && !is_ref(f) && !(f->k == TY_ARRAY && f->n == 0)) zero_c(f); else wc('0'); wc('}'); }
+        if (t->k == TY_CLASS || t->k == TY_ARRAY) {
+            wc('{');
+            Type* f = t->k == TY_ARRAY ? t->base : nullptr;
+            if (t->k == TY_CLASS) for (uint32_t i = 0; i < t->cls->nfields && !f; i++) if (!left_out(t->cls->fields[i])) { f = t->cls->fields[i]->t; if (by_name(t->cls) && !is_ref(f) && !(f->k == TY_ARRAY && f->n == 0)) { wc('.'); field_name(t->cls->fields[i]); wc('='); } }
+            if (f && !is_ref(f) && !(f->k == TY_ARRAY && f->n == 0)) zero_c(f); else wc('0');
+            wc('}');
+        }
         else wc('0');
     }
     __device__ __noinline__ void cell_c(int64_t v, Type* t) {
@@ -588,9 +664,10 @@
             wc('{');
             bool any = false;
             for (uint32_t i = 0; i < c->nfields; i++) {
-                if (c->fields[i]->is_bits && !c->fields[i]->name) continue;
+                if (left_out(c->fields[i])) continue;
                 if (c->is_union && c->nfields > 1) { bool z = true; for (uint64_t k = 0; k < c->cells; k++) z = z && !q[k]; if (!z) return false; }   // which member?
                 if (any) wc(',');
+                if (by_name(c)) { wc('.'); field_name(c->fields[i]); wc('='); }
                 if (!cells_c(q + c->fields[i]->cell, c->fields[i]->t)) return false;
                 any = true;
                 if (c->is_union) break;
@@ -637,7 +714,7 @@
             case E_STR: string_c(e); return;
             case E_FUNC: { Buf* was = o; Name* n = address_name(e->fn); o = was; wn(n); return; }
             case E_VAR: { Buf* was = o; use(e->var); o = was; wn(link_name(e->var)); return; }
-            case E_MEMBER: object_c(e->a); wc('.'); field_name(e->field); return;
+            case E_MEMBER: sub_begin(e->field); object_c(e->a); sub_end(e->field); return;
             default: w("(*"); address_c(e->a); wc(')'); return;
         }
     }
@@ -669,7 +746,7 @@
         switch (q->k) {
             case PL_VAR: wn(link_name(q->v)); return;
             case PL_TEMP: w("_t"); wu(q->i); return;
-            case PL_FIELD: place(q->up); wc('.'); field_name(q->f); return;
+            case PL_FIELD: sub_begin(q->f); place(q->up); sub_end(q->f); return;
             case PL_ITEM: place(q->up); wc('['); wu(q->i); wc(']'); return;
             case PL_LOOP: place(q->up); w("[_i"); wu(q->i); wc(']'); return;
             case PL_THIS: w("(*"); wn(link_name(this_var(q->v->fn))); wc(')'); return;
@@ -719,7 +796,7 @@
     // Can `e` stand in the braces of a declaration?
     __device__ __noinline__ bool simple(Expr* e) {
         if (e->k == E_AGG) {
-            if (e->c) return false;
+            if (e->c || e->fn) return false;
             if (e->t->k == TY_CLASS) { Class* c = e->t->cls; for (uint32_t i = 0; i < c->nfields; i++) if (c->fields[i]->t->k == TY_ARRAY && c->fields[i]->t->n == 0) return false; }
             if (e->n > 4096) return false;
             for (uint32_t i = 0; i < e->n; i++) if (e->list[i] && !simple(e->list[i])) return false;
@@ -739,25 +816,31 @@
             Class* c = e->t->cls;
             for (uint32_t i = 0; i < c->nfields && i < e->n; i++) {
                 Field* f = c->fields[i];
-                if ((f->is_bits && !f->name) || (c->is_union && !e->list[i])) continue;
+                if (left_out(f) || (c->is_union && !e->list[i])) continue;
                 if (any) wc(',');
-                if (c->is_union) { wc('.'); field_name(f); wc('='); }
+                if (by_name(c)) { wc('.'); field_name(f); wc('='); }
                 if (e->list[i]) braces(e->list[i]); else zero_c(f->t);
                 any = true;
             }
         }
-        if (!any) zero_first(e->t);
+        if (!any) wc('0');
         wc('}');
     }
-    __device__ void zero_first(Type* t) { (void)t; if (t->k == TY_CLASS && t->cls->nfields && !is_ref(t->cls->fields[0]->t)) zero_c(t->cls->fields[0]->t); else if (t->k == TY_ARRAY) zero_c(t->base); else wc('0'); }
     __device__ __noinline__ void clear(Place* at) { w("__builtin_memset(&"); place(at); w(",0,sizeof("); place(at); w("))"); }
     // An expression in C that makes the value of e at a place
     __device__ __noinline__ void put(Place* at, Expr* e) {
         Type* t = e->t;
         if (bad()) return;
+        // An empty object may have the address of another one: nothing is written
+        if (t->k == TY_CLASS && t->cls->empty && !(e->k == E_CTOR || e->k == E_COMMA || e->k == E_COND || (e->k == E_CALL && by_pointer(t)) || (e->k == E_AGG && !simple(e)))) {
+            need_type(t, true);
+            wc('('); if (e->k == E_AGG || e->k == E_ZERO) wc('0'); else effect(e); wc(')');
+            return;
+        }
         switch (e->k) {
             case E_CTOR: {
                 use(e->fn);
+                before_call(e);
                 wn(link_name(e->fn)); w("(&"); place(at);
                 rest_of_args(e, true);
                 return;
@@ -783,12 +866,13 @@
             case E_COPY: if (t->k == TY_ARRAY) { w("__builtin_memcpy(&"); place(at); w(",&"); lval(e->a); w(",sizeof("); place(at); w("))"); return; } break;
             case E_AGG: {
                 if (simple(e) && t->k == TY_CLASS && !t->cls->is_union) { need_type(t, true); place(at); w("=("); type(t); wc(')'); braces(e); return; }
+                if (e->fn) { need_type(t, true); w("({"); type(e->fn->this_var->t); wc(' '); wn(link_name(e->fn->this_var)); w("=&"); place(at); wc(';'); }
                 wc('(');
                 bool any = false, rest = false;
                 if (t->k == TY_CLASS) {
                     Class* c = t->cls;
                     for (uint32_t i = 0; i < c->nfields; i++) rest = rest || !(i < e->n && e->list[i]);
-                    if (rest || !c->nfields) { clear(at); any = true; }
+                    if ((rest || !c->nfields) && !c->empty) { clear(at); any = true; }
                     for (uint32_t i = 0; i < c->nfields && i < e->n; i++) {
                         if (!e->list[i]) continue;
                         if (any) wc(',');
@@ -813,6 +897,7 @@
                 }
                 if (!any) wc('0');
                 wc(')');
+                if (e->fn) w(";0;})");
                 return;
             }
             default: break;
@@ -824,8 +909,18 @@
 
     // ---- expressions
     __device__ __noinline__ void rest_of_args(Expr* e, bool any) {   // , a, b)
-        for (uint32_t i = 0; i < e->n; i++) { if (any) wc(','); argument(e->list[i]); any = true; }
+        for (uint32_t i = 0; i < e->n; i++) if (!no_argument(e->list[i]->t)) { if (any) wc(','); argument(e->list[i]); any = true; }
         wc(')');
+        if (e->flag) wc(')');
+    }
+    // In front of a call: what makes the empty arguments, which are not passed
+    __device__ __noinline__ void before_call(Expr* e) {
+        e->flag = false;
+        for (uint32_t i = 0; i < e->n; i++) if (no_argument(e->list[i]->t) && (e->list[i]->k == E_CTOR || e->list[i]->k == E_CALL || e->list[i]->k == E_COMMA || e->list[i]->k == E_COND || (e->list[i]->k == E_AGG && !simple(e->list[i])) || (e->list[i]->k == E_COPY && has_effects(e->list[i]->a)))) {
+            if (!e->flag) wc('(');
+            e->flag = true;
+            effect(e->list[i]); wc(',');
+        }
     }
     __device__ __noinline__ void argument(Expr* e) {
         if (by_pointer(e->t)) { wc('('); const uint32_t id = to_temp(e); w("&_t"); wu(id); wc(')'); return; }
@@ -833,6 +928,7 @@
     }
     __device__ __noinline__ void call_c(Expr* e, Place* at) {
         const bool mem_ret = by_pointer(e->t);
+        before_call(e);
         if (e->fn) { use(e->fn); if (e->t->k == TY_CLASS) need_type(e->t, true); wn(link_name(e->fn)); } else { need_type(e->t, true); val(e->b); }
         wc('(');
         bool any = false;
@@ -873,7 +969,8 @@
                 return;
             case E_COND: wc('('); val(e->a); wc('?'); if (is_void(e->t)) { effect(e->b); wc(':'); effect(e->c); } else { val(e->b); wc(':'); val(e->c); } wc(')'); return;
             case E_COMMA: wc('('); effect(e->a); wc(','); if (is_void(e->t)) effect(e->b); else val(e->b); wc(')'); return;
-            case E_ASSIGN: if (e->op != P_ASSIGN) stepped(e->a->t); wc('('); lval(e->a); w(op_text(e->op)); val(e->b); wc(')'); return;
+            case E_ASSIGN: if (partial(e)) { w("(*"); addr(e); wc(')'); return; }
+                if (e->op != P_ASSIGN) stepped(e->a->t); wc('('); lval(e->a); w(op_text(e->op)); val(e->b); wc(')'); return;
             case E_INCDEC: stepped(e->a->t); wc('('); if (!e->post) w(e->op == P_INC ? "++" : "--"); lval(e->a); if (e->post) w(e->op == P_INC ? "++" : "--"); wc(')'); return;
             case E_CALL:
                 if (by_pointer(e->t)) break;
@@ -921,13 +1018,15 @@
             case E_MEMBER: {
                 need_type(e->a->t, true);
                 Expr* a = e->a;
-                if (a->k == E_DEREF && a->a->k == E_VAR) { val(a->a); w("->"); } else { lval(a); wc('.'); }
-                field_name(e->field);
+                if (a->k == E_DEREF && a->a->k == E_VAR && !tucked(e->field)) { val(a->a); w("->"); field_name(e->field); return; }
+                sub_begin(e->field); lval(a); sub_end(e->field);
                 return;
             }
             default: w("(*"); addr(e); wc(')'); return;
         }
     }
+    // An assignment to an object that may be a part of another one, which has something in the padding
+    __device__ static bool partial(Expr* e) { return e->op == P_ASSIGN && e->vc && e->a->t->k == TY_CLASS && e->a->k != E_VAR && (e->a->t->cls->empty || e->a->t->cls->used < e->a->t->cls->size); }
     // Its address
     __device__ __noinline__ void addr(Expr* e) {
         Deeper deeper(this);
@@ -944,6 +1043,13 @@
             case E_ASSIGN: case E_INCDEC: {
                 if (!e->vc) break;
                 const uint32_t id = new_temp(ptr(e->a->t));
+                if (e->k == E_ASSIGN && partial(e)) {
+                    w("(_t"); wu(id); wc('='); addr(e->a); wc(',');
+                    const uint32_t from = to_temp(e->b);
+                    if (!e->a->t->cls->empty) { w("__builtin_memcpy(_t"); wu(id); w(",&_t"); wu(from); wc(','); wu(e->a->t->cls->used); w("),"); }
+                    w("_t"); wu(id); wc(')');
+                    return;
+                }
                 w("(_t"); wu(id); wc('='); addr(e->a); wc(',');
                 if (e->k == E_INCDEC) w(e->op == P_INC ? "++" : "--");
                 w("*_t"); wu(id);
@@ -1260,7 +1366,7 @@
                 Expr* x = field_or_base(other, m, tok); x->vc = other->vc;
                 Expr* y = field_or_base(self, m, tok);
                 if (is_ref(m->t)) { fail(tok, "this class cannot be assigned:", c->name); break; }
-                if (m->t->k == TY_ARRAY) { if (!trivial_assign(m->t)) { fail(tok, "gpucc cannot assign this array member:", m->name); break; } push(l, st(ST_EXPR, tok, bytes(y, x, m->t, tok))); }
+                if (m->t->k == TY_ARRAY) array_assign(l, y, x, m->t, tok);
                 else push(l, st(ST_EXPR, tok, assign(P_ASSIGN, y, x, tok)));
             }
             Stmt* r = st(ST_RETURN, tok, ex(E_BOUND, f->t->base, 0, tok, self));
@@ -1272,13 +1378,24 @@
         failed = failed || fl;
     }
     __device__ __noinline__ Expr* field_or_base(Expr* obj, Field* m, uint32_t tok) { Expr* x = ex(E_MEMBER, is_ref(m->t) ? m->t : qual(m->t, obj->t->cv), 1, tok, obj); x->field = m; return x; }
+    __device__ __noinline__ Expr* item(Expr* x, uint32_t i, uint32_t tok) {   // x[i], of the same kind as x
+        Expr* it = ex(E_DEREF, x->t->base, x->vc, tok, ex(E_BIN, ptr(x->t->base), 0, tok, ex(E_DECAY, ptr(x->t->base), 0, tok, x), int_ex(i, basic[TY_LONG], tok)));
+        it->a->op = P_PLUS;
+        return it;
+    }
+    __device__ __noinline__ void array_assign(List<Stmt*>& l, Expr* to, Expr* from, Type* t, uint32_t tok) {
+        if (trivial_assign(t)) { push(l, st(ST_EXPR, tok, bytes(to, from, t, tok))); return; }
+        for (uint32_t i = 0; i < (uint32_t)t->n && !bad(); i++) {
+            if (t->base->k == TY_ARRAY) array_assign(l, item(to, i, tok), item(from, i, tok), t->base, tok);
+            else push(l, st(ST_EXPR, tok, assign(P_ASSIGN, item(to, i, tok), item(from, i, tok), tok)));
+        }
+    }
     __device__ __noinline__ Expr* array_copy(Expr* x, Type* t, uint32_t tok) {
         if (trivial_copy(t)) return ex(E_COPY, t->unq, 0, tok, x);
         Expr* e = ex(E_AGG, t->unq, 0, tok);
         e->n = (uint32_t)t->n; e->list = make<Expr*>(e->n + 1);
         for (uint32_t i = 0; i < e->n && !bad(); i++) {
-            Expr* it = ex(E_DEREF, qual(t->base, x->t->base->cv), x->vc, tok, ex(E_BIN, ptr(x->t->base), 0, tok, ex(E_DECAY, ptr(x->t->base), 0, tok, x), int_ex(i, basic[TY_LONG], tok)));
-            it->a->op = P_PLUS;
+            Expr* it = item(x, i, tok);
             e->list[i] = t->base->k == TY_ARRAY ? array_copy(it, t->base, tok) : convert(it, t->base->unq);
         }
         return e;
@@ -1308,7 +1425,7 @@
             wn(link_name(f->outer)); wc('(');
             if (mem_ret) w("_r,");
             w("(void*)0");
-            for (uint32_t i = 0; i < f->nparams; i++) { w(",_a"); wu(i); }
+            for (uint32_t i = 0; i < f->nparams; i++) if (!no_argument(f->t->args[i])) { w(",_a"); wu(i); }
             w(");\n");
         } else {
             if (f->kind == F_CTOR) {
@@ -1336,7 +1453,7 @@
                     Func* d = dtor_of(e->cls);
                     use(d);
                     if (m->t->k == TY_ARRAY) { w("for(unsigned long _n="); wu(n); w(";_n--;)"); }
-                    wn(link_name(d)); w("(("); type(ptr(e)); w(")&"); wn(link_name(this_var(f))); w("->"); field_name(m); w(m->t->k == TY_ARRAY ? "+_n);\n" : ");\n");
+                    wn(link_name(d)); w("(("); type(ptr(e)); w(")&"); sub_begin(m); w("(*"); wn(link_name(this_var(f))); wc(')'); sub_end(m); w(m->t->k == TY_ARRAY ? "+_n);\n" : ");\n");
                 }
             }
             if (is_word_(f->name, "main") && f->scope == global && !f->cls) w("return 0;\n");
@@ -1345,6 +1462,7 @@
         o = &text_code;
         signature(f, true);
         w("{\n");
+        for (uint32_t i = 0; i < f->nparams; i++) if (f->params[i].var && no_argument(f->t->args[i])) { declare_c(f->t->args[i]->unq, link_name(f->params[i].var), nullptr, 0); w(";\n"); }
         ws(decls.p, (uint32_t)decls.n);
         if (decls.n) wc('\n');
         ws(body.p, (uint32_t)body.n);
@@ -1354,7 +1472,7 @@
         if ((f->kind == F_CTOR || f->kind == F_DTOR) && visible(f) && !hidden_scope(f->scope)) {
             signature(f, true, function_name(f, true));
             wc('{'); wn(link_name(f)); wc('('); wn(link_name(this_var(f)));
-            for (uint32_t i = 0; i < f->nparams; i++) { wc(','); wn(link_name(f->params[i].var)); }
+            for (uint32_t i = 0; i < f->nparams; i++) if (!no_argument(f->t->args[i])) { wc(','); wn(link_name(f->params[i].var)); }
             w(");}\n");
         }
     }
@@ -1399,7 +1517,7 @@
             bool any = false;
             if (by_pointer(f->t->base)) { w("_r"); any = true; }
             if (f->is_method) { if (any) wc(','); wn(link_name(this_var(f))); any = true; }
-            for (uint32_t k = 0; k < f->nparams; k++) { if (any) wc(','); if (f->params[k].var) wn(link_name(f->params[k].var)); else { w("_a"); wu(k); } any = true; }
+            for (uint32_t k = 0; k < f->nparams; k++) if (!no_argument(f->t->args[k])) { if (any) wc(','); if (f->params[k].var) wn(link_name(f->params[k].var)); else { w("_a"); wu(k); } any = true; }
             w(");}\n");
         }
         if (bad()) return;

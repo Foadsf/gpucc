@@ -77,6 +77,7 @@ template <class T> struct is_enum : bool_constant<__is_enum(T)> {};
 template <class T> struct is_class : bool_constant<__is_class(T)> {};
 template <class T> struct is_union : bool_constant<__is_union(T)> {};
 template <class T> struct is_empty : bool_constant<__is_empty(T)> {};
+template <class T> struct is_aggregate : bool_constant<__is_aggregate(T)> {};
 template <class T> struct is_trivially_copyable : bool_constant<__is_trivially_copyable(T)> {};
 template <class T> struct is_trivially_destructible : bool_constant<__is_trivially_destructible(T)> {};
 template <class B, class D> struct is_base_of : bool_constant<__is_base_of(B, D)> {};

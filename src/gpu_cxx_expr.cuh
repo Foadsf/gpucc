@@ -468,33 +468,33 @@
         Expr* e = ex(E_AGG, t->unq, 0, l->tok);
         e->n = c->nfields;
         e->list = make<Expr*>(c->nfields + 1);
+        Func* own = nullptr;   // `this` in the default values is the object that is being made
         for (uint32_t i = 0; i < c->nfields && !bad(); i++) {
             Field* f = c->fields[i];
             if (f->is_bits && !f->name) continue;
             if (l->n > at && l->list[at]->name) {   // .name = value
                 Decl* d = find(c->scope, l->list[at]->name);
                 if (!d || d->k != D_FIELD) { fail(l->list[at]->tok, "the class has no such member:", l->list[at]->name); break; }
-                if (d->field != f) { if (!f->init && !is_ref(f->t)) { if (!trivial_default(f->t)) e->list[i] = value_init(f->t, l->tok, false); } else e->list[i] = field_default(f, l->tok); continue; }
+                if (d->field != f) { if (!f->init && !is_ref(f->t)) { if (!trivial_default(f->t)) e->list[i] = value_init(f->t, l->tok, false); } else e->list[i] = field_default(f, own); continue; }
                 Expr* v = l->list[at++];
                 e->list[i] = convert(v->a, f->t);
                 continue;
             }
             if (at < l->n && !(c->is_union && i)) { e->list[i] = fill(l, at, f->t); if (c->is_union) break; continue; }
             if (c->is_union && !f->init) continue;
-            if (f->init) e->list[i] = field_default(f, l->tok);
+            if (f->init) e->list[i] = field_default(f, own);
             else if (is_ref(f->t)) fail(l->tok, "this reference needs an initial value:", f->name);
             else if (f->t->k == TY_CLASS && !trivial_default(f->t)) e->list[i] = value_init(f->t, l->tok, false);
             else if (f->t->k == TY_ARRAY && !trivial_default(f->t)) { Expr* none = ex(E_LIST, basic[TY_VOID], 0, l->tok); uint32_t z = 0; e->list[i] = fill_array(none, z, f->t, false); }
             if (c->is_union && e->list[i]) break;
         }
+        if (own && own->this_var) e->fn = own;
         return e;
     }
-    __device__ __noinline__ Expr* field_default(Field* f, uint32_t tok) {
+    __device__ __noinline__ Expr* field_default(Field* f, Func*& own) {
         const State s = save();
         Class* c = f->cls;
-        const bool closed = !c->completing;
-        Func* own = make<Func>();   // `this` is the object that is being made
-        own->cls = c; own->is_method = true; own->t = func_type(basic[TY_VOID], nullptr, 0, false); own->name = c->name; own->synth = SY_DEFAULT;
+        if (!own) { own = make<Func>(); own->cls = c; own->is_method = true; own->t = func_type(basic[TY_VOID], nullptr, 0, false); own->name = c->name; own->synth = SY_DEFAULT; }
         p = f->init; sc = c->scope; pack_at = -1; no_gt = false;
         fn = own;
         accept(P_ASSIGN);
@@ -503,7 +503,6 @@
         const bool fl = failed;
         restore(s);
         failed = failed || fl;
-        (void)closed; (void)tok;
         return r;
     }
 
@@ -614,11 +613,23 @@
         }
         return true;
     }
+    // That a reference adds const matters only against another reference
+    __device__ __noinline__ static int without_const(int rank, Expr* e, Type* to) {
+        if (e->k == E_LIST || e->k == E_OVERLOADS) return rank;
+        Type* t = to->base;
+        return same(e->t, t) || (e->t->k == TY_CLASS && t->k == TY_CLASS) || (e->t->k == TY_ARRAY && t->k == TY_ARRAY) ? rank & ~1 : rank;
+    }
     // 1: a is better, -1: b is better, 0: neither
     __device__ __noinline__ int better(const Conv& a, const Conv& b, Expr** args) {
         int r = 0;
         for (uint32_t i = 0; i < a.n; i++) {
-            int d = a.ranks[i] < b.ranks[i] ? 1 : a.ranks[i] > b.ranks[i] ? -1 : 0;
+            int ra = a.ranks[i], rb = b.ranks[i];
+            if (i && i - 1 < a.f->t->nargs && i - 1 < b.f->t->nargs) {
+                Type *x = a.f->params[i - 1].t, *y = b.f->params[i - 1].t;
+                if (is_ref(x) && !is_ref(y)) ra = without_const(ra, args[i - 1], x);
+                if (is_ref(y) && !is_ref(x)) rb = without_const(rb, args[i - 1], y);
+            }
+            int d = ra < rb ? 1 : ra > rb ? -1 : 0;
             if (!d && i && i - 1 < a.f->t->nargs && i - 1 < b.f->t->nargs) {
                 Type *x = a.f->params[i - 1].t, *y = b.f->params[i - 1].t;
                 if (x->k == TY_RREF && y->k == TY_LREF && args[i - 1]->vc != 1) d = 1;
@@ -672,6 +683,7 @@
     __device__ __noinline__ Func* pick_ctor(Class* c, Expr** args, uint32_t n, bool direct, Conv& got) {
         (void)got;
         complete(c);
+        implicit_copies(c);
         Set s{};
         for (Decl* d = find(c->scope, intern("{}")); d; d = d->next) candidate(s, d, nullptr, nullptr, args, n, direct);
         return best_of(s, args, n ? args[0]->tok : p, c->name, !direct);
@@ -736,7 +748,7 @@
         while (t->k == TY_PTR || t->k == TY_ARRAY) t = t->base;
         Scope* h = t->k == TY_CLASS ? t->cls->scope->parent : t->k == TY_ENUM ? t->en->scope : nullptr;
         while (h && h->k != S_NS) h = h->parent;
-        if (h) for (Decl* d = find_in_ns(h, n); d; d = d->next) candidate(s, d, callee, nullptr, args, na, true);
+        if (h) for (Decl* d = find_own(h, n); d; d = d->next) candidate(s, d, callee, nullptr, args, na, true);
         if (t->k == TY_CLASS) for (uint32_t i = 0; i < t->cls->ntargs; i++) if (t->cls->targs[i].k == TArg::TYPE && t->cls->targs[i].t->k == TY_CLASS) associated(s, n, t->cls->targs[i].t, callee, args, na);
     }
 
@@ -880,7 +892,7 @@
             m->field = way;
             obj = m;
         }
-        Expr* m = ex(E_MEMBER, is_ref(f->t) ? f->t : qual(f->t, obj->t->cv & (f->is_base ? 3 : 3)), obj->vc, tok, obj);
+        Expr* m = ex(E_MEMBER, is_ref(f->t) ? f->t : qual(f->t, f->is_mutable ? obj->t->cv & ~CV_CONST : obj->t->cv), obj->vc, tok, obj);
         m->field = f;
         return is_ref(f->t) ? object(m) : m;
     }
@@ -1163,7 +1175,7 @@
             b = b->k != E_LIST && b->k != E_OVERLOADS && b->t->k == TY_CLASS && b->t->cls == a->t->cls ? b : convert(b, a->t->unq);
             if (bad()) return error(tok);
             if (!trivial_assign(a->t)) {   // member by member
-                Func* f = synth_assign(a->t->cls);
+                Func* f = implicit_assign(a->t->cls, b->vc != 1);
                 return f ? call(f, a, &b, 1, tok) : error(tok);
             }
             for (uint32_t i = 0; i < a->t->cls->nfields; i++) if (is_ref(a->t->cls->fields[i]->t) || a->t->cls->fields[i]->t->cv & CV_CONST) return wrong(tok, "this class cannot be assigned:", a->t->cls->name);
@@ -1380,7 +1392,7 @@
                 if (toks[p].glued && kind(1) == P_GT) { op = P_SHR; len = 2; return 8; }
                 if (toks[p].glued && kind(1) == P_GE) return 0;   // >>=
                 return 7;
-            case P_GE: return no_gt ? 0 : 7;
+            case P_GE: return 7;
             case P_LT: case P_LE: return 7;
             case P_SHL: return 8; case P_PLUS: case P_MINUS: return 9; case P_STAR: case P_SLASH: case P_PCT: return 10;
             default: return 0;
@@ -1632,16 +1644,36 @@
         push_function(f);
         return f;
     }
-    __device__ __noinline__ Func* synth_assign(Class* c) {
+    // The constructors that copy and move, for a class whose bytes cannot just be copied and that declares neither
+    __device__ __noinline__ void implicit_copies(Class* c) {
+        if (c->copies_made || !c->complete || bad()) return;
+        c->copies_made = true;
+        if (trivial_copy(c->t)) return;
+        Name* n = intern("{}");
+        for (Decl* d = find(c->scope, n); d; d = d->next) if (d->k == D_FUNC && copies(d->fn)) return;
+        for (int move = 0; move < (c->user_dtor || c->user_assign ? 1 : 2); move++) {
+            Param* q = make<Param>();
+            q->t = move ? rref(c->t) : lref(qual(c->t, CV_CONST)); q->name = intern("other"); q->tok = c->tok;
+            Type* a[1] = { q->t };
+            declare(c->scope, n, D_FUNC, c->tok)->fn = synth_function(c, move ? SY_MOVE : SY_COPY, c->name ? c->name : intern("copy"), F_CTOR, func_type(basic[TY_VOID], a, 1, false), q, 1);
+        }
+    }
+    // The same for operator=; returns the one for this kind of value
+    __device__ __noinline__ Func* implicit_assign(Class* c, bool move) {
         Name* n = op_name(P_ASSIGN);
-        for (Decl* d = find(c->scope, n); d; d = d->next) if (d->k == D_FUNC && copies(d->fn)) return d->fn;
-        Param* q = make<Param>();
-        q->t = lref(qual(c->t, CV_CONST)); q->name = intern("other"); q->tok = c->tok;
-        Type* a[1] = { q->t };
-        Func* f = synth_function(c, SY_ASSIGN, n, F_OP, func_type(lref(c->t), a, 1, false), q, 1);
-        f->op = P_ASSIGN;
-        declare(c->scope, n, D_FUNC, c->tok)->fn = f;
-        return f;
+        Func* best = nullptr;
+        for (Decl* d = find(c->scope, n); d; d = d->next) if (d->k == D_FUNC && copies(d->fn) && (!best || (d->fn->t->args[0]->k == TY_RREF) == move)) best = d->fn;
+        if (best) return best;
+        for (int m = 0; m < (c->user_dtor || c->user_copy ? 1 : 2); m++) {
+            Param* q = make<Param>();
+            q->t = m ? rref(c->t) : lref(qual(c->t, CV_CONST)); q->name = intern("other"); q->tok = c->tok;
+            Type* a[1] = { q->t };
+            Func* f = synth_function(c, m ? SY_MOVE_ASSIGN : SY_ASSIGN, n, F_OP, func_type(lref(c->t), a, 1, false), q, 1);
+            f->op = P_ASSIGN;
+            declare(c->scope, n, D_FUNC, c->tok)->fn = f;
+            if (!best || move) best = f;
+        }
+        return best;
     }
 
     __device__ __noinline__ Expr* number() {
@@ -2094,7 +2126,7 @@
             if (is("__is_class")) return yes(cl && !a->cls->is_union);
             if (is("__is_union")) return yes(cl && a->cls->is_union);
             if (is("__is_enum")) return yes(a->k == TY_ENUM);
-            if (is("__is_empty")) return yes(cl && a->cls->nfields == 0);
+            if (is("__is_empty")) return yes(cl && a->cls->empty);
             if (is("__is_aggregate")) return yes(a->k == TY_ARRAY || (cl && aggregate(a->cls)));
             if (is("__is_base_of")) return yes(cl && c && c->k == TY_CLASS && (a->cls == c->cls || derives(c->cls, a->cls)));
             auto value = [&](Type* t) { Expr* v = ex(E_CALL, unref(t), t->k == TY_LREF ? 1 : t->k == TY_RREF ? 2 : 2, tok); return v; };
