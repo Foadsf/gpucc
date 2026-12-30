@@ -70,6 +70,7 @@ src/
 ├── gpu_ir.cuh              # 16-byte IrOp IR, peephole optimizer & regalloc
 ├── gpu_x86_enc.cuh         # x86-64 / SSE2 / kernel-model machine-code encoder
 ├── gpu_elf.cuh             # Parallel GPU ELF64 .o emitter
+├── arch_spirv.cu           # OpenCL C to SPIR-V, with gpu_spirv.cuh and gpu_spirv_builtins.cuh
 ├── arch_d.cu               # Default Architecture D backend
 ├── arch_abc.cu             # Experimental Architectures A, B, and C backends
 ├── host_mini_x86_asm.hpp   # In-process AT&T x86-64 assembler for inline-asm slices

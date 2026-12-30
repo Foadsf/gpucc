@@ -39,10 +39,23 @@ refused() {
   echo "$n wrong programs refused"
 }
 
+refused_kernels() {
+  n=0
+  for f in tests/errors/opencl/*.cl; do
+    want=$(sed -n 's,^// ERROR: ,,p' "$f")
+    if "$gpucc" "--target=spirv-$(sed -n 's,^// TARGET: ,,p' "$f")" "$f" -o "$out/bad.spv" 2> "$out/badcl.txt"; then echo "$f: accepted"; return 1; fi
+    grep -qF "$want" "$out/badcl.txt" || { echo "$f: expected: $want"; cat "$out/badcl.txt"; return 1; }
+    grep -q '\.cl:[0-9]' "$out/badcl.txt" || { echo "$f: no line"; cat "$out/badcl.txt"; return 1; }
+    n=$((n + 1))
+  done
+  echo "$n wrong OpenCL programs refused"
+}
+
 check c99 program c99 tests/c99_torture.c &
 check kernel_features program kernel_features -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c &
 check asm program asm tests/asm_torture.c &
 check asm_file_scope program asm_file_scope tests/asm_file_scope.c &
+check refused_kernels refused_kernels &
 wait
 for a in A B C D; do
   asm=-DNO_ASM; [ $a = D ] && asm=

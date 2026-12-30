@@ -248,9 +248,15 @@ jobs:
         run: |
           sudo apt-get update -q > /dev/null
           sudo apt-get install -qy openmpi-bin libopenmpi-dev opencl-c-headers ocl-icd-opencl-dev pocl-opencl-icd \
-            libvulkan-dev mesa-vulkan-drivers libegl-dev libegl-mesa0 libgl-dev libgl1-mesa-dri > /dev/null
+            spirv-tools mesa-opencl-icd libvulkan-dev mesa-vulkan-drivers libegl-dev libegl-mesa0 libgl-dev libgl1-mesa-dri > /dev/null
       - run: chmod +x dist/* && sh scripts/test.sh dist/gpucc-linux-x86_64
       - run: sh scripts/hpc.sh dist/gpucc-linux-x86_64 need
+      - name: Built-in functions and random kernels as SPIR-V, compared with the drivers' own compilers
+        env: { RUSTICL_ENABLE: llvmpipe, EGL_PLATFORM: surfaceless }
+        run: |
+          dist/gpucc-linux-x86_64 tests/hpc/kernels.c -o kernels -lOpenCL -lvulkan -lEGL -lm
+          python3 scripts/fuzz_kernels.py dist/gpucc-linux-x86_64 ./kernels builtins fuzz-kernels
+          python3 scripts/fuzz_kernels.py dist/gpucc-linux-x86_64 ./kernels 1 12 fuzz-kernels
 
   publish:
     needs: [executable, linux, windows, macos, freebsd, same-output, native, hpc]

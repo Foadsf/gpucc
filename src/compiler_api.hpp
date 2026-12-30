@@ -189,6 +189,14 @@ void gpu_run_backend_arch_b(
     CompileProfile& prof,
     CompiledObjResult& out);
 
+// arch_spirv.cu: modules for OpenCL, Vulkan or OpenGL, see SpvTarget
+void gpu_run_backend_spirv(
+    const TokenStreamSoA& ts,
+    TuDesc* d_tus, uint32_t num_tus,
+    CompileProfile& prof,
+    CompiledObjResult& out,
+    uint32_t compile_flags, uint32_t target);
+
 // arch_d.cu (Decoupled Multi-Kernel GPU IR Pipeline: Parse->3AC IR, GPU Opt+RegAlloc, Parallel x86 Lowering, Parallel ELF)
 void gpu_build_multi_pch(
     const GpuVfs& vfs,

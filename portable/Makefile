@@ -19,7 +19,7 @@ HOSTCC   ?= $(CC)
 MUSL     ?=
 
 HDRS := $(patsubst src/%,$(GEN)/%,$(wildcard src/*.cuh src/*.hpp))
-UNITS := frontend arch_abc arch_d main
+UNITS := frontend arch_abc arch_d arch_spirv main
 OBJS := $(UNITS:%=$(B)/%.o) $(B)/gpurt.o $(B)/lex_opencl.o $(B)/embedded.o
 RT   := portable/include/gpurt.h portable/include/cuda_runtime.h portable/include/cub/cub.cuh portable/include/lex_offload.h portable/include/lex_device.h src/host_os.hpp
 EMBED := $(foreach f,$(wildcard include/*.h),$(f)=$(f)) lexer.spv=portable/spirv/lexer.spv \

@@ -226,6 +226,7 @@ enum SpecFlags : uint16_t {
     SF_SEG_FS   = 1 << 11,
     SF_ATOMIC   = 1 << 12,
     SF_THREAD   = 1 << 13,
+    SF_SPACE    = 3 << 14,  // address_space(1), (2) or (3) of OpenCL C
 };
 
 struct DeclAttrInfo {
@@ -3826,6 +3827,7 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
     bool has_signed = false, has_unsigned = false, has_int128 = false;
     int  long_cnt = 0;
     uint32_t custom_tid = UINT32_MAX;
+    uint32_t lanes = 0;
 
     const uint8_t* kinds = cur.kinds;
     uint32_t pos = cur.pos;
@@ -3840,6 +3842,14 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
             case TK_ATTRIBUTE: case TK_ALIGNAS: case TK_ASM:
                 cur.pos = pos;
                 skip_gnu_attrs(cur, env, fl, al, nullptr, nullptr, attr);
+                if (env.compile_flags & CF_OPENCL) {
+                    for (uint32_t i = pos; i + 2 < cur.pos; i++) {
+                        if (__ldg(kinds + i) != TK_IDENT || __ldg(kinds + i + 1) != TK_LPAREN || __ldg(kinds + i + 2) != TK_INT) continue;
+                        const uint64_t h = __ldg(cur.vals + i), v = __ldg(cur.vals + i + 2);
+                        if (h == decl_fnv1a_cstr("address_space") && v >= 1 && v <= 3) fl = (uint16_t)((fl & ~SF_SPACE) | (uint32_t)v << 14);
+                        if (h == decl_fnv1a_cstr("ext_vector_type") && tu_vec_length((int64_t)v)) lanes = (uint32_t)v;
+                    }
+                }
                 pos = cur.pos;
                 continue;
             case TK_TYPEDEF:  fl |= SF_TYPEDEF; pos++; continue;
@@ -3998,12 +4008,13 @@ done_specs:
     else if (has_int128) res_tid = has_unsigned ? TID_U128 : TID_I128;
     else if (long_cnt >= 1) res_tid = has_unsigned ? TID_U64 : TID_I64;
     else if (has_unsigned) res_tid = TID_U32;
-    if (fl & (SF_SEG_GS | SF_SEG_FS | SF_ATOMIC)) {
+    if (lanes && res_tid >= TID_I8 && res_tid <= TID_F64) res_tid = tu_vec_tid(res_tid, lanes);
+    if (fl & (SF_SEG_GS | SF_SEG_FS | SF_ATOMIC | SF_SPACE)) {
         if (res_tid < env.max_types && !env.types[res_tid].is_complete &&
             (env.types[res_tid].kind == TY_STRUCT || env.types[res_tid].kind == TY_UNION)) {
             ensure_type_complete(env, cur.ts, res_tid, cur.dscr, 0);
         }
-        res_tid = tu_make_addr_space(env, res_tid, (fl & SF_ATOMIC) ? AS_ATOMIC : (fl & SF_SEG_GS) ? 1 : 2);
+        res_tid = tu_make_addr_space(env, res_tid, (fl & SF_SPACE) ? (uint8_t)(3 + (fl >> 14)) : (fl & SF_ATOMIC) ? AS_ATOMIC : (fl & SF_SEG_GS) ? 1 : 2);
     }
     return res_tid;
 }
@@ -4919,11 +4930,35 @@ struct CountInitOut {
     __device__ void problem(InitProblem) {}
 };
 
+// (float4)(1, 2, 3, 4), (float4)(0) or { 1, 2, 3, 4 } as the initial value of a constant in OpenCL C
+static __device__ __noinline__ void vector_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth,
+                                                uint8_t target_sec, const LocalTypedefTable* ltabs) {
+    const uint32_t lane = env.types[tid].base, n = env.types[tid].array_len, size = env.types[lane].size;
+    if (cur.kind() == TK_LPAREN) {
+        TokCursor type{cur.ts, cur.pos + 1, cur.end, cur.dscr};
+        if (is_type_start(type, env, ltabs)) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+    }
+    const uint8_t close = cur.kind() == TK_LBRACE ? TK_RBRACE : TK_RPAREN;
+    const uint32_t list = cur.pos;
+    if (cur.kind() != TK_LBRACE && cur.kind() != TK_LPAREN) { env.decl_full |= 8u; return; }
+    cur.skip_balanced(cur.kind(), close);
+    TokCursor c{cur.ts, list + 1, cur.pos - 1, cur.dscr};
+    uint32_t i = 0;
+    while (c.pos < c.end && i < n) {
+        emit_global_init(c, env, data_off + i * size, lane, depth + 1, target_sec, ltabs);
+        i++;
+        if (!c.match(TK_COMMA)) break;
+    }
+    if (i == 1 && close == TK_RPAREN && span_fits(data_off, n * size, env.data_cap))
+        for (; i < n; i++) memcpy(env.data + data_off + i * size, env.data + data_off, size);
+}
+
 static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs) {
     if (depth > DECL_DEPTH(16)) { env.decl_full |= 8u; return; }
     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
     // Strip C99 compound literal prefix `(raw_spinlock_t){...}` AND parenthesized `((kernel_cap_t){...})`!
     const TypeRec& t = env.types[tid];
+    if (t.kind == TY_VEC) { vector_init(cur, env, data_off, tid, depth, target_sec, ltabs); return; }
     int clit_parens = 0;
     if (cur.kind() == TK_LPAREN && ty_has_parts(t)) {
         uint32_t literal_tid = 0;

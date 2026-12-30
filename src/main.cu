@@ -63,7 +63,9 @@ struct CliOpts {
     bool show_help = false;
     bool show_version = false;
     bool bad_option = false;
+    int spirv = -1; // SpvTarget, or -1 for x86-64
     uint32_t compile_flags = CF_NONE;
+    const char* suffix() const { return spirv >= 0 ? ".spv" : ".o"; }
 };
 
 static inline std::string fast_stem(const std::string& p) {
@@ -78,16 +80,16 @@ static inline std::string fast_stem(const std::string& p) {
 
 static inline void make_obj_names(
     const std::string& src, const std::string& out_dir,
-    uint32_t idx, bool has_dup_stem,
+    uint32_t idx, bool has_dup_stem, const char* suffix,
     std::string& out_full, std::string& out_rel)
 {
     std::string stem = fast_stem(src);
     if (has_dup_stem) {
         char buf[32];
         snprintf(buf, sizeof(buf), "%04u_", idx);
-        out_rel = std::string(buf) + stem + ".o";
+        out_rel = std::string(buf) + stem + suffix;
     } else {
-        out_rel = stem + ".o";
+        out_rel = stem + suffix;
     }
     if (!out_dir.empty()) {
         out_full.reserve(out_dir.size() + 1 + out_rel.size());
@@ -98,9 +100,9 @@ static inline void make_obj_names(
         size_t slash = src.find_last_of('/');
         size_t dot = src.find_last_of('.');
         if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
-            out_full = src.substr(0, dot) + ".o";
+            out_full = src.substr(0, dot) + suffix;
         } else {
-            out_full = src + ".o";
+            out_full = src + suffix;
         }
     }
 }
@@ -113,6 +115,7 @@ static void print_usage(FILE* fp) {
         "  -o <file>              Output executable (or object file with -c)\n"
         "  -c                     Compile to .o object file(s) without linking\n"
         "  --outdir <dir>         Write compiled .o files into <dir>\n"
+        "  --target=<target>      Compile OpenCL C kernels to SPIR-V (.spv): spirv for OpenCL, spirv-vulkan, spirv-opengl\n"
         "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
         "  -I<dir>, -isystem <d>  Add header search path\n"
         "  -D<name[=val]>         Define preprocessor macro\n"
@@ -171,6 +174,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
         if (a == "-c") { opt.compile_only = true; }
+        else if (a == "--target=spirv" || a == "--target=spirv-opencl") { opt.spirv = 0; }
+        else if (a == "--target=spirv-vulkan") { opt.spirv = 1; }
+        else if (a == "--target=spirv-opengl") { opt.spirv = 2; }
         else if (a == "-nostdinc") { opt.nostdinc = true; }
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
         else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
@@ -227,6 +233,19 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         } else {
             opt.inputs.push_back(a);
         }
+    }
+    size_t kernels = 0;
+    for (const std::string& f : opt.inputs) kernels += has_suffix(f, ".cl");
+    if (kernels && opt.spirv < 0) opt.spirv = 0;
+    if (opt.spirv >= 0) {
+        const char* wrong = kernels != opt.inputs.size() || !opt.link_inputs.empty() ? "SPIR-V is made from .cl files only; compile the other files in a run of their own"
+                          : opt.inputs.size() > 1 && !opt.out_file.empty() ? "-o names one file, but there are several kernel files; use --outdir"
+                          : !opt.emit_archive.empty() ? "SPIR-V modules cannot be in an archive" : nullptr;
+        if (wrong) { fprintf(stderr, "gpucc: %s\n", wrong); opt.bad_option = true; return false; }
+        opt.compile_flags |= CF_OPENCL;
+        opt.openmp = false;
+        if (opt.spirv > 0) opt.defines.insert(opt.defines.begin(), opt.spirv == 1 ? "__VULKAN__" : "__OPENGL__");
+        opt.force_includes.insert(opt.force_includes.begin(), "opencl-c.h");
     }
     if (!opt.inputs.empty() || opt.link_inputs.empty()) return !opt.inputs.empty();
     return true; // only object files: link them
@@ -463,7 +482,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     HostVfsBuilder vfs_b;
     GpuVfs vfs{};
     MultiPchPlan pch_plan;
-    bool enable_pch = (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr && !opt.openmp);
+    bool enable_pch = (opt.spirv < 0 && opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr && !opt.openmp);
     host_omp::enabled() = opt.openmp;
     uint32_t max_pchs = 0u;
     if (enable_pch) {
@@ -577,7 +596,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
     uint32_t total_tus = (uint32_t)all_tu_fids.size();
     uint32_t num_waves = (total_tus + opt.batch_size - 1) / opt.batch_size;
-    const char* arch_name = (opt.arch == ARCH_A_TU_THREAD) ? "A" :
+    const char* arch_name = opt.spirv >= 0 ? "SPIR-V" : (opt.arch == ARCH_A_TU_THREAD) ? "A" :
                             (opt.arch == ARCH_B_TU_WARP)   ? "B" :
                             (opt.arch == ARCH_C_FUNC_DIRECT) ? "C" : "D";
 
@@ -617,9 +636,9 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         bool dup = stem_counts[fast_stem(opt.inputs[orig_idx])] > 1;
         if (total_tus == 1 && !opt.out_file.empty()) {
             all_out_paths[pos] = opt.out_file;
-            all_rel_names[pos] = fast_stem(opt.out_file) + ".o";
+            all_rel_names[pos] = fast_stem(opt.out_file) + opt.suffix();
         } else {
-            make_obj_names(opt.inputs[orig_idx], opt.out_dir, orig_idx, dup,
+            make_obj_names(opt.inputs[orig_idx], opt.out_dir, orig_idx, dup, opt.suffix(),
                            all_out_paths[pos], all_rel_names[pos]);
         }
     }
@@ -860,7 +879,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                 pbuf = h_pinned[slot];
                 pcap = h_pinned[slot] ? h_pinned_cap : 0;
             };
-            if (opt.arch != ARCH_D_IR_PIPELINE && num_waves > 1) {
+            if ((opt.arch != ARCH_D_IR_PIPELINE || opt.spirv >= 0) && num_waves > 1) {
                 launch_bg_pin();
                 join_bg_pin();
                 obj_out.pinned_buf = h_pinned[slot];
@@ -868,7 +887,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             }
         }
 
-        switch (opt.arch) {
+        if (opt.spirv >= 0) gpu_run_backend_spirv(ts, d_tus, w_count, wp, obj_out, opt.compile_flags, (uint32_t)opt.spirv);
+        else switch (opt.arch) {
             case ARCH_A_TU_THREAD:   gpu_run_backend_arch_a(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_B_TU_WARP:     gpu_run_backend_arch_b(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_C_FUNC_DIRECT: gpu_run_backend_arch_c(ts, d_tus, w_count, wp, obj_out); break;
@@ -1392,7 +1412,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon);
 #endif
 
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
-    bool auto_link = !opt.compile_only && opt.out_dir.empty() && opt.emit_archive.empty() &&
+    bool auto_link = opt.spirv < 0 && !opt.compile_only && opt.out_dir.empty() && opt.emit_archive.empty() &&
                      !has_suffix(opt.out_file, ".o");
     if (!auto_link) {
         return run_compile(opt, daemon);
@@ -1422,7 +1442,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         objs.reserve(comp_opt.inputs.size());
         for (uint32_t i = 0; i < (uint32_t)comp_opt.inputs.size(); i++) {
             std::string full, rel;
-            make_obj_names(comp_opt.inputs[i], tmp_dir, i, stem_counts[fast_stem(comp_opt.inputs[i])] > 1, full, rel);
+            make_obj_names(comp_opt.inputs[i], tmp_dir, i, stem_counts[fast_stem(comp_opt.inputs[i])] > 1, ".o", full, rel);
             objs.push_back(std::move(full));
         }
 

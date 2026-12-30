@@ -5406,7 +5406,7 @@ bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const
         bool in_pch = (j.func_flags & 256u) != 0;
         std::string msg = host_diag::text((uint32_t)j.error_code & 0xFFu);
         uint32_t tok = (at && !in_pch) ? j.body_start + at - 1u : UINT32_MAX;
-        if (tok != UINT32_MAX && ((uint32_t)j.error_code & 0xFFu) <= FE_NO_MEMBER) {
+        if (tok != UINT32_MAX && func_error_names((uint32_t)j.error_code & 0xFFu)) {
             uint32_t off = 0, len = 0;
             CUDA_CHECK(cudaMemcpy(&off, ts.d_off + tok, sizeof(off), cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(&len, ts.d_len + tok, sizeof(len), cudaMemcpyDeviceToHost));

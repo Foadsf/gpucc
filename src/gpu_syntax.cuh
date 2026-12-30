@@ -590,6 +590,11 @@ struct SyntaxChecker {
         const int loops = in_loop, switches = in_switch;
         bool keep = false, inner = false; // inner: this is the statement of an `if` or a loop
         for (;;) {
+            if ((env->compile_flags & CF_OPENCL) && kind() == TK_ATTRIBUTE) {  // __attribute__((opencl_unroll_hint(4))) for (...)
+                const uint32_t first = pos;
+                attributes();
+                if (kind() != TK_FOR && kind() != TK_WHILE && kind() != TK_DO) pos = first;
+            }
             const uint8_t k = kind();
             if (k == TK_IDENT && at(pos + 1) == TK_COLON) {
                 pos += 2;

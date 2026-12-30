@@ -28,4 +28,17 @@ fi
 has opencl CL/cl.h && build opencl -lOpenCL && run opencl "$out/opencl"
 has vulkan vulkan/vulkan.h && build vulkan -lvulkan && run vulkan "$out/vulkan"
 has opengl EGL/egl.h && build opengl -lEGL && run opengl "$out/opengl"
+# Kernels in OpenCL C: gpucc makes SPIR-V of them, which has to compute the same as what the driver makes of the source.
+if has kernels CL/cl.h && has kernels vulkan/vulkan.h && has kernels EGL/egl.h && build kernels -lOpenCL -lvulkan -lEGL -lm; then
+  for f in shared small_types opencl_only; do
+    targets="opencl vulkan opengl"; [ $f = opencl_only ] && targets=opencl
+    for t in $targets; do
+      "$bin" --target=spirv-$t tests/hpc/$f.cl -o "$out/$f.$t.spv" || { echo "$f.cl: does not compile for $t"; failed=1; continue; }
+      [ -z "$(command -v spirv-val)" ] && continue
+      case $t in opencl) env=opencl1.2 ;; vulkan) env=vulkan1.1 ;; *) env=opengl4.5 ;; esac
+      spirv-val --target-env $env "$out/$f.$t.spv" || { echo "$f.cl: not valid for $t"; failed=1; }
+    done
+    run "$f.cl" "$out/kernels" tests/hpc/$f.cl "$out/$f"
+  done
+fi
 exit $failed

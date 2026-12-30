@@ -43,14 +43,25 @@ inline void show_line(const char* src, size_t len, size_t at) {
     fprintf(stderr, "    %s\n    %s^\n", line.c_str(), mark.c_str());
 }
 
-// Finds a line of preprocessed text in the original file, at or after `from`. Returns 0 if a macro changed the line.
+// Finds a line of preprocessed text in the original file, at or after `from`. If a macro changed the line, its longest
+// beginning or end that is there exactly once decides. Returns 0 if there is none.
 inline size_t find_line(const std::string& file, std::string_view line, size_t from) {
     while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
     while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) line.remove_suffix(1);
     if (line.size() < 2) return 0;
     size_t at = file.find(line, from);
     if (at == std::string::npos) at = file.find(line);
-    if (at == std::string::npos) return 0;
+    if (at == std::string::npos) {
+        constexpr size_t ENOUGH = 12;
+        line = line.substr(0, 400);
+        size_t head = line.size(), tail = line.size();
+        while (head >= ENOUGH && file.find(line.substr(0, head)) == std::string::npos) head--;
+        while (tail >= ENOUGH && file.find(line.substr(line.size() - tail)) == std::string::npos) tail--;
+        const std::string_view piece = head >= tail ? line.substr(0, head) : line.substr(line.size() - tail);
+        if (piece.size() < ENOUGH) return 0;
+        at = file.find(piece);
+        if (at == std::string::npos || file.find(piece, at + 1) != std::string::npos) return 0;
+    }
     return 1 + (size_t)std::count(file.begin(), file.begin() + (ptrdiff_t)at, '\n');
 }
 
@@ -64,6 +75,23 @@ inline const char* text(uint32_t code) {
         case FE_INIT_TYPE:   return "the initial value has another type than the variable";
         case FE_VLA_JUMP:    return "a jump to a place behind the declaration of an array of variable length";
         case FE_PARALLEL:    return "a jump out of a parallel region or task, or too many variables in it";
+        case FE_SPV_LARGE:   return "too large for one SPIR-V module";
+        case FE_SPV_TYPE:    return "SPIR-V modules cannot have a type like this here (no bit fields; for Vulkan and OpenGL also no unions)";
+        case FE_SPV_VECTOR:  return "Vulkan and OpenGL have vectors of 2, 3 and 4 components only";
+        case FE_SPV_POINTER: return "Vulkan and OpenGL have no real pointers: a pointer has to stay in one buffer or array that is known when compiling";
+        case FE_SPV_SPACE:   return "wrong address space: a variable outside of functions is constant, and pointers do not change between global, local, constant and private";
+        case FE_SPV_OPERANDS: return "operands that this operator does not take";
+        case FE_SPV_ARGS:    return "wrong number or type of arguments for";
+        case FE_SPV_BODY:    return "no body in this file for the function";
+        case FE_SPV_BUILTIN: return "no function, or no built-in function that gpucc knows for this target:";
+        case FE_SPV_CONSTANT: return "this argument has to be a constant";
+        case FE_SPV_CASE:    return "a case label has to be directly in the block of its switch, and with one value";
+        case FE_SPV_GOTO:    return "OpenCL C has no goto here: SPIR-V needs structured control flow";
+        case FE_SPV_GROUP:   return "in one file for Vulkan or OpenGL, either all kernels have reqd_work_group_size or none, and a function called by kernels of different sizes cannot ask for it";
+        case FE_SPV_RECURSION: return "OpenCL C has no recursion";
+        case FE_SPV_KERNEL:  return "a kernel returns void and is not called by other functions";
+        case FE_SPV_LOCAL_INIT: return "a local variable has no initial value, and a constant one needs it:";
+        case FE_SPV_VARIABLE: return "a variable outside of functions has to be constant";
         case FE_UNDECLARED:  return "undeclared identifier";
         case FE_NO_MEMBER:   return "no such member";
         case FE_SEMI:        return "expected ';'";

@@ -1764,7 +1764,23 @@ struct HostVfsBuilder {
         pd += "#define __STDC__ 1\n";
         pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
         pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
-        pd +=
+        const bool opencl = (compile_flags & CF_OPENCL) != 0;
+        if (opencl)
+            pd += "#define __GPUCC__ 1\n"
+                  "#define __OPENCL_VERSION__ 120\n"
+                  "#define __OPENCL_C_VERSION__ 120\n"
+                  "#define CL_VERSION_1_0 100\n"
+                  "#define CL_VERSION_1_1 110\n"
+                  "#define CL_VERSION_1_2 120\n"
+                  "#define __ENDIAN_LITTLE__ 1\n"
+                  "#define __SPIRV__ 1\n"
+                  "#define cl_khr_fp64 1\n"
+                  "#define cl_khr_byte_addressable_store 1\n"
+                  "#define cl_khr_global_int32_base_atomics 1\n"
+                  "#define cl_khr_global_int32_extended_atomics 1\n"
+                  "#define cl_khr_local_int32_base_atomics 1\n"
+                  "#define cl_khr_local_int32_extended_atomics 1\n";
+        else pd +=
             "#define __GPUCC__ 1\n"
             "#define __x86_64__ 1\n"
             "#define __x86_64 1\n"

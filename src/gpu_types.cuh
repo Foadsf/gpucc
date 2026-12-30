@@ -27,7 +27,8 @@ enum TypeKind : uint8_t {
     TY_ENUM,
     TY_VA_LIST, // __builtin_va_list (24-byte SysV struct[1] array!)
     TY_I128,    // __int128 (16-byte SysV SYSV_INT+SYSV_INT)
-    TY_U128     // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_U128,    // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_VEC      // float4 and so on in OpenCL C: array_len times base
 };
 
 // Builtin fixed type IDs (always present at indices 0..17 of every TU's type pool!)
@@ -54,6 +55,15 @@ enum BuiltinTypeId : uint32_t {
 };
 
 static constexpr uint8_t AS_ATOMIC = 3;
+// address_space(1), (2) and (3) in OpenCL C
+static constexpr uint8_t AS_GLOBAL = 4, AS_CONSTANT = 5, AS_LOCAL = 6;
+
+// The vector types of OpenCL C have fixed numbers behind the other types of every file: 2, 3, 4, 8 and 16 components for
+// each type from TID_I8 to TID_F64.
+__device__ __forceinline__ uint32_t tu_vec_tid(uint32_t lane, uint32_t n) {
+    return TID_FIRST_CUSTOM + (lane - TID_I8) * 5u + (n < 5 ? n - 2u : n == 8 ? 3u : 4u);
+}
+__device__ __forceinline__ bool tu_vec_length(int64_t n) { return n == 2 || n == 3 || n == 4 || n == 8 || n == 16; }
 
 // Arrays whose size is only known when the program runs. The parser cannot generate code, so it only notes where the
 // length is written. The code generator turns that into VLA_SIZED: the size in bytes is in a hidden local variable.
@@ -311,6 +321,14 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     env.types[TID_VOID].ptr_tid = TID_VOIDPTR;
     env.types[TID_I8].ptr_tid   = TID_CHARPTR;
     env.num_types = TID_FIRST_CUSTOM;
+    if (!(env.compile_flags & CF_OPENCL)) return;
+    for (uint32_t lane = TID_I8; lane <= TID_F64; lane++)
+        for (uint32_t n = 2; n <= 16; n = n < 4 ? n + 1 : n * 2) {
+            const uint32_t size = env.types[lane].size * (n == 3 ? 4 : n);
+            set(tu_vec_tid(lane, n), TY_VEC, 0, size, (uint16_t)size, lane);
+            env.types[tu_vec_tid(lane, n)].array_len = n;
+            env.num_types++;
+        }
 }
 
 __device__ __forceinline__ uint32_t tu_alloc_type(TuEnv& env, TypeRec tr) {

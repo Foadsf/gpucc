@@ -54,7 +54,7 @@ run `make spirv` and copy `build-portable/lexer.spv` there. `CPU=-march=native` 
 | OpenCL with SPIR-V | 4 of 5 lexer kernels, **used by the compiler** | same object files as with the CPU backend on Intel HD 4400 and Mesa llvmpipe |
 | SYCL compiler (AdaptiveCpp PCUDA) | the same 4 kernels | same results on its CPU device and, through PTX, on a GeForce GT 735M; not on Intel |
 | CUDA (`nvcc`) | the whole compiler | compiles with nvcc 11.8 for `sm_80`; not linked or run, for lack of such a GPU |
-| Vulkan, OpenGL | nothing | see below |
+| Vulkan, OpenGL | nothing of the compiler itself | see below; gpucc generates code for them, though |
 
 SQLite 3.50.4, one file of 262,916 lines, on an i7-4500U laptop from 2013 (2 cores, 4 threads): gpucc
 0.9 to 1.3 s from run to run, `gcc -O0` 8.4 s. The lexer kernels in the test programs, on the same
@@ -98,8 +98,8 @@ gpucc -fopenmp program.c -o program
 gpucc -fopenmp program.c -o program $(mpicc --showme:compile) $(mpicc --showme:link)
 ```
 
-**These are host programs.** The code for the device is written in OpenCL C, GLSL or SPIR-V, and the driver or another
-compiler translates it. gpucc does not generate SPIR-V. SYCL is C++, which gpucc does not compile.
+These are host programs. The code for the device can come from gpucc as well, see the next section. SYCL is C++, which
+gpucc does not compile.
 
 What OpenMP cannot do yet:
 
@@ -108,6 +108,43 @@ What OpenMP cannot do yet:
   `detach`, loops that `collapse` with bounds that depend on each other, iterators, and `lastprivate(conditional:)`.
 * `default(none)` is accepted, but gpucc does not check it.
 * `simd` is accepted, but gpucc generates no vector instructions for it.
+
+## Kernels for GPUs: OpenCL C to SPIR-V
+
+```bash
+gpucc kernels.cl -o kernels.spv                          # for OpenCL: clCreateProgramWithIL
+gpucc --target=spirv-vulkan kernels.cl -o kernels.spv    # for Vulkan 1.1: vkCreateShaderModule
+gpucc --target=spirv-opengl kernels.cl -o kernels.spv    # for OpenGL 4.5: glShaderBinary, glSpecializeShader
+```
+
+The language is OpenCL C 1.2, and `include/opencl-c.h` is included by itself. gpucc writes SPIR-V 1.0 directly; neither
+LLVM nor any other tool takes part. The entry points have the names of the kernels. `__VULKAN__` or `__OPENGL__` is
+defined for these two targets.
+
+Vulkan and OpenGL do not know kernel arguments. This is how a program passes them:
+
+| Kernel argument | Vulkan | OpenGL |
+|---|---|---|
+| `global` and `constant` pointers | storage buffers in set 0, bindings 0, 1, 2... in their order | the same bindings |
+| numbers, vectors, structs | push constants, all in one block, laid out like a C struct | a storage buffer with the same block, at the binding after the last pointer |
+| `local` pointers | the number of elements is a specialization constant, 3, 4, 5... in their order through the whole file | the same |
+| group size, without `reqd_work_group_size` | specialization constants 0, 1 and 2 | the same |
+
+`tests/hpc/kernels.c` is a complete host program for all three. It runs each kernel as the driver compiles it from source
+and as gpucc has compiled it, and compares the results. `scripts/fuzz_kernels.py` does so with every built-in function,
+operator and conversion, about 1,600 kernels, and with random ones. Tested on Intel HD 4400 (Vulkan and OpenGL) and on
+Mesa llvmpipe (OpenCL and Vulkan). `spirv-val` accepts all the modules.
+
+What it cannot do:
+
+* For all targets: no images and samplers, no `half` arithmetic (`vload_half` and `vstore_half` work), no `goto`, nothing
+  from OpenCL C 2.0. A `case` label has to be directly in the block of its `switch`.
+* Vulkan and OpenGL have no real pointers. A pointer has to stay in one buffer or array that gpucc can determine:
+  `p = c ? a : b` with two buffers is an error, and so are unions, pointers in structs or arrays, `printf` and vectors
+  with 8 or 16 components. `size_t` has 32 bits there.
+* In a file for Vulkan or OpenGL, all kernels have `reqd_work_group_size`, or none.
+* The precision of functions like `sin` and `pow` is that of the driver. In Vulkan and OpenGL, `pow` of a negative number
+  is undefined, `x + 0.0f` can keep a negative zero, and `char`, `short`, `long` and `double` need a device that has them.
 
 ## Errors and limits
 
@@ -146,6 +183,8 @@ too deep, and every table that is full. The tables are much larger than in the C
 * `include-spirv/`, `tools/spirv.sh`: clang and `llvm-spirv` make one SPIR-V module, checked by `spirv-val`.
 * `include/lex_offload.h`, `include/lex_device.h`, `src/lex_opencl.c`: the lexer on an OpenCL device. The
   SPIR-V module is in the executable. `include/cl_dyn.h` loads the OpenCL library when it is needed.
+* `../src/arch_spirv.cu`, `../src/gpu_spirv.cuh`, `../src/gpu_spirv_builtins.cuh`: from the tokens and declarations of the
+  shared front end straight to SPIR-V, in one pass. A kernel of the compiler like the others: one block per file.
 * `../src/host_os.hpp`: everything that depends on the operating system. `tools/embed.c` puts files into the executable.
 * `include-pcuda/`: what AdaptiveCpp's portable CUDA lacks.
 

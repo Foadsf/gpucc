@@ -6,8 +6,9 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 * OpenMP 4.5, with the exceptions below: `-fopenmp` (linking needs GCC's `libgomp`). `target` regions run on the CPU.
 * C11 atomics and the `__atomic` and `__sync` functions are really atomic. In 0.1.0 they were ordinary reads and writes.
 * `_Thread_local` and `__thread` variables exist once per thread. In 0.1.0 all threads shared one.
-* Programs that use MPI, OpenCL, Vulkan or OpenGL compile and are tested with the released executable. gpucc compiles the
-  host program; it does not generate code for the device.
+* Programs that use MPI, OpenCL, Vulkan or OpenGL compile and are tested with the released executable.
+* Kernels in OpenCL C become SPIR-V, for OpenCL, Vulkan and OpenGL: `gpucc --target=spirv-vulkan kernels.cl`. No other
+  tool is needed.
 
 **Wrong code fixed**
 
