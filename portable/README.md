@@ -306,7 +306,7 @@ and C++ front ends, all code generators and the ELF writer, are C++ that gpucc c
 checks that the new compiler makes the same object files and messages as the first one, for all tests and also for its
 own kernels.
 
-The other half of gpucc, which reads files, starts the kernels and calls the linker, uses the C++ standard library and is
+So is the runtime that starts the kernels on threads. The other half of gpucc, which reads files and calls the linker, uses the C++ standard library and is
 still compiled by the system's C++ compiler. gpucc needs much more of the library for
 that; [docs/self-hosting.md](../docs/self-hosting.md) has the steps to a gpucc that needs no other compiler at all. The compiler that gpucc builds is about 3.4 times slower than the one by `g++ -O1`, because gpucc hardly optimizes.
 

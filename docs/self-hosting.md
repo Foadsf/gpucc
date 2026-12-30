@@ -11,7 +11,8 @@ and 3 must be identical byte for byte, for each target, and the test suites must
 | Part of a build | Done by gpucc | Still done by others |
 |---|---|---|
 | Kernels (preprocessor, C, C++, code generators, SPIR-V, ELF writer) | yes, checked by `make -f portable/Makefile self` | |
-| Host half (`main.cu`, `host_*.hpp`, `gpurt.cpp`) | no | g++, clang or zig, with their C++ library |
+| Runtime that starts the kernels on threads (`gpurt.cpp`) | yes, checked in the same way | |
+| Host half (`main.cu`, `host_*.hpp`) | no | g++, clang or zig, with their C++ library |
 | Assembler | yes, for x86-64 | |
 | Linker | no | the system's `cc` |
 | C library | no | glibc, musl, or that of the system |
@@ -22,10 +23,12 @@ and 3 must be identical byte for byte, for each target, and the test suites must
 
 Each step ends with something that can be checked, and is useful alone.
 
-1. **The host half on Linux, x86-64.** gpucc's own headers in `include/` get what the host half uses: `atomic`, `mutex`,
-   `condition_variable`, `thread`, `functional`, `memory`, `iterator`, `string_view`, `map`, `set`, `unordered_map`,
-   `unordered_set`, `queue`, `deque`, `chrono`, `fstream`, `sstream`, `filesystem`, and `initializer_list` in the
-   language. *Check: the three stages, still linked by `cc`.*
+1. **The host half on Linux, x86-64.** gpucc's own headers in `include/` get what the host half uses. Done: `atomic`,
+   `mutex`, `condition_variable`, `thread`, `chrono`. Missing: `functional`, `memory`, `iterator`, `string_view`, `map`,
+   `set`, `unordered_map`, `unordered_set`, `queue`, `deque`, `fstream`, `sstream`, `filesystem`, and `initializer_list`
+   in the language. *Check: the three stages, still linked by `cc`.*
+   Two runs of gpucc with several threads give files with another order inside, so the stages are compared with
+   `GPURT_WORKERS=1` until the order no longer depends on the threads.
 2. **A linker.** ELF objects and archives become a static executable. *Check: the three stages with a static C library
    (musl) and no `cc`; all test programs behave as before.*
 3. **The C library.** gpucc compiles musl, so one file holds compiler, linker, headers and library. *Check: the stages on

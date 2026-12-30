@@ -27,7 +27,8 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 * Fixed on macOS: memory that kernels share could be misaligned by 8 bytes, depending on the build.
 * Fixed in kernels for Vulkan and OpenGL: `%` with negative numbers, and functions that get two pointers to the same
   array, such as `swap(t, t + 1)`, depended on the driver and were wrong on NVIDIA's.
-* gpucc compiles all of its own kernels: `make -f portable/Makefile self`.
+* gpucc compiles all of its own kernels and the runtime that starts them: `make -f portable/Makefile self`.
+* C++: `<atomic>`, `<mutex>`, `<condition_variable>`, `<thread>` and `<chrono>`.
 * The CUDA build runs on cards from 2013 on (`make GPU_ARCH=sm_35`, tested on a GeForce GT 735M), and compiles structures
   with up to 1,024 members. It still has to be built with `nvcc`.
 

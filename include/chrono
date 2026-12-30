@@ -1,0 +1,77 @@
+#ifndef _GPUCC_CHRONO
+#define _GPUCC_CHRONO
+#include <cstdint>
+#include <time.h>
+
+// Durations and the clocks, without calendars.
+namespace std {
+template <long long N, long long D = 1> struct ratio { static constexpr long long num = N, den = D; };
+using nano = ratio<1, 1000000000>;
+using micro = ratio<1, 1000000>;
+using milli = ratio<1, 1000>;
+
+namespace chrono {
+inline namespace __gpucc {
+template <class R, class P = ratio<1>> class duration {
+    R r;
+public:
+    using rep = R;
+    using period = P;
+    constexpr duration() : r() {}
+    constexpr explicit duration(R x) : r(x) {}
+    // From another unit. As in the standard, whole numbers must not lose anything; duration_cast may.
+    template <class R2, class P2> constexpr duration(const duration<R2, P2>& o) : r((R)((R)o.count() * (R)(P2::num * P::den) / (R)(P2::den * P::num))) {}
+    constexpr R count() const { return r; }
+    constexpr duration operator+(duration o) const { return duration(r + o.r); }
+    constexpr duration operator-(duration o) const { return duration(r - o.r); }
+    duration& operator+=(duration o) { r += o.r; return *this; }
+    duration& operator-=(duration o) { r -= o.r; return *this; }
+    constexpr bool operator<(duration o) const { return r < o.r; }
+    constexpr bool operator>(duration o) const { return r > o.r; }
+    constexpr bool operator<=(duration o) const { return r <= o.r; }
+    constexpr bool operator>=(duration o) const { return r >= o.r; }
+    constexpr bool operator==(duration o) const { return r == o.r; }
+    constexpr bool operator!=(duration o) const { return r != o.r; }
+};
+using nanoseconds = duration<int64_t, nano>;
+using microseconds = duration<int64_t, micro>;
+using milliseconds = duration<int64_t, milli>;
+using seconds = duration<int64_t>;
+template <class To, class R, class P> constexpr To duration_cast(const duration<R, P>& d) {
+    using W = decltype(R() + typename To::rep());
+    return To((typename To::rep)((W)d.count() * (W)(P::num * To::period::den) / (W)(P::den * To::period::num)));
+}
+
+template <class C> class time_point {
+    nanoseconds d;
+public:
+    using clock = C;
+    using duration = nanoseconds;
+    constexpr time_point() : d(0) {}
+    constexpr explicit time_point(nanoseconds x) : d(x) {}
+    constexpr nanoseconds time_since_epoch() const { return d; }
+    constexpr nanoseconds operator-(time_point o) const { return d - o.d; }
+    constexpr time_point operator+(nanoseconds x) const { return time_point(d + x); }
+    constexpr time_point operator-(nanoseconds x) const { return time_point(d - x); }
+    constexpr bool operator<(time_point o) const { return d < o.d; }
+    constexpr bool operator>(time_point o) const { return d > o.d; }
+    constexpr bool operator<=(time_point o) const { return d <= o.d; }
+    constexpr bool operator>=(time_point o) const { return d >= o.d; }
+    constexpr bool operator==(time_point o) const { return d == o.d; }
+};
+template <int ID> struct __clock {
+    using time_point = chrono::time_point<__clock<ID>>;
+    using duration = nanoseconds;
+    static time_point now() noexcept {
+        struct timespec t;
+        clock_gettime(ID, &t);
+        return time_point(nanoseconds((int64_t)t.tv_sec * 1000000000 + t.tv_nsec));
+    }
+};
+using steady_clock = __clock<CLOCK_MONOTONIC>;
+using system_clock = __clock<CLOCK_REALTIME>;
+using high_resolution_clock = steady_clock;
+}
+}
+}
+#endif

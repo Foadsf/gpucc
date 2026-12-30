@@ -123,7 +123,7 @@ selfhost: $(B)/gpucc $(B)/chevron
 	  $(B)/chevron $$f $(SELF)/a.txt && $(SELF)/chevron $$f $(SELF)/b.txt && cmp $(SELF)/a.txt $(SELF)/b.txt || exit 1; \
 	  n=$$((n+1)); done; echo "selfhost: chevron built by gpucc lowers all $$n sources identically"
 
-# A gpucc whose kernels gpucc has compiled, with SELFARCH. $(CXX) compiles the rest, which uses the standard library.
+# A gpucc whose kernels and runtime gpucc has compiled, with SELFARCH. $(CXX) compiles the rest, which uses the standard library.
 # Both halves define the functions that kernels call; the linker takes the first, those of gpucc.
 SELFARCH ?= D
 KERNELS  := $(filter-out main,$(UNITS))
@@ -141,7 +141,9 @@ $(KERNELS:%=$(SELF)/%.host.o): $(SELF)/%.host.o: $(HGEN)/%.cpp $(HHDRS) $(RT)
 	$(CXX) $(CXXFLAGS) -DGPUCC_EMBEDDED -DGPUCC_PART=2 -Iportable/include -I$(HGEN) -c $< -o $@
 $(KERNELS:%=$(SELF)/%.$(SELFARCH).o): $(SELF)/%.$(SELFARCH).o: $(GEN)/%.cpp $(HDRS) $(RT) $(B)/gpucc | $(HGEN)
 	$(B)/gpucc --arch=$(SELFARCH) -DGPUCC_PART=1 $(INC) -c $< -o $@ 2>$@.log || { cat $@.log; exit 1; }
-$(SELF)/gpucc-$(SELFARCH): $(KERNELS:%=$(SELF)/%.$(SELFARCH).o) $(KERNELS:%=$(SELF)/%.host.o) $(B)/main.o $(B)/gpurt.o $(B)/lex_opencl.o $(B)/embedded.o
+$(SELF)/gpurt.o: portable/src/gpurt.cpp $(RT) $(B)/gpucc | $(HGEN)
+	$(B)/gpucc -Iportable/include -c $< -o $@
+$(SELF)/gpucc-$(SELFARCH): $(KERNELS:%=$(SELF)/%.$(SELFARCH).o) $(KERNELS:%=$(SELF)/%.host.o) $(B)/main.o $(SELF)/gpurt.o $(B)/lex_opencl.o $(B)/embedded.o
 	$(CXX) $(CXXFLAGS) -Wl,-z,muldefs $^ -o $@ $(LDFLAGS)
 self: $(SELF)/gpucc-$(SELFARCH)
 	sh scripts/self.sh $(B)/gpucc $< $(SELF)/out-$(SELFARCH) $(INC) -- $(KERNELS:%=$(GEN)/%.cpp)

@@ -1,0 +1,52 @@
+#ifndef _GPUCC_MUTEX
+#define _GPUCC_MUTEX
+#include <pthread.h>
+#include <utility>
+
+namespace std {
+struct defer_lock_t {};
+struct adopt_lock_t {};
+inline constexpr defer_lock_t defer_lock{};
+inline constexpr adopt_lock_t adopt_lock{};
+
+inline namespace __gpucc {
+class mutex {
+    pthread_mutex_t m;
+public:
+    mutex() noexcept { pthread_mutex_init(&m, nullptr); }
+    ~mutex() { pthread_mutex_destroy(&m); }
+    mutex(const mutex&) = delete;
+    mutex& operator=(const mutex&) = delete;
+    void lock() { pthread_mutex_lock(&m); }
+    bool try_lock() { return pthread_mutex_trylock(&m) == 0; }
+    void unlock() { pthread_mutex_unlock(&m); }
+    pthread_mutex_t* native_handle() { return &m; }
+};
+template <class M> class lock_guard {
+    M& m;
+public:
+    explicit lock_guard(M& x) : m(x) { m.lock(); }
+    lock_guard(M& x, adopt_lock_t) : m(x) {}
+    ~lock_guard() { m.unlock(); }
+    lock_guard(const lock_guard&) = delete;
+    lock_guard& operator=(const lock_guard&) = delete;
+};
+template <class M> class unique_lock {
+    M*   m;
+    bool held;
+public:
+    unique_lock() noexcept : m(nullptr), held(false) {}
+    explicit unique_lock(M& x) : m(&x), held(true) { x.lock(); }
+    unique_lock(M& x, defer_lock_t) noexcept : m(&x), held(false) {}
+    unique_lock(unique_lock&& o) noexcept : m(o.m), held(o.held) { o.m = nullptr; o.held = false; }
+    unique_lock& operator=(unique_lock&& o) noexcept { if (held) m->unlock(); m = o.m; held = o.held; o.m = nullptr; o.held = false; return *this; }
+    ~unique_lock() { if (held) m->unlock(); }
+    void lock() { m->lock(); held = true; }
+    void unlock() { m->unlock(); held = false; }
+    bool owns_lock() const noexcept { return held; }
+    explicit operator bool() const noexcept { return held; }
+    M* mutex() const noexcept { return m; }
+};
+}
+}
+#endif

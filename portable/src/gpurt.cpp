@@ -411,7 +411,7 @@ uint32_t worker_count() {
 
 static inline void cpu_pause() {
 #if defined(__x86_64__)
-    __builtin_ia32_pause();
+    asm volatile("pause");
 #elif defined(__aarch64__)
     asm volatile("yield");
 #endif
@@ -521,7 +521,9 @@ void relax(uint32_t ns) {
 
 uint64_t ticks() {
 #if defined(__x86_64__)
-    return __builtin_ia32_rdtsc();
+    uint32_t low, high;
+    asm volatile("rdtsc" : "=a"(low), "=d"(high));
+    return static_cast<uint64_t>(high) << 32 | low;
 #else
     return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
 #endif
