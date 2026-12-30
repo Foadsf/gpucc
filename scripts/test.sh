@@ -78,7 +78,7 @@ for a in A B C D; do
   check "lists-$a" program "lists-$a" --arch=$a tests/portable/lists.c &
   check "vla-$a" program "vla-$a" --arch=$a tests/portable/vla.c &
   check "atomics-$a" program "atomics-$a" --arch=$a tests/portable/atomics.c &
-  for t in align cleanup constructor static_address static_choice; do check "$t-$a" program "$t-$a" --arch=$a tests/portable/$t.c; done &
+  for t in align cleanup constructor not_reached static_address static_choice; do check "$t-$a" program "$t-$a" --arch=$a tests/portable/$t.c; done &
   check "tls-$a" tls $a &
   check "refused-$a" refused $a &
   check "cxx-$a" cxx $a &

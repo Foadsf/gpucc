@@ -1,6 +1,7 @@
 #include "compiler_api.hpp"
 #include "host_diag.hpp"
 #include "host_vfs.hpp"
+#include "host_eh.hpp"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -66,6 +67,7 @@ struct CliOpts {
     int spirv = -1; // SpvTarget, or -1 for x86-64
     bool mixed = false;  // files in C and in C++
     uint32_t compile_flags = CF_NONE;
+    int unwind = -1;     // tables for the way out of functions: 0 no, 1 yes, -1 for C++ only
     const char* suffix() const { return spirv >= 0 ? ".spv" : ".o"; }
 };
 
@@ -214,6 +216,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; }
         else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-fopenmp") { opt.openmp = true; opt.link_flags.push_back(a); }
+        else if (a == "-fexceptions" || a == "-funwind-tables" || a == "-fasynchronous-unwind-tables") { opt.unwind = 1; if (a == "-fexceptions") opt.compile_flags &= ~CF_NO_EXCEPTIONS; }
+        else if (a == "-fno-exceptions") { opt.compile_flags |= CF_NO_EXCEPTIONS; }
+        else if (a == "-fno-unwind-tables" || a == "-fno-asynchronous-unwind-tables") { opt.unwind = 0; }
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
         else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") { opt.is_c11 = true; }
@@ -951,6 +956,9 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             sink.rel_names[i] = all_rel_names[w_start + i];
         }
         bool append_ar = (w > 0);
+        // C++ without exceptions can do without the tables, but not the other way round
+        const bool cxx_throws = (opt.compile_flags & CF_CXX) && !(opt.compile_flags & CF_NO_EXCEPTIONS);
+        sink.unwind = opt.spirv < 0 && (cxx_throws || opt.unwind > 0 || (opt.unwind < 0 && (opt.compile_flags & CF_CXX)));
 
         if (obj_out.async_finalize_and_write) {
             auto fn = std::move(obj_out.async_finalize_and_write);
@@ -978,6 +986,16 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             job.tu_off  = std::move(obj_out.tu_off);
             job.tu_size = std::move(obj_out.tu_size);
             job.sink    = std::move(sink);
+            if (job.sink.unwind) {
+                std::vector<uint8_t> all, one;
+                for (size_t i = 0; i < job.tu_off.size(); i++) {
+                    if (!host_eh::rewrite(job.base_ptr + job.tu_off[i], job.tu_size[i], one)) { writer_err = true; one.clear(); }
+                    job.tu_off[i] = (uint32_t)all.size(); job.tu_size[i] = (uint32_t)one.size();
+                    all.insert(all.end(), one.begin(), one.end());
+                }
+                job.fallback_buf = std::move(all);
+                job.base_ptr = job.fallback_buf.data();
+            }
             job.append_archive = append_ar;
             job.precreated = wave_precreated;
 

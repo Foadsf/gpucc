@@ -139,7 +139,7 @@ $(HGEN)/%.cpp: src/%.cu $(B)/chevron | $(HGEN)
 	$(B)/chevron --host $< $@
 $(KERNELS:%=$(SELF)/%.host.o): $(SELF)/%.host.o: $(HGEN)/%.cpp $(HHDRS) $(RT)
 	$(CXX) $(CXXFLAGS) -DGPUCC_EMBEDDED -DGPUCC_PART=2 -Iportable/include -I$(HGEN) -c $< -o $@
-$(KERNELS:%=$(SELF)/%.$(SELFARCH).o): $(SELF)/%.$(SELFARCH).o: $(GEN)/%.cpp $(HDRS) $(RT) $(B)/gpucc
+$(KERNELS:%=$(SELF)/%.$(SELFARCH).o): $(SELF)/%.$(SELFARCH).o: $(GEN)/%.cpp $(HDRS) $(RT) $(B)/gpucc | $(HGEN)
 	$(B)/gpucc --arch=$(SELFARCH) -DGPUCC_PART=1 $(INC) -c $< -o $@ 2>$@.log || { cat $@.log; exit 1; }
 $(SELF)/gpucc-$(SELFARCH): $(KERNELS:%=$(SELF)/%.$(SELFARCH).o) $(KERNELS:%=$(SELF)/%.host.o) $(B)/main.o $(B)/gpurt.o $(B)/lex_opencl.o $(B)/embedded.o
 	$(CXX) $(CXXFLAGS) -Wl,-z,muldefs $^ -o $@ $(LDFLAGS)

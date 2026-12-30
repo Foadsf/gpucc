@@ -62,3 +62,16 @@ Inline* cross(Shape* s);
 extern int gone;
 }
 int run_virtual();
+
+// Exceptions thrown by one half, caught by the other, and through a function of the other
+namespace thrown {
+struct Base { int n; Base(int n) : n(n) { } virtual ~Base(); virtual int id() const; };
+struct Side { long s = 5; virtual int side() const; virtual ~Side(); };
+struct Both : Side, Base { Noisy inside; Both(int n) : Base(n), inside(n) { } int id() const override; };
+struct Plain { char c[40]; };
+int thrower(int what);
+int between(int what, int (*f)(int));          // with objects that have to be destroyed
+int catcher(int what, int (*f)(int));          // -1 if it does not know it
+int quiet(int what, int (*f)(int)) noexcept;   // catches all
+int run();
+}

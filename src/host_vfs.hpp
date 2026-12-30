@@ -1932,6 +1932,7 @@ struct HostVfsBuilder {
                   "#define __GNUC_GNU_INLINE__ 1\n"
                   "#define _GNU_SOURCE 1\n"
                   "#define __NO_INLINE__ 1\n";
+            if (!(compile_flags & CF_NO_EXCEPTIONS)) pd += "#define __EXCEPTIONS 1\n#define __cpp_exceptions 199711L\n";
         }
         if (is_kernel) {
             pd += "#define __GNUC__ 13\n"

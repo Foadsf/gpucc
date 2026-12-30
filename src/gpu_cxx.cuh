@@ -245,6 +245,10 @@ struct Func {
     bool     is_virtual, is_pure, is_override, is_final, outside;   // outside: `= default` behind the class
     uint32_t vslot;             // in the table of its class
     Name*    deleter;           // the destructor that frees the memory, too
+    uint32_t nothrow_at;        // the ( behind noexcept
+    uint8_t  throws_known;      // see nothrow() in gpu_cxx_throw.cuh
+    uint32_t try_at;            // `try` in front of the body
+    Stmt*    whole;             // then: the body and its handlers
 };
 struct TParam {
     Name*    name;
@@ -296,8 +300,10 @@ struct Expr {
     Name*     name;
     uint32_t end;               // E_LIST: behind the }
     int64_t* cells;             // E_STR: its characters, see gpu_cxx_eval.cuh
+    Func*    fn2;               // E_NEW: what frees the memory if the constructor throws
+    uint32_t* ids;              // then: the variables with the other arguments
 };
-enum St : uint8_t { ST_EXPR, ST_VAR, ST_BLOCK, ST_IF, ST_WHILE, ST_DO, ST_FOR, ST_SWITCH, ST_CASE, ST_DEFAULT, ST_BREAK, ST_CONTINUE, ST_RETURN, ST_GOTO, ST_LABEL, ST_ASM, ST_EMPTY, ST_INIT };
+enum St : uint8_t { ST_EXPR, ST_VAR, ST_BLOCK, ST_IF, ST_WHILE, ST_DO, ST_FOR, ST_SWITCH, ST_CASE, ST_DEFAULT, ST_BREAK, ST_CONTINUE, ST_RETURN, ST_GOTO, ST_LABEL, ST_ASM, ST_EMPTY, ST_INIT, ST_TRY, ST_CATCH };
 struct Stmt {
     uint8_t  k;
     uint32_t tok, tok2;
@@ -773,8 +779,10 @@ struct Compiler {
 #include "gpu_cxx_eval.cuh"
 #include "gpu_cxx_emit.cuh"
 #include "gpu_cxx_virtual.cuh"
+#include "gpu_cxx_throw.cuh"
 
-    __device__ __noinline__ void run(const char* text, uint32_t len, char* memory, uint64_t memory_cap, Result* r) {
+    __device__ __noinline__ void run(const char* text, uint32_t len, char* memory, uint64_t memory_cap, bool without_exceptions, Result* r) {
+        no_exceptions = without_exceptions; open_region = last_region = -1;
         mem = memory; used = 0; cap = memory_cap; res = r; src = text; src_len = len; pack_at = -1;
         cap_names = 1u << 16; names = make<Name*>(cap_names);
         cap_ttab = 1u << 16; ttab = make<Type*>(cap_ttab);

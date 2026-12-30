@@ -55,6 +55,8 @@ enum IrOpcode : uint8_t {
     IR_LEA_LABEL,    // r1 = reg (below 8), target_ir_idx in imm
     IR_LOCKED,       // r1 = kind, r2 = size, see X64Asm::locked
     IR_CALL_SYM,     // imm = sym_id
+    IR_EH_MARK,      // imm = number
+    IR_EH_LAND,      // imm = -size of the frame
     IR_CALL_R64,     // r1 = reg
     IR_REP_MOVSB,
     IR_REP_STOSB,
@@ -120,6 +122,7 @@ struct X64IrRec {
     __device__ __forceinline__ void rex(bool, uint8_t, uint8_t, uint8_t) {}
     __device__ __forceinline__ void modrm(uint8_t, uint8_t, uint8_t) {}
     __device__ __forceinline__ void emit32(uint32_t imm) { emit_ir(IR_PROLOGUE_SUB_RSP, RSP, 0, imm); }
+    __device__ __forceinline__ uint32_t read32(uint32_t at) const { return at < cap ? (uint32_t)ops[at].imm : 0u; }
     __device__ __forceinline__ void patch32(uint32_t at, uint32_t v) {
         if (at < cap) ops[at].imm = v;
     }
@@ -257,6 +260,8 @@ struct X64IrRec {
         if (br_idx < cap) ops[br_idx].imm = target_ir_idx;
     }
     __device__ __forceinline__ void call_sym(uint32_t sym_id) { emit_ir(IR_CALL_SYM, 0, 0, sym_id); }
+    __device__ __forceinline__ void eh_mark(uint32_t n) { emit_ir(IR_EH_MARK, 0, 0, n); }
+    __device__ __forceinline__ uint32_t eh_land() { return emit_ir(IR_EH_LAND); }
     __device__ __forceinline__ void call_r64(uint8_t r) { emit_ir(IR_CALL_R64, r); }
     __device__ __forceinline__ void rep_movsb() { emit_ir(IR_REP_MOVSB); }
     __device__ __forceinline__ void rep_stosb() { emit_ir(IR_REP_STOSB); }
@@ -719,7 +724,9 @@ __device__ inline void opt_regalloc_warp(
         }
     }
     // Step 2B (32-lane parallel): Compact unique deduplicated LEAs from ht_lea_span[256] & check overlap!
-    if (ws.lea_ovf == 0u) {
+    const bool leas_fit = ws.lea_ovf == 0u;
+    __syncwarp();   // the block below sets it: all lanes must have read it before
+    if (leas_fit) {
         for (uint32_t s = lane; s < 256u; s += 32u) {
             int32_t sp = ws.ht_lea_span[s];
             if (sp > 0) {
@@ -851,6 +858,7 @@ __device__ inline void opt_regalloc_warp(
             ops[i].imm = o.imm + (((uint32_t)nprom * 8u + 15u) & ~15u);
             continue;
         }
+        if (op == IR_EH_LAND) { ops[i].imm = (uint32_t)o.imm - (((uint32_t)nprom * 8u + 15u) & ~15u); continue; }
         if ((op == IR_MOV_RM64 || op == IR_MOVSXD_RM || op == IR_MOV_RM32) && o.r2 == RBP) {
             int32_t d = (int32_t)(int64_t)o.imm;
             for (int r = 0; r < nprom; r++) {
@@ -1128,6 +1136,8 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_LEA_LABEL: a.lea_label(o.r1); break;
             case IR_LOCKED:   a.locked(o.r1, o.r2); break;
             case IR_CALL_SYM: a.call_sym((uint32_t)o.imm); break;
+            case IR_EH_MARK: a.eh_mark((uint32_t)o.imm); break;
+            case IR_EH_LAND: { const uint32_t at = a.eh_land(); a.patch32(at, (uint32_t)o.imm); break; }
             case IR_CALL_R64: a.call_r64(o.r1); break;
             case IR_REP_MOVSB: a.rep_movsb(); break;
             case IR_REP_STOSB: a.rep_stosb(); break;

@@ -14,6 +14,7 @@
 #if GPUCC_PART != 1
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
+#include "host_eh.hpp"
 #include <cub/cub.cuh>
 #include <chrono>
 #include <fstream>
@@ -6769,6 +6770,11 @@ void gpu_run_backend_arch_d(
             }
 
             auto emit_tu_bytes = [&](uint32_t t, const uint8_t* data, size_t sz, std::vector<uint8_t>* owned_move = nullptr) -> bool {
+                std::vector<uint8_t> with_tables;
+                if (sink.unwind) {
+                    if (!host_eh::rewrite(data, sz, with_tables)) return false;
+                    data = with_tables.data(); sz = with_tables.size(); owned_move = &with_tables;
+                }
                 if (to_archive) {
                     if (owned_move) {
                         arch_owned[t] = std::move(*owned_move);

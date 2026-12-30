@@ -12,6 +12,32 @@ Late::Late() : three(5) { }
 struct Outer : Square { Outer() : Square(6) { } int area() const override { return Square::area() + 1; } int version() override { return 8; } Big big(Big b, int k) override { b.v[1] = 5000 + k; return b; } };
 struct Two : Named, Holder<short> { Two() : Holder<short>(3) { } };
 }
+namespace thrown {
+int between(int what, int (*f)(int)) { Noisy a(2), b[2] = {Noisy(3), Noisy(4)}; int r = f(what); return r + a.id + b[1].id; }
+int catcher(int what, int (*f)(int)) {
+    try { Noisy n(5); return between(what, f); }
+    catch (int i) { return i; }
+    catch (double d) { return (int)(d * 100); }
+    catch (const Side& s) { return s.side() * 1000 + (int)s.s; }
+    catch (Base b) { return b.id() + 40; }
+    catch (const Base* b) { return b ? b->id() : -1; }   // nullptr is any pointer
+    catch (Plain& p) { return p.c[39]; }
+    catch (const char* t) { return t[1]; }
+    catch (Kind k) { return (int)k + 60; }
+    catch (int (*g)(int)) { return g(20); }
+}
+int quiet(int what, int (*f)(int)) noexcept { try { return catcher(what, f); } catch (...) { return -1; } }
+int run() {
+    static const int right[] = {7, 250, 43, 3005, 24, 9, 'e', 64, 120, -1, 116};
+    int failures = 0;
+    const int alive = Noisy::alive;
+    for (int i = 0; i < 11; i++) CHECK(quiet(i, thrower) == right[i]);
+    try { try { between(3, thrower); } catch (Base& b) { b.n = 6; throw; } } catch (Both& b) { CHECK(b.id() == 16 && b.side() == 3); }
+    CHECK(Noisy::alive == alive);
+    return failures;
+}
+}
+
 int run_virtual() {
     using namespace virt;
     int failures = 0;
@@ -96,7 +122,7 @@ int main() {
         CHECK(t.c == 4 && t.sum() == 9);
         CHECK(through([](Nothing, int x, Half h) { return x * 100 + (int)(h.f * 10 + h.d); }, 2) == 218);
     }
-    failures += run_virtual();
+    failures += run_virtual() + thrown::run();
     printf(failures ? "%d failed\n" : "abi ok\n", failures);
     return failures != 0;
 }

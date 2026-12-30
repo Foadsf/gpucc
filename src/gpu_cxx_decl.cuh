@@ -37,6 +37,7 @@
     };
     struct Declr {
         QName    q;
+        uint32_t nothrow_at;
         bool     named, is_fn, no_throw, is_const, is_mutable, deleted, defaulted, has_params, is_override, is_final;
         Type*    t;
         Param*   params; uint32_t nparams;
@@ -507,8 +508,8 @@
             if (accept(K_CONST)) d.is_const = true;
             else if (accept(K_MUTABLE)) d.is_mutable = true;
             else if (kind() == K_VOLATILE || kind() == K_CONSTEXPR || kind() == P_AND || kind() == P_LAND) p++;
-            else if (accept(K_NOEXCEPT)) { d.no_throw = true; if (kind() == P_LPAR) skip(); }
-            else if (kind() == K_THROW && kind(1) == P_LPAR) { p++; skip(); d.no_throw = true; }
+            else if (accept(K_NOEXCEPT)) { if (kind() == P_LPAR) { d.nothrow_at = p; skip(); } else d.no_throw = true; }
+            else if (kind() == K_THROW && kind(1) == P_LPAR) { p++; if (kind(1) != P_RPAR) fail("C++17 has no lists of exceptions behind a function, only noexcept"); skip(); d.no_throw = true; }
             else if (kind() == K_ATTRIBUTE || (kind() == P_LBR && kind(1) == P_LBR)) attributes(d.at);
             else break;
         }
@@ -1493,7 +1494,7 @@
     }
     // Over `;`, or the initializers and the body of a function
     __device__ __noinline__ void skip_body() {
-        accept(K_TRY);
+        const bool handlers = accept(K_TRY);
         if (kind() == P_COLON) {
             p++;
             for (;;) {   // a(1), b{2}, c<int>(3)... {
@@ -1503,10 +1504,16 @@
                 if (!accept(P_COMMA)) break;
             }
         }
-        if (kind() == P_LBC) { skip(); return; }
+        if (kind() == P_LBC) {
+            body_at = p;
+            skip();
+            while (handlers && kind() == K_CATCH && !bad()) { p++; if (kind() == P_LPAR) skip(); if (kind() == P_LBC) skip(); else fail("expected '{'"); }
+            return;
+        }
         if (kind() == P_ASSIGN) p += 2;
         semi();
     }
+    uint32_t body_at;           // the { that skip_body found
 
     // ---- functions and variables
     __device__ __noinline__ Func* new_function(Specs& s, Declr& d, Scope* home, Class* c) {
@@ -1517,7 +1524,7 @@
         if (s.is_virtual && (!c || s.is_static || d.q.kind == F_CTOR)) fail(d.q.tok, "this function cannot be virtual:", d.q.name);
         f->is_static = s.is_static; f->is_inline = s.is_inline || s.is_constexpr; f->is_constexpr = s.is_constexpr; f->is_explicit = s.is_explicit;
         f->is_extern_c = c_linkage > 0 && !c && d.q.kind == F_PLAIN;
-        f->no_throw = d.no_throw;
+        f->no_throw = d.no_throw; f->nothrow_at = d.nothrow_at;
         f->is_method = c && !s.is_static && !(d.q.kind == F_OP && (d.q.op == K_NEW || d.q.op == K_DELETE || d.q.op == K_AUTO || d.q.op == K_VOID));
         f->at = s.at;
         merge(f->at, d.at);
@@ -1557,6 +1564,7 @@
             if (c_linkage > 0 && !f->is_extern_c && !f->cls && f->scope != home) continue;
             if (c && f->cls != c) { instead = o; continue; }   // `using` brought the one of a base, which this one hides
             if (f->t->base != d.t->base && !f->auto_ret) { fail(d.q.tok, "this function was declared with another result:", d.q.name); return nullptr; }
+            if (d.no_throw != f->no_throw && !d.nothrow_at && !f->nothrow_at && !f->is_extern_c && d.q.kind != F_DTOR && d.q.kind != F_OP && !f->synth) { fail(d.q.tok, d.no_throw ? "this function was declared without noexcept:" : "this function was declared noexcept:", d.q.name); return nullptr; }
             const bool def = kind() == P_LBC || kind() == P_COLON;
             if (f->cls && home->cls && home->cls->completing) { fail(d.q.tok, "this function is declared twice:", d.q.name); return nullptr; }
             if (def && (f->body || f->synth)) { fail(d.q.tok, "this function is defined twice:", d.q.name); return nullptr; }
@@ -1604,18 +1612,19 @@
             else fail("expected 'default' or 'delete'");
             return;
         }
-        if (kind() == K_TRY) { fail("gpucc does not know exceptions"); return; }
-        if (kind() == P_COLON) f->inits = p;
-        if (kind() == P_COLON || kind() == P_LBC) {
+        if (kind() == K_TRY) f->try_at = p;
+        const uint32_t start = f->try_at ? p + 1 : p;
+        if (kind_at(start) == P_COLON) f->inits = start;
+        if (f->try_at || kind() == P_COLON || kind() == P_LBC) {
             skip_body();
-            f->body = match[p - 1];
+            f->body = body_at;
         }
     }
     __device__ __noinline__ void function_end(Func* f) {
         if (bad()) return;
         if (!f) { skip_body(); return; }
         function_tail(f, false);
-        if (!f->body || kind_at(p - 1) != P_RBC || match[p - 1] != f->body) semi();
+        if (!f->body || kind_at(p - 1) != P_RBC || (match[p - 1] != f->body && !f->try_at)) semi();
     }
     uint32_t next_var;
     __device__ __noinline__ Var* new_var(Name* n, Type* t, uint32_t tok) {

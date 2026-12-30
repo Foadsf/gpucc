@@ -343,7 +343,15 @@ static inline void emit_ir_func_body(
                 append_asm_text(out, o.imm);
                 out.append("#NO_APP\n", 8);
                 break;
-            default: break;
+            case IR_EH_MARK:    // see host_eh.hpp
+                out.append("\t.reloc ., R_X86_64_NONE, "); app_u64(out, (uint32_t)o.imm); out.push_back('\n');
+                break;
+            case IR_EH_LAND:    // always with four bytes of offset, like the other code generators
+                out.append("\tleaq.d32 "); app_i64(out, (int32_t)o.imm); out.append("(%rbp), %rsp\n");
+                break;
+            default:            // must not go missing without a word
+                out.append("\t.error \"internal error: operation "); app_u64(out, o.op); out.append(" has no text\"\n");
+                break;
         }
     }
 }
@@ -1024,7 +1032,9 @@ static inline bool assemble_mini_funcs_inproc(
                     }
                     break;
                 }
-                default: break;
+                case IR_EH_MARK: enc.add_reloc(enc.pos(), -1, 0u /* R_X86_64_NONE */, (int64_t)(uint32_t)o.imm); break;
+                case IR_EH_LAND: enc.emit8(0x48); enc.emit8(0x8D); enc.emit8(0xA5); enc.emit32((uint32_t)o.imm); break;
+                default: return false;   // the text form reports it
             }
         }
         uint32_t fn_end = enc.pos();

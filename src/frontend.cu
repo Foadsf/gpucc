@@ -49,7 +49,7 @@ void gpu_run_frontend(
     if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
     run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id);
     if (host_omp::enabled()) lower_openmp(ts, d_tus, num_tus);
-    if (compile_flags & CF_CXX) gpu_run_cxx(ts, d_tus, num_tus);
+    if (compile_flags & CF_CXX) gpu_run_cxx(ts, d_tus, num_tus, compile_flags);
     prof.total_pp_bytes = ts.src_size;
     if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
     run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms);

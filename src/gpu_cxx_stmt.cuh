@@ -7,11 +7,11 @@
         for (uint32_t i = 0; i < l.n; i++) { if (last) last->next = l.p[i]; else b->a = l.p[i]; last = l.p[i]; while (last->next) last = last->next; }
         return b;
     }
-    __device__ __noinline__ Stmt* block() {   // at {
+    __device__ __noinline__ Stmt* block(bool same = false) {   // at {; `same`: the names in it are beside those of the scope around it
         const uint32_t tok = p, end = match[p];
         p++;
         Scope* was = sc;
-        sc = new_scope(S_BLOCK, sc);
+        if (!same) sc = new_scope(S_BLOCK, sc);
         List<Stmt*> l{};
         while (p < end && !bad()) statement(l);
         sc = was;
@@ -198,7 +198,7 @@
                 return;
             }
             case K_RETURN: return_statement(l); return;
-            case K_TRY: fail("gpucc does not know exceptions"); return;
+            case K_TRY: { Stmt* s = try_statement(); if (s) push(l, s); return; }
             case K_ASM: asm_statement(l); return;
             case K_USING: using_declaration(); return;
             case K_NAMESPACE: namespace_declaration(false); return;
@@ -535,7 +535,12 @@
         for (uint32_t i = f->nparams; f->params && f->params[i].pack && f->params[i].name; i++) { Decl* d = declare(sc, f->params[i].name, D_VARPACK, f->tok); d->pack = make<TArg>(); d->pack->k = TArg::PACK; d->vars = make<Var*>(1); }
         if (!bad() && f->kind == F_CTOR) constructor_inits(f);
         p = f->body;
-        f->code = block();
+        f->code = block(true);
+        if (f->try_at && !bad()) {
+            if (no_exceptions) fail(f->try_at, "exceptions are switched off by -fno-exceptions");
+            f->whole = st(ST_TRY, f->try_at);
+            handlers(f->whole);
+        }
         if (f->auto_ret) { f->auto_ret = false; f->t = func_type(basic[TY_VOID], f->t->args, f->t->nargs, f->t->variadic, f->t->is_const_fn); }
         f->state = 2;
         restore(s);

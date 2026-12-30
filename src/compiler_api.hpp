@@ -13,6 +13,7 @@ struct OutputSink {
     std::vector<std::string> rel_names; // basenames for openat() and GNU ar member names
     int dir_fd = -1;                    // >= 0 when writing into --outdir via openat()
     std::string archive_path;           // non-empty when --emit-archive <file.a> is used
+    bool unwind = false;                // the objects get .eh_frame, see host_eh.hpp
 };
 
 // Fast Zero-Copy GNU `ar` archive writer via writev() (1 sequential pass, ZERO 100MB buffer copy!)
@@ -161,7 +162,7 @@ void gpu_run_frontend(
     uint32_t compile_flags = 0);
 
 // arch_cxx.cu: replaces preprocessed C++ by C
-void gpu_run_cxx(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus);
+void gpu_run_cxx(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, uint32_t compile_flags);
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,

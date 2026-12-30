@@ -237,7 +237,7 @@
             w("_ZZ"); encoding(v->fn, false); wc('E'); source_name(v->name);
             uint32_t n = 0;
             for (uint32_t i = 0; i < v->fn->nstatics; i++) { if (v->fn->statics[i] == v) break; if (v->fn->statics[i]->name == v->name) n++; }
-            if (n) { wc('_'); if (n > 1) wu(n - 2); if (n > 1) { } if (n == 1) wc('0'); else wc('_'); }
+            if (n > 10) { w("__"); wu(n - 1); wc('_'); } else if (n) { wc('_'); wu(n - 1); }
             o = was;
             return v->link = intern(b.p, (uint32_t)b.n);
         }
@@ -247,9 +247,10 @@
         Buf* was = o;
         o = &b;
         nsubs = 0;
-        w("_ZN"); prefix_of(v->scope); source_name(v->name);
+        const bool in_std = is_std(v->scope) && !v->cls;
+        w(in_std ? "_Z" : "_ZN"); prefix_of(v->scope); source_name(v->name);
         if (v->scope->k == S_PARAMS && v->scope->tm && v->scope->tm->k == 3) template_names(v->scope->targs, v->scope->ntargs);
-        wc('E');
+        if (!in_std) wc('E');
         o = was;
         return v->link = intern(b.p, (uint32_t)b.n);
     }
@@ -483,6 +484,9 @@
         const bool own = v->defined || v->is_inline;
         Buf *was = o, *decls = temps_to;   // a function may be in the middle of its code
         List<Temp>* ends = pending;
+        const bool eh = eh_on;
+        const int32_t region = open_region;
+        eh_on = false; open_region = -1;
         if (!own) {
             o = &text_protos;
             w("extern ");
@@ -492,7 +496,7 @@
             if (t->k == TY_ARRAY && t->n < 0) { type(t->base); wc(' '); wn(link_name(v)); w("[]"); } else declare_c(t, link_name(v), nullptr, 0);
             w(";\n");
         } else define(v);
-        o = was; temps_to = decls; pending = ends;
+        o = was; temps_to = decls; pending = ends; eh_on = eh; open_region = region;
     }
     // The definition of a variable that exists all the time
     __device__ __noinline__ void define(Var* v) {
@@ -787,6 +791,7 @@
             Temp q{};
             q.id = id; q.t = e->t;
             push(*pending, q);
+            if (eh_on && open_region >= 0) { Node* n = part(N_TEMP); n->id2 = id; n->t = e->t; }
         }
         return id;
     }
@@ -836,10 +841,11 @@
     __device__ __noinline__ void put(Place* at, Expr* e) {
         Type* t = e->t;
         if (bad()) return;
+        if (e->k == E_THROW) { throw_c(e); return; }
         // An empty object may have the address of another one: nothing is written
         if (t->k == TY_CLASS && t->cls->empty && !(e->k == E_CTOR || e->k == E_COMMA || e->k == E_COND || (e->k == E_CALL && by_pointer(t)) || (e->k == E_AGG && !simple(e)))) {
             need_type(t, true);
-            wc('('); if (e->k == E_AGG || e->k == E_ZERO) wc('0'); else effect(e); wc(')');
+            wc('('); if (e->k == E_AGG || e->k == E_ZERO) wc('0'); else if (e->k == E_COPY) { lval(e->a); w(",0"); } else effect(e); wc(')');
             return;
         }
         switch (e->k) {
@@ -876,6 +882,9 @@
                 if (e->fn) { need_type(t, true); w("({"); type(e->fn->this_var->t); wc(' '); wn(link_name(e->fn->this_var)); w("=&"); place(at); wc(';'); }
                 wc('(');
                 bool any = false, rest = false;
+                List<Node*> ready{};
+                uint32_t last = 0;   // up to this one there are parts to clean up
+                if (eh_on && open_region >= 0 && !trivial_parts(e)) for (uint32_t i = 0; i < e->n; i++) if (e->list[i] && throws(e->list[i])) last = i;
                 if (t->k == TY_CLASS) {
                     Class* c = t->cls;
                     for (uint32_t i = 0; i < c->nfields; i++) rest = rest || !(i < e->n && e->list[i]);
@@ -886,11 +895,32 @@
                         Place q{};
                         q.k = PL_FIELD; q.up = at; q.f = c->fields[i];
                         put(&q, e->list[i]);
+                        if (i < last && cleans(c->fields[i]->t)) push(ready, part_done(&q, c->fields[i]->t));
                         any = true;
                     }
                 } else {
                     if ((uint64_t)t->n > e->n && !e->c && !uninit_ok(e)) { clear(at); any = true; }
-                    for (uint32_t i = 0; i < e->n; i++) { if (any) wc(','); Place q{}; q.k = PL_ITEM; q.up = at; q.i = i; put(&q, e->list[i]); any = true; }
+                    const bool more = e->c && (uint64_t)t->n > e->n && throws(e->c);
+                    Node* have = nullptr;
+                    for (uint32_t i = 0; i < e->n; i++) {
+                        if (any) wc(',');
+                        Place q{};
+                        q.k = PL_ITEM; q.up = at; q.i = i;
+                        put(&q, e->list[i]);
+                        if ((i < last || more) && cleans(t->base)) {
+                            if (!have) push(ready, have = part_done(&q, t->base));
+                            else { w(",_n"); wu(have->mark); w("+="); wu(objects_in(t->base)); }
+                        }
+                        any = true;
+                    }
+                    const bool many = more && cleans(t->base);
+                    if (many && !have) {
+                        have = parts_of(t);
+                        push(ready, have);
+                        if (any) wc(',');
+                        w("_t"); wu(have->id2); w("=("); type(ptr(have->t)); w(")&"); place(at);
+                        any = true;
+                    }
                     if (e->c && (uint64_t)t->n > e->n) {
                         if (any) wc(',');
                         const uint32_t id = ++next_id;
@@ -898,11 +928,13 @@
                         Place q{};
                         q.k = PL_LOOP; q.up = at; q.i = id;
                         put(&q, e->c);
+                        if (many) { w(";_n"); wu(have->mark); w("+="); wu(objects_in(t->base)); }
                         w(";}0;})");
                         any = true;
                     }
                 }
                 if (!any) wc('0');
+                for (uint32_t i = 0; i < ready.n; i++) parts_over(ready.p[i]);
                 wc(')');
                 if (e->fn) w(";0;})");
                 return;
@@ -913,6 +945,11 @@
         val(e);
     }
     __device__ static bool uninit_ok(Expr* e) { (void)e; return false; }
+    __device__ __noinline__ bool trivial_parts(Expr* e) {
+        if (e->t->k == TY_ARRAY) return trivial_dtor(e->t);
+        for (uint32_t i = 0; i < e->t->cls->nfields; i++) if (!trivial_dtor(e->t->cls->fields[i]->t)) return false;
+        return true;
+    }
 
     // ---- expressions
     __device__ __noinline__ void rest_of_args(Expr* e, bool any) {   // , a, b)
@@ -984,7 +1021,8 @@
                 if (is_void(e->t)) { w("((void)("); effect(e->a); w("))"); return; }
                 w("(("); type(e->t); wc(')'); val(e->a); wc(')');
                 return;
-            case E_COND: wc('('); val(e->a); wc('?'); if (is_void(e->t)) { effect(e->b); wc(':'); effect(e->c); } else { val(e->b); wc(':'); val(e->c); } wc(')'); return;
+            case E_COND: wc('('); val(e->a); wc('?'); if (is_void(e->t)) { effect(e->b); wc(':'); effect(e->c); } else { if (e->b->k == E_THROW) throw_as(e->b, e->t, false); else val(e->b); wc(':'); if (e->c->k == E_THROW) throw_as(e->c, e->t, false); else val(e->c); } wc(')'); return;
+            case E_THROW: throw_c(e); return;
             case E_COMMA: wc('('); effect(e->a); wc(','); if (is_void(e->t)) effect(e->b); else val(e->b); wc(')'); return;
             case E_ASSIGN: if (partial(e)) { w("(*"); addr(e); wc(')'); return; }
                 if (e->op != P_ASSIGN) stepped(e->a->t); wc('('); lval(e->a); w(op_text(e->op)); val(e->b); wc(')'); return;
@@ -1059,7 +1097,7 @@
             case E_TYPEID: typeid_c(e); return;
             case E_MEMBER: w("(&"); lval(e); wc(')'); return;
             case E_TEMP: { wc('('); const uint32_t id = to_temp(e->a); w("&_t"); wu(id); wc(')'); return; }
-            case E_COND: if (!e->vc) break; wc('('); val(e->a); wc('?'); addr(e->b); wc(':'); addr(e->c); wc(')'); return;
+            case E_COND: if (!e->vc) break; wc('('); val(e->a); wc('?'); if (e->b->k == E_THROW) throw_as(e->b, e->t, true); else addr(e->b); wc(':'); if (e->c->k == E_THROW) throw_as(e->c, e->t, true); else addr(e->c); wc(')'); return;
             case E_COMMA: if (!e->vc) break; wc('('); effect(e->a); wc(','); addr(e->b); wc(')'); return;
             case E_ASSIGN: case E_INCDEC: {
                 if (!e->vc) break;
@@ -1092,6 +1130,12 @@
     __device__ __noinline__ void statements_c(Expr* e) {
         w("({");
         const uint32_t base = live.n;
+        Node* const node_was = at_node;
+        const int32_t region = open_region;
+        const uint32_t parts_were = parts.n;
+        const uint32_t from_was = open_from;
+        if (region >= 0) at_node = with_parts(open_from);
+        last_region = -1;
         List<Temp>* const outer = pending;
         List<Temp> mine{};
         pending = &mine;
@@ -1100,19 +1144,24 @@
                 const uint32_t id = new_temp(e->t);
                 Place at{};
                 at.k = PL_TEMP; at.i = id;
+                const Open q = open(throws(s->e));
                 put(&at, s->e); wc(';');
                 finish_temps(mine);
+                close(q);
                 leave_scope(base);
+                mark(region);
                 w("_t"); wu(id); wc(';');
             } else stmt(s);
         }
-        if (is_void(e->t)) leave_scope(base);
+        if (is_void(e->t)) { leave_scope(base); mark(region); }
         live.n = base;
+        at_node = node_was; parts.n = parts_were; open_from = from_was; last_region = -1;
         pending = outer;
         w("})");
     }
     __device__ __noinline__ void builtin_c(Expr* e) {
         Name* n = e->name;
+        if (is_word_(n, "__builtin_alloca")) alloca_at = e->tok;
         if (is_word_(n, "__builtin_is_constant_evaluated")) { wc('0'); return; }
         wn(n); wc('(');
         if (is_word_(n, "__builtin_va_arg")) { lval(e->a); wc(','); need_type(e->t2, true); type(e->t2); wc(')'); return; }
@@ -1126,24 +1175,53 @@
         w("({");
         uint32_t count = 0;
         const uint64_t cookie = e->flag ? (align_of(e->t2) > 8 ? align_of(e->t2) : 8) : 0;
-        if (e->a) { count = new_temp(basic[TY_ULONG]); w("_t"); wu(count); wc('='); val(e->a); wc(';'); }
+        if (e->a) { count = new_temp(basic[TY_ULONG]); w("_t"); wu(count); wc('='); val(e->a); wc(';');
+            int64_t known;
+            const uint64_t most = (0x7ffffffffffffffful - cookie) / (uint64_t)(e->v ? e->v : 1);
+            if (!constant_try(e->a, known) || (uint64_t)known > most) { runtime("__cxa_throw_bad_array_new_length", "__attribute__((noreturn)) void ", "(void)"); w("if(_t"); wu(count); wc('>'); wu(most); w("ul)__cxa_throw_bad_array_new_length();"); }
+        }
         w("_t"); wu(id); w("=(void*)"); use(e->fn); wn(link_name(e->fn)); wc('(');
         wu((uint64_t)e->v);
         if (e->a) { w("*_t"); wu(count); if (cookie) { wc('+'); wu(cookie); } }
-        for (uint32_t i = 1; i < e->n; i++) { wc(','); argument(e->list[i]); }
+        const bool may = e->b && e->fn2 && eh_on && open_region >= 0 && throws(e->b);
+        const bool again = may && e->n > 1 && e->fn2->t->nargs == e->n;   // the matching `delete` gets the same arguments
+        if (again) e->ids = make<uint32_t>(e->n);
+        for (uint32_t i = 1; i < e->n; i++) {
+            wc(',');
+            if (!again) { argument(e->list[i]); continue; }
+            if (!is_scalar(e->list[i]->t) && !is_ref(e->list[i]->t)) { fail(e->tok, "gpucc does not know this kind of 'new' with a constructor that may throw"); return; }
+            e->ids[i] = new_temp(e->list[i]->t);
+            w("(_t"); wu(e->ids[i]); wc('='); argument(e->list[i]); wc(')');
+        }
         w(");");
-        if (cookie) { w("_t"); wu(id); w("=(void*)((char*)_t"); wu(id); wc('+'); wu(cookie); w(");((unsigned long*)_t"); wu(id); w(")[-1]=_t"); wu(count); wc(';'); }
+        const bool maybe = nothrow(e->fn) && !(e->n == 2 && e->fn->t->args[1] == ptr(basic[TY_VOID]));   // null if there is no memory
+        if (maybe) { w("if(_t"); wu(id); w("){"); }
+        if (cookie) { w("_t"); wu(id); w("=(void*)((char*)_t"); wu(id); wc('+'); wu(cookie); w(");((unsigned long*)_t"); wu(id); w(")[-1]=_t"); wu(count); if (e->t2->k == TY_ARRAY) { wc('*'); wu(objects_in(e->t2)); } wc(';'); }
         if (e->b) {
             Place q{}, item{};
             q.k = PL_PTR; q.i = id;
+            uint32_t f = 0;
+            if (may) {
+                f = flag();
+                Node* n = part(N_FREE);
+                n->mark = f; n->id2 = id; n->e = e; n->t = t_class(e->t2)->t;
+                w("_n"); wu(f); w("=1;");
+            }
+            Node* have = nullptr;
+            if (e->a && may && cleans(e->t2)) { have = parts_of(e->t2); w("_t"); wu(have->id2); w("=(void*)_t"); wu(id); wc(';'); }
             if (e->a) {
                 const uint32_t i = new_temp(e->t);
                 w("for(_t"); wu(i); w("=_t"); wu(id); w(";_t"); wu(i); w("!=_t"); wu(id); w("+_t"); wu(count); w(";_t"); wu(i); w("++)");
                 item.k = PL_PTR; item.i = i;
+                if (have) wc('{');
                 put(&item, e->b);
+                if (have) { w(";_n"); wu(have->mark); w("+="); wu(objects_in(e->t2)); w(";}"); }
             } else put(&q, e->b);
             wc(';');
+            if (have) { w("_n"); wu(have->mark); w("=0;"); }
+            if (may) { w("_n"); wu(f); w("=0;"); }
         }
+        if (maybe) wc('}');
         w("_t"); wu(id); w(";})");
     }
     // A pointer to a base or a derived class, or null
@@ -1161,12 +1239,16 @@
             return;
         }
         if (e->flag) {
-            Func* d = dtor_of(e->t2->cls);
+            Type* one = e->t2;
+            while (one->k == TY_ARRAY) one = one->base;
+            Func* d = dtor_of(one->cls);
             use(d);
             if (e->post) {
                 const uint64_t cookie = align_of(e->t2) > 8 ? align_of(e->t2) : 8;
-                w("for(unsigned long _n=((unsigned long*)_t"); wu(id); w(")[-1];_n--;)"); wn(link_name(d)); w("(_t"); wu(id); w("+_n);");
-                use(e->fn); wn(link_name(e->fn)); w("((char*)_t"); wu(id); wc('-'); wu(cookie); w(");");
+                w("for(unsigned long _n=((unsigned long*)_t"); wu(id); w(")[-1];_n--;)"); wn(link_name(d)); w("(("); type(ptr(one)); w(")_t"); wu(id); w("+_n);");
+                use(e->fn); wn(link_name(e->fn)); w("((char*)_t"); wu(id); wc('-'); wu(cookie);
+                if (e->fn->t->nargs > 1) { wc(','); wu(cookie); w("+((unsigned long*)_t"); wu(id); w(")[-1]*"); wu(size_of(one)); }
+                w(");");
                 w("}(void)0;})");
                 return;
             }
@@ -1176,12 +1258,29 @@
     }
 
     // ---- statements
-    List<Var*> live;            // variables with destructors, from the outside to the inside
-    struct Loop { uint32_t base; bool sw; };
+    // Variables with destructors, from the outside to the inside; without a variable: the end of a `catch`
+    struct Node;                // see gpu_cxx_throw.cuh
+    struct Live { Var* v; Node* up; bool may; };   // what is left without it; its end may throw
+    List<Live> live;
+    __device__ __noinline__ void alive(Var* v) {
+        Live l{};
+        l.v = v; l.up = at_node; l.may = eh_on && !nothrow_dtor(v->t);
+        push(live, l);
+        if (eh_on) { Node* n = node(N_VAR); n->v = v; enter(n); }
+    }
+    struct Loop { uint32_t base; bool sw; Node* in; };
     List<Loop> loops;
     Func*    writing;
     __device__ __noinline__ void leave_scope(uint32_t base) {   // the destructors, without forgetting the variables
-        for (uint32_t i = live.n; i > base; i--) destroy_c(live.p[i - 1]);
+        Node* const was = at_node;
+        for (uint32_t i = live.n; i > base; i--) leave(live.p[i - 1]);
+        at_node = was;
+    }
+    __device__ __noinline__ void leave(Live l) {
+        at_node = l.up;
+        const Open q = open(l.may);
+        if (l.v) destroy_c(l.v); else w("__cxa_end_catch();\n");
+        close(q);
     }
     __device__ __noinline__ void destroy_c(Var* v) {
         Type* e = v->t;
@@ -1194,6 +1293,16 @@
     }
     // e as a condition or another value; its temporary objects end with it
     __device__ __noinline__ void whole_value(Expr* e) {
+        if (!eh_on || !throws(e)) { whole_value_c(e); return; }
+        wc('(');
+        const Open q = open(true, 2);
+        whole_value_c(e);
+        close(q);
+        regions.p[q.region].drop = false;
+        last_region = -1;
+        wc(')');
+    }
+    __device__ __noinline__ void whole_value_c(Expr* e) {
         const uint64_t from = o->n;
         const uint32_t n = pending->n;
         val(e);
@@ -1210,19 +1319,34 @@
     __device__ __noinline__ void block_c(Stmt* s) {   // s: a block
         w("{\n");
         const uint32_t base = live.n;
-        bool open = true;
-        for (Stmt* q = s->a; q; q = q->next) { stmt(q); open = !(q->k == ST_RETURN || q->k == ST_BREAK || q->k == ST_CONTINUE || q->k == ST_GOTO); }
-        if (open) leave_scope(base);
-        live.n = base;
+        Node* const was = at_node;
+        bool goes_on = true;
+        for (Stmt* q = s->a; q; q = q->next) { stmt(q); goes_on = !(q->k == ST_RETURN || q->k == ST_BREAK || q->k == ST_CONTINUE || q->k == ST_GOTO); }
+        if (goes_on) leave_scope(base);
+        live.n = base; at_node = was;
         w("}\n");
     }
     __device__ __noinline__ void var_c(Var* v) {
         if (v->ext) var_c(v->ext);
         if (v->is_static) { static_local(v); return; }
         need_type(v->t, true);
+        const bool dtor = !is_ref(v->t) && !trivial_dtor(v->t);
+        const Open region = open(v->e && eh_on && throws(v->e));
         if (v == in_result) {
             if (v->e) { Place at{}; at.k = PL_RESULT; put(&at, v->e); w(";\n"); finish_temps(*pending); }
-            if (!trivial_dtor(v->t)) push(live, v);
+            close(region);
+            if (dtor) alive(v);
+            return;
+        }
+        if (eh_on && dtor) {   // the landing pads have to see it
+            Buf* was = o;
+            o = temps_to;
+            if (v->at.align) { w("__attribute__((aligned("); wu(v->at.align); w("))) "); }
+            declare_c(v->t, link_name(v), nullptr, 0); w(";\n");
+            o = was;
+            if (v->e) { Place at{}; at.k = PL_VAR; at.v = v; put(&at, v->e); w(";\n"); finish_temps(*pending); }
+            close(region);
+            alive(v);
             return;
         }
         if (v->at.align) { w("__attribute__((aligned("); wu(v->at.align); w("))) "); }
@@ -1233,7 +1357,8 @@
         else if (e && !by_pointer(v->t) && v->t->k == TY_CLASS && (e->k == E_COPY || e->k == E_CALL)) { wc('='); val(e); w(";\n"); finish_temps(*pending); }
         else if (e) { w(";\n"); Place at{}; at.k = PL_VAR; at.v = v; put(&at, e); w(";\n"); finish_temps(*pending); }
         else w(";\n");
-        if (!is_ref(v->t) && !trivial_dtor(v->t)) push(live, v);
+        close(region);
+        if (dtor) alive(v);
     }
     __device__ __noinline__ void static_local(Var* v) {
         Func* f = v->fn;
@@ -1256,19 +1381,30 @@
         w("if(!*(char*)&"); wn(link_name(v)); w("_guard&&__cxa_guard_acquire(&"); wn(link_name(v)); w("_guard)){");
         Place at{};
         at.k = PL_VAR; at.v = v;
-        if (v->e) { put(&at, v->e); w(";\n"); finish_temps(*pending); }
+        last_region = -1;
+        if (v->e) {
+            Node* const was = at_node;
+            const bool may = eh_on && throws(v->e);
+            if (may) { runtime("__cxa_guard_abort", "void ", "(long*)"); Node* n = node(N_GUARD); n->v = v; enter(n); }
+            const Open q = open(may);
+            put(&at, v->e); w(";\n"); finish_temps(*pending);
+            close(q);
+            at_node = was;
+        }
         if (!trivial_dtor(v->t)) register_dtor(v);
         w("__cxa_guard_release(&"); wn(link_name(v)); w("_guard);}\n");
+        last_region = -1;
     }
     bool uses_guard;
     __device__ __noinline__ void stmt(Stmt* s) {
         Deeper deeper(this);
         if (bad()) return;
         switch (s->k) {
-            case ST_EXPR: effect(s->e); w(";\n"); finish_temps(*pending); return;
+            case ST_EXPR: { const Open q = open(eh_on && throws(s->e)); effect(s->e); w(";\n"); finish_temps(*pending); close(q); if (s->e->k == E_THROW) last_region = -1; return; }
+            case ST_TRY: try_c(s); return;
             case ST_VAR: var_c(s->var); return;
             case ST_BLOCK: block_c(s); return;
-            case ST_IF: w("if("); whole_value(s->e); wc(')'); body_c(s->a); if (s->b) { w("else "); body_c(s->b); } return;
+            case ST_IF: w("if("); whole_value(s->e); wc(')'); body_c(s->a); if (s->b) { w("else "); body_c(s->b); } last_region = -1; return;
             case ST_WHILE: case ST_FOR: case ST_DO: {
                 Loop l{};
                 l.base = live.n;
@@ -1276,15 +1412,19 @@
                 if (s->k == ST_DO) { w("do "); body_c(s->a); w("while("); whole_value(s->e); w(");\n"); }
                 else {
                     if (s->k == ST_WHILE) { w("while("); whole_value(s->e); wc(')'); }
-                    else { w("for(;"); if (s->e) whole_value(s->e); wc(';'); if (s->e2) { const uint32_t n = pending->n; const uint64_t from = o->n; effect(s->e2); if (pending->n != n) { const uint64_t len = o->n - from; char* c = make<char>(len + 1); memcpy(c, o->p + from, len); o->n = from; w("({"); ws(c, (uint32_t)len); wc(';'); finish_temps(*pending, n); w("0;})"); } } wc(')'); }
+                    else { w("for(;"); if (s->e) whole_value(s->e); wc(';'); if (s->e2) { const uint32_t n = pending->n; const uint64_t from = o->n; const Open q = open(eh_on && throws(s->e2), 2); effect(s->e2); if (pending->n != n) { const uint64_t len = o->n - from; char* c = make<char>(len + 1); memcpy(c, o->p + from, len); o->n = from; w("({"); ws(c, (uint32_t)len); wc(';'); finish_temps(*pending, n); w("0;})"); } close(q); if (q.region >= 0) { regions.p[q.region].drop = false; last_region = -1; } } wc(')'); }
                     body_c(s->a);
                 }
                 loops.n--;
+                last_region = -1;
                 return;
             }
-            case ST_SWITCH: { Loop l{}; l.base = live.n; l.sw = true; push(loops, l); w("switch("); whole_value(s->e); wc(')'); body_c(s->a); loops.n--; return; }
-            case ST_CASE: w("case "); int_c(s->lo, s->e->t); if (s->hi != s->lo) { w(" ... "); int_c(s->hi, s->e->t); } w(":;\n"); return;
-            case ST_DEFAULT: w("default:;\n"); return;
+            case ST_SWITCH: { Loop l{}; l.base = live.n; l.sw = true; l.in = in_try(); push(loops, l); w("switch("); whole_value(s->e); wc(')'); body_c(s->a); loops.n--; last_region = -1; return; }
+            case ST_CASE: case ST_DEFAULT:
+                if (loops.n && loops.p[loops.n - 1].sw && loops.p[loops.n - 1].in != in_try()) { fail(s->tok, "this jumps into a 'try' block"); return; }
+                last_region = -1;
+                if (s->k == ST_DEFAULT) { w("default:;\n"); return; }
+                w("case "); int_c(s->lo, s->e->t); if (s->hi != s->lo) { w(" ... "); int_c(s->hi, s->e->t); } w(":;\n"); return;
             case ST_BREAK: if (!loops.n) { fail(s->tok, "'break' outside of a loop or switch"); return; } leave_scope(loops.p[loops.n - 1].base); w("break;\n"); return;
             case ST_CONTINUE: {
                 uint32_t i = loops.n;
@@ -1294,14 +1434,14 @@
                 w("continue;\n");
                 return;
             }
-            case ST_RETURN: return_c(s); return;
-            case ST_GOTO: if (live.n) { fail(s->tok, "gpucc does not know goto beside objects with destructors"); return; } w("goto "); wn(s->name); w("_l;\n"); return;
-            case ST_LABEL: if (live.n) { fail(s->tok, "gpucc does not know goto beside objects with destructors"); return; } wn(s->name); w("_l:;\n"); return;
+            case ST_RETURN: return_c(s); last_region = -1; return;
+            case ST_GOTO: if (live.n) { fail(s->tok, "gpucc does not know goto beside objects with destructors"); return; } push(jumps, Jump{s->name, in_try(), s->tok, false}); w("goto "); wn(s->name); w("_l;\n"); return;
+            case ST_LABEL: if (live.n) { fail(s->tok, "gpucc does not know goto beside objects with destructors"); return; } push(jumps, Jump{s->name, in_try(), s->tok, true}); last_region = -1; wn(s->name); w("_l:;\n"); return;
             case ST_ASM: asm_c(s); return;
             default: return;
         }
     }
-    __device__ __noinline__ void body_c(Stmt* s) { if (s->k == ST_BLOCK) block_c(s); else { w("{\n"); stmt(s); w("}\n"); } }
+    __device__ __noinline__ void body_c(Stmt* s) { last_region = -1; if (s->k == ST_BLOCK) block_c(s); else { w("{\n"); stmt(s); w("}\n"); } }
     // A local variable that all return statements return is made in the place of the result, without a copy.
     Var* in_result;
     __device__ static Var* returned_variable(Expr* e) {
@@ -1321,15 +1461,20 @@
         return true;
     }
     __device__ __noinline__ void return_c(Stmt* s) {
+        if (in_ctor_handler) { fail(s->tok, "a handler around a constructor cannot return"); return; }
         Type* t = writing->t->base;
         if (in_result) {
             if (returned_variable(s->e) != in_result) { fail(s->tok, "gpucc does not know this return inside an expression"); return; }
-            for (uint32_t i = live.n; i > 0; i--) if (live.p[i - 1] != in_result) destroy_c(live.p[i - 1]);
+            Node* const was = at_node;
+            for (uint32_t i = live.n; i > 0; i--) if (live.p[i - 1].v != in_result) leave(live.p[i - 1]);
+            at_node = was;
             w("return _r;\n");
             return;
         }
+        const Open region = open(eh_on && s->e && throws(s->e));
         if (!s->e || is_void(t)) {
             if (s->e) { effect(s->e); w(";\n"); finish_temps(*pending); }
+            close(region);
             leave_scope(0);
             w("return;\n");
             return;
@@ -1339,6 +1484,7 @@
             at.k = PL_RESULT;
             put(&at, s->e); w(";\n");
             finish_temps(*pending);
+            close(region);
             leave_scope(0);
             w("return _r;\n");
             return;
@@ -1352,6 +1498,7 @@
             memcpy(o->p + from, "return ", 7);
             o->n += 7;
             w(";\n");
+            close(region);
             return;
         }
         const uint64_t len = o->n - from;
@@ -1361,6 +1508,7 @@
         const uint32_t id = new_temp(t);
         w("_t"); wu(id); wc('='); ws(c, (uint32_t)len); w(";\n");
         finish_temps(*pending);
+        close(region);
         leave_scope(0);
         w("return _t"); wu(id); w(";\n");
     }
@@ -1451,6 +1599,15 @@
         Expr* a[3] = { address(to), address(from), int_ex((int64_t)size_of(t), basic[TY_ULONG], tok) };
         return call_expr(f, a, 3, tok);
     }
+    __device__ __noinline__ void destroy_member(Func* f, Field* m) {
+        Type* e = m->t;
+        uint64_t n = 1;
+        while (e->k == TY_ARRAY) { n *= (uint64_t)e->n; e = e->base; }
+        Func* d = dtor_of(e->cls);
+        use(d);
+        if (m->t->k == TY_ARRAY) { w("for(unsigned long _n="); wu(n); w(";_n--;)"); }
+        wn(link_name(d)); w("(("); type(ptr(e)); w(")&"); sub_begin(m); w("(*"); wn(link_name(this_var(f))); wc(')'); sub_end(m); w(m->t->k == TY_ARRAY ? "+_n);\n" : ");\n");
+    }
     __device__ __noinline__ void write_function(Func* f) {
         if (f->emitted || bad()) return;
         f->emitted = true;
@@ -1458,9 +1615,12 @@
         Buf body{}, decls{};
         List<Temp> temps{};
         temps_to = &decls; pending = &temps;
-        live.n = 0; loops.n = 0;
+        live.n = 0; loops.n = 0; jumps.n = 0; in_ctor_handler = false;
+        eh_on = !no_exceptions; eh_quiet = nothrow(f); uses_alloca_try = false; alloca_at = 0;
+        at_node = nodes = nullptr; open_region = last_region = -1;
+        regions.n = 0; parts.n = 0; actions.n = 0; caught.n = 0;
         in_result = nullptr;
-        if (f->code && by_pointer(f->t->base) && find_result(f->code, in_result)) { if (in_result) in_result->link = intern("(*_r)"); }
+        if (f->code && by_pointer(f->t->base) && find_result(f->whole ? f->whole : f->code, in_result)) { if (in_result) in_result->link = intern("(*_r)"); }
         else in_result = nullptr;
         o = &body;
         if (f->synth == SY_INVOKER) {
@@ -1473,49 +1633,68 @@
             for (uint32_t i = 0; i < f->nparams; i++) if (!no_argument(f->t->args[i])) { w(",_a"); wu(i); }
             w(");\n");
         } else {
+            Node* whole = nullptr;
+            if (f->whole) begin_try(whole = node(N_TRY), f->whole);
+            Node* const outside_all = at_node;
             if (f->kind == F_CTOR) {
                 Var self{};
                 self.fn = f;
                 Place at{};
                 at.k = PL_THIS; at.v = &self;
                 bool tables = !f->ret_expr && f->cls->dynamic;
-                if (f->ret_expr) { put(&at, f->ret_expr); w(";\n"); finish_temps(temps); }
+                if (f->ret_expr) {
+                    const Open r = open(eh_on && throws(f->ret_expr));
+                    put(&at, f->ret_expr); w(";\n"); finish_temps(temps);
+                    close(r);
+                    if (eh_on && !trivial_dtor(f->cls->t)) enter(node(N_SELF));
+                }
                 else for (uint32_t i = 0; i < f->nctor_inits; i++) if (f->ctor_inits[i]) {
                     if (tables && !f->cls->fields[i]->is_base) { set_tables(f); tables = false; }
                     Place q{};
                     q.k = PL_FIELD; q.up = &at; q.f = f->cls->fields[i];
+                    const Open r = open(eh_on && throws(f->ctor_inits[i]));
                     put(&q, f->ctor_inits[i]); w(";\n");
                     finish_temps(temps);
+                    close(r);
+                    if (eh_on && !f->cls->is_union && !is_ref(q.f->t) && !trivial_dtor(q.f->t)) { Node* n = node(N_MEMBER); n->f = q.f; enter(n); }
                 }
                 if (tables) set_tables(f);
             }
-            if (f->kind == F_DTOR) set_tables(f);
+            if (f->kind == F_DTOR) {
+                set_tables(f);
+                if (eh_on && (!eh_quiet || whole)) for (uint32_t i = 0; i < f->cls->nfields && !f->cls->is_union; i++) { Field* m = f->cls->fields[i]; if (!is_ref(m->t) && !trivial_dtor(m->t)) { Node* n = node(N_MEMBER); n->f = m; enter(n); } }
+            }
             if (f->code) block_c(f->code);
             if (f->kind == F_DTOR) {
                 Class* c = f->cls;
                 for (uint32_t i = c->is_union ? 0 : c->nfields; i > 0; i--) {
                     Field* m = c->fields[i - 1];
                     if (is_ref(m->t) || trivial_dtor(m->t)) continue;
-                    Type* e = m->t;
-                    uint64_t n = 1;
-                    while (e->k == TY_ARRAY) { n *= (uint64_t)e->n; e = e->base; }
-                    Func* d = dtor_of(e->cls);
-                    use(d);
-                    if (m->t->k == TY_ARRAY) { w("for(unsigned long _n="); wu(n); w(";_n--;)"); }
-                    wn(link_name(d)); w("(("); type(ptr(e)); w(")&"); sub_begin(m); w("(*"); wn(link_name(this_var(f))); wc(')'); sub_end(m); w(m->t->k == TY_ARRAY ? "+_n);\n" : ");\n");
+                    if (at_node && at_node->k == N_MEMBER) at_node = at_node->up;
+                    const Open r = open(eh_on && !nothrow_dtor(m->t));
+                    destroy_member(f, m);
+                    close(r);
                 }
             }
+            at_node = outside_all;
+            if (whole) end_try(whole, f->kind == F_CTOR || f->kind == F_DTOR);
             if (is_word_(f->name, "main") && f->scope == global && !f->cls) w("return 0;\n");
         }
+        if (bad()) return;
+        check_jumps();
+        const bool pads = landing_pads(f), table = pads || (eh_quiet && regions.n != 0);
+        eh_on = false; open_region = -1;
         if (bad()) return;
         o = &text_code;
         signature(f, true);
         w("{\n");
         for (uint32_t i = 0; i < f->nparams; i++) if (f->params[i].var && no_argument(f->t->args[i])) { declare_c(f->t->args[i]->unq, link_name(f->params[i].var), nullptr, 0); w(";\n"); }
         ws(decls.p, (uint32_t)decls.n);
+        if (pads || uses_alloca_try) w("void*_ep;long _es;");
         if (decls.n) wc('\n');
-        ws(body.p, (uint32_t)body.n);
+        marked(body, table, pads);
         w("}\n");
+        if (table) table_c(f, pads);
         if (f->at.constructor) { w("static void(*const _init"); wu(++next_id); w(")(void) __attribute__((section(\".init_array\"),used))="); wn(link_name(f)); w(";\n"); }
         // a constructor or destructor that a class of another file derives from
         for_others(f);

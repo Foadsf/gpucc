@@ -76,3 +76,27 @@ const std::type_info& type_of(int which) { static const Square s(1); const Shape
 bool is_square(Shape* s) { return typeid(*s) == typeid(Square); }
 Inline* cross(Shape* s) { return dynamic_cast<Inline*>(s); }
 }
+
+namespace thrown {
+Base::~Base() { }
+int Base::id() const { return n; }
+Side::~Side() { }
+int Side::side() const { return 3; }
+int Both::id() const { return n * 2 + inside.id; }
+int thrower(int what) {
+    Noisy n(1);
+    switch (what) {
+        case 0: throw 7;
+        case 1: throw 2.5;
+        case 2: throw Base(3);
+        case 3: throw Both(4);
+        case 4: { static const struct Kept : Side, Base { Kept() : Base(8) { } int id() const override { return 24; } } kept; throw static_cast<const Base*>(&kept); }
+        case 5: { Plain p{}; p.c[39] = 9; throw p; }
+        case 6: throw "text";
+        case 7: throw Kind::b;
+        case 8: throw static_cast<int (*)(int)>(thrower);
+        case 9: throw nullptr;
+    }
+    return 100 + what;
+}
+}

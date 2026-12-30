@@ -50,7 +50,8 @@ enum RelocTargetKind : uint8_t {
     REL_SYM    = 0, // sym_id is TU symbol index
     REL_RODATA = 1, // sym_id is byte offset inside TU's .rodata
     REL_DATA   = 2, // sym_id is byte offset inside TU's .data
-    REL_BSS    = 3  // sym_id is byte offset inside TU's .bss
+    REL_BSS    = 3, // sym_id is byte offset inside TU's .bss
+    REL_MARK   = 4  // no symbol
 };
 
 struct RelocRec {
@@ -96,6 +97,7 @@ struct X64Asm {
         emit32((uint32_t)(v & 0xFFFFFFFFULL));
         emit32((uint32_t)(v >> 32));
     }
+    __device__ __forceinline__ uint32_t read32(uint32_t at) const { uint32_t v = 0; if (at + 4 <= cap) memcpy(&v, buf + at, 4); return v; }
     __device__ __forceinline__ void patch32(uint32_t at, uint32_t v) {
         if (at + 4 <= cap) {
             buf[at]     = (uint8_t)(v & 0xFF);
@@ -388,6 +390,9 @@ struct X64Asm {
         int32_t rel = (int32_t)target_pos - (int32_t)(disp_at + 4);
         patch32(disp_at, (uint32_t)rel);
     }
+    // For exceptions, see host_eh.hpp: a place in the code with a number, and rsp back to the end of the frame
+    __device__ __forceinline__ void eh_mark(uint32_t n) { add_reloc(pos, 0, (int32_t)n, R_X86_64_NONE, REL_MARK); }
+    __device__ __forceinline__ uint32_t eh_land() { emit8(0x48); emit8(0x8D); emit8(0xA5); emit32(0); return pos - 4; }   // lea rsp, [rbp + patched]
     __device__ __forceinline__ void call_sym(uint32_t sym_id) {
         emit8(0xE8);
         add_reloc(pos, sym_id, -4, R_X86_64_PLT32, REL_SYM);

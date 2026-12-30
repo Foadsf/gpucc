@@ -1381,7 +1381,7 @@
     }
     __device__ __noinline__ Expr* assignment() {
         Deeper d(this);
-        if (kind() == K_THROW) return wrong(p, "gpucc does not know exceptions");
+        if (kind() == K_THROW) return throw_expr();
         Expr* a = conditional();
         const uint8_t k = kind();
         if (k < P_ASSIGN || k > P_SHREQ) {
@@ -1487,7 +1487,7 @@
                 Expr* e = expression();
                 unevaluated--;
                 expect(P_RPAR, "expected ')'");
-                return int_ex(e->k == E_CALL ? e->fn && e->fn->no_throw : e->k == E_DEREF && e->a->k == E_CALL ? e->a->fn && e->a->fn->no_throw : 1, basic[TY_BOOL], tok);
+                return bad() ? error(tok) : int_ex(!throws(e), basic[TY_BOOL], tok);
             }
             case P_LPAR: {
                 p++;
@@ -1667,7 +1667,7 @@
     __device__ __noinline__ Func* synth_function(Class* c, uint8_t what, Name* n, uint8_t kd, Type* t, Param* ps, uint32_t np) {
         Func* f = make<Func>();
         f->name = n; f->t = t; f->cls = c; f->scope = f->def_scope = c->scope; f->kind = kd; f->synth = what; f->is_method = true; f->is_inline = true; f->tok = c->tok;
-        f->params = ps; f->nparams = np; f->no_throw = true;
+        f->params = ps; f->nparams = np;
         push_function(f);
         return f;
     }
@@ -2058,8 +2058,24 @@
         if (bad()) return error(tok);
         e->list = arguments(e->fn, place.p, place.n, tok, e->n);
         e->t2 = t; e->flag = cookie; e->v = (int64_t)size_of(t);
+        // what frees the memory if a constructor throws: the `delete` with the same other arguments
+        if (init && t_class(t) && !bad()) {
+            const uint8_t op = count ? K_VOID : K_DELETE;
+            if (place.n == 1 || is_nothrow(e->fn)) { Expr* q[2] = { ex(E_NULL, ptr(basic[TY_VOID]), 0, tok), int_ex(0, basic[TY_ULONG], tok) }; e->fn2 = deallocator(t_class(t) && !global_only ? t_class(t) : nullptr, op, q, count && !cookie ? 1 : 2, tok); }
+            else {
+                Decl* d = e->fn->cls ? find_in_class(e->fn->cls, op_name(op)) : find(global, op_name(op));
+                for (; d && !e->fn2; d = d->next) {
+                    if (d->k != D_FUNC || d->fn->t->nargs != e->fn->t->nargs) continue;
+                    bool same = true;
+                    for (uint32_t i = 1; i < d->fn->t->nargs; i++) same = same && d->fn->t->args[i] == e->fn->t->args[i];
+                    if (same && !(d->fn->is_inline && d->fn->t->nargs == 2 && d->fn->t->args[1] == ptr(basic[TY_VOID]))) e->fn2 = d->fn;
+                }
+            }
+        }
         return e;
     }
+    __device__ static Class* t_class(Type* t) { while (t->k == TY_ARRAY) t = t->base; return t->k == TY_CLASS ? t->cls : nullptr; }
+    __device__ bool is_nothrow(Func* f) { return f->t->nargs == 2 && f->t->args[1]->k == TY_LREF && f->t->args[1]->base->k == TY_CLASS && is_word_(f->t->args[1]->base->cls->name, "nothrow_t"); }
     __device__ __noinline__ Func* deallocator(Class* c, uint8_t op, Expr** args, uint32_t n, uint32_t tok) {
         Decl* d = c ? find_in_class(c, op_name(op)) : nullptr;
         if (d && d->k == D_FUNC) return allocator(op, args, d->fn->t->nargs == 2 ? 2 : 1, tok, c->t);
@@ -2075,10 +2091,11 @@
         if (a->t->k != TY_PTR) return wrong(tok, "this is not a pointer");
         Expr* e = ex(E_DELETE, basic[TY_VOID], 0, tok, a);
         Expr* q[2] = { ex(E_NULL, ptr(basic[TY_VOID]), 0, tok), int_ex(0, basic[TY_ULONG], tok) };
-        if (a->t->base->k == TY_CLASS) complete(a->t->base->cls);
-        e->fn = deallocator(a->t->base->k == TY_CLASS && !global_only ? a->t->base->cls : nullptr, many ? K_VOID : K_DELETE, q, 1, tok);
-        e->t2 = a->t->base; e->post = many;
-        if (a->t->base->k == TY_CLASS) { complete(a->t->base->cls); if (!trivial_dtor(a->t->base)) { Func* f = dtor_of(a->t->base->cls); e->flag = true; (void)f; } }
+        if (t_class(a->t->base)) complete(t_class(a->t->base));
+        const bool dtor = !trivial_dtor(a->t->base);
+        const bool sized = many ? dtor : !is_void(a->t->base) && (a->t->base->k != TY_CLASS || a->t->base->cls->complete);
+        e->fn = deallocator(a->t->base->k == TY_CLASS && !global_only ? a->t->base->cls : nullptr, many ? K_VOID : K_DELETE, q, sized ? 2 : 1, tok);
+        e->t2 = a->t->base; e->post = many; e->flag = dtor;
         return e;
     }
 

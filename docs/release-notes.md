@@ -4,9 +4,16 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 **New since 0.2.0**
 
 * C++, first stage: the part of C++17 that gpucc's own kernels use. Objects link with those of g++ and clang++. No
-  exceptions or standard containers yet.
+  standard containers yet.
 * C++: virtual functions, `dynamic_cast` and `typeid`, with the tables and thunks of the Itanium ABI. Classes can be
   shared with g++ and clang++ in both directions. Virtual base classes are refused.
+* C++: exceptions, which can cross code of g++, clang++ and gpucc in both directions, `std::nothrow`, `<stdexcept>` and
+  `std::exception_ptr`. `-fexceptions` makes C functions that exceptions can pass.
+* Fixed: a `switch` on a constant lost what follows a case that ends with `if (x) break;`, and refused labels and
+  declarations in its body. `case -1` in a `switch` on an `unsigned` never matched.
+* Fixed: an assignment in the branch of a constant condition that is not taken, as in `1 ? a : (b = 5)`, counted for the
+  value of `b`.
+* Fixed: functions with more than 128 addresses of variables could stop the compiler with an internal error.
 * Fixed: static initial values such as `&a[3] - a` or `(size_t)&((struct s *)0)->m / 4` were wrong.
 * Fixed: assigning a class whose base has tail padding could run a destructor once too often.
 * gpucc compiles all of its own kernels: `make -f portable/Makefile self`.

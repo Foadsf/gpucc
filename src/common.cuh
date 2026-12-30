@@ -69,6 +69,7 @@ enum CompileFlags : uint32_t {
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
     CF_OPENCL        = 1u << 3, // OpenCL C: vectors and address spaces
     CF_CXX           = 1u << 4, // C++, translated to C before the lexer
+    CF_NO_EXCEPTIONS = 1u << 5, // -fno-exceptions
 };
 
 // ============================================================

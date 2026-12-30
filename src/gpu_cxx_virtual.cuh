@@ -23,6 +23,7 @@
             Func* g = c->dynamic ? overridden(c, f) : nullptr;
             if (g) {
                 if (g->is_final) { fail(f->tok, "this function overrides one that is final:", f->name); return; }
+                if (f->kind != F_DTOR && !f->is_deleted && !f->nothrow_at && !g->nothrow_at && nothrow(g) && !nothrow(f)) { fail(f->tok, "this function overrides one that is noexcept:", f->name); return; }
                 f->is_virtual = true;
             } else if (f->is_override || (f->is_final && !f->is_virtual)) { fail(f->tok, "this function overrides nothing:", f->name); return; }
             if (f->is_pure && !f->is_virtual) { fail(f->tok, "only a virtual function can be pure:", f->name); return; }

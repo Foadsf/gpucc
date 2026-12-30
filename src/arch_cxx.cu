@@ -16,13 +16,14 @@ struct CxxFile {
     uint64_t    cap;
     uint32_t    len;
     uint32_t    done;      // translated, or refused with a message
+    uint32_t    no_exceptions;
 };
 
 __global__ void k_cxx_files(const CxxFile* __restrict__ d_files, cxx::Compiler* __restrict__ d_compilers, cxx::Result* __restrict__ d_results, uint32_t n)
 {
     const uint32_t i = blockIdx.x;
     if (i >= n || d_files[i].done) return;
-    d_compilers[i].run(d_files[i].text, d_files[i].len, d_files[i].memory, d_files[i].cap, &d_results[i]);
+    d_compilers[i].run(d_files[i].text, d_files[i].len, d_files[i].memory, d_files[i].cap, d_files[i].no_exceptions != 0, &d_results[i]);
 }
 
 #if GPUCC_PART != 1
@@ -37,7 +38,7 @@ static std::string cxx_where(const std::string& file, const std::string& text, s
     return number ? file + ":" + std::to_string(number) : file;
 }
 
-void gpu_run_cxx(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus)
+void gpu_run_cxx(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, uint32_t compile_flags)
 {
     std::vector<TuDesc> tus(num_tus);
     std::string all(ts.src_size, '\0');
@@ -67,7 +68,7 @@ void gpu_run_cxx(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus)
     std::vector<CxxFile> files(num_tus);
     std::vector<cxx::Result> results(num_tus);
     for (uint32_t t = 0; t < num_tus; t++)
-        files[t] = {d_text + off[t], nullptr, std::max<uint64_t>(96ull << 20, (uint64_t)text[t].size() * 128), (uint32_t)text[t].size(), 0};
+        files[t] = {d_text + off[t], nullptr, std::max<uint64_t>(96ull << 20, (uint64_t)text[t].size() * 128), (uint32_t)text[t].size(), 0, (compile_flags & CF_NO_EXCEPTIONS) != 0};
     // The memory that a file needs is not known before: files that ran out of it are done again with more.
     for (uint32_t left = num_tus; left;) {
         std::vector<uint32_t> now;

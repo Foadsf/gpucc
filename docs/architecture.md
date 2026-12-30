@@ -96,5 +96,6 @@ src/
 ├── arch_abc.cu             # Experimental Architectures A, B, and C backends
 ├── host_mini_x86_asm.hpp   # In-process AT&T x86-64 assembler for inline-asm slices
 ├── host_asm_emit.hpp       # Mini-GAS formatter & fallback driver
+├── host_eh.hpp             # Tables for exceptions (.eh_frame, .gcc_except_table)
 └── host_elf_merge.hpp      # In-memory ELF64 relocatable object merger
 ```

@@ -327,6 +327,8 @@ struct FuncCompilerT {
     uint32_t     fn_local_base;  // local base of current function / inlined helper (for return cleanups)
     int32_t      branch_depth;
     bool         stmt_terminated;
+    uint32_t     eh_land_at;    // the last landing pad
+    static constexpr uint64_t EH_MARK = decl_fnv1a_cstr("__gpucc_eh_mark"), EH_LAND = decl_fnv1a_cstr("__gpucc_eh_land");
     bool         has_any_const_local; // O(1) guard for invalidate_mutated_locals!
     bool         has_any_cleanup;     // O(1) guard for has_cleanup_in!
     uint32_t     num_const_locals;    // tracked known_kind==1 locals in sc->const_local_list
@@ -2369,6 +2371,7 @@ struct FuncCompilerT {
                 }
                 for (uint32_t p = bs_raw; do_inline && p < hs.body_end; p++) {
                     if (__ldg(hts->d_kind + p) == TK_PARALLEL) do_inline = false;  // the region needs the frame of its function
+                    else if (__ldg(hts->d_kind + p) == TK_IDENT && __ldg(hts->d_val + p) == EH_MARK) do_inline = false;   // so do the tables for exceptions
                 }
                 for (uint32_t i = 0; do_inline && i < nparams && hft.members_start + i < env->max_params; i++)
                     if (tu_has_unsized(*env, env->params[hft.members_start + i].type_id)) do_inline = false;
@@ -3221,7 +3224,8 @@ struct FuncCompilerT {
                 bool is_ctrl = (cur.kind() == TK_IF || cur.kind() == TK_WHILE || cur.kind() == TK_FOR ||
                                 cur.kind() == TK_DO || cur.kind() == TK_SWITCH || cur.kind() == TK_RETURN ||
                                 cur.kind() == TK_GOTO || cur.kind() == TK_BREAK || cur.kind() == TK_CONTINUE ||
-                                cur.kind() == TK_LBRACE || cur.kind() == TK_ASM || cur.kind() == TK_STATIC_ASSERT);
+                                cur.kind() == TK_LBRACE || cur.kind() == TK_ASM || cur.kind() == TK_STATIC_ASSERT ||
+                                (cur.kind() == TK_IDENT && cur.tok_val() == EH_MARK));
                 if (is_ctrl) gen_stmt(depth + 1);
                 else { last = gen_expr(depth + 1); need_semi(); }
             }
@@ -5621,7 +5625,9 @@ struct FuncCompilerT {
         const auto err = err_code;
         const auto rets = num_rets; const auto gotos = num_gotos; const auto labels = num_labels;
         cur.pos = s0;
+        branch_depth++;   // an assignment in it says nothing about the variable: it does not take place
         ExprVal v = first ? gen_expr(depth + 1) : gen_cond(depth + 1);
+        branch_depth--;
         const bool ok = err_code == err && (!first || cur.pos == e0);
         a.pos = pos; a.num_relocs = rel; a.overflow = ovf;
         num_rets = rets; num_gotos = gotos; num_labels = labels;
@@ -7767,6 +7773,33 @@ struct FuncCompilerT {
         return true;
     }
 
+    // If the body of a switch, which begins at `lbrace`, starts with a case, has all its cases at the top and no label.
+    // Then nothing but the chosen case and what follows it can run.
+    __device__ __noinline__ bool only_plain_cases(uint32_t lbrace) const {
+        const uint32_t m = cur.ts->d_match[lbrace], end = (m != UINT32_MAX && m < cur.end) ? m : cur.end;
+        if (lbrace + 1 < end && cur.kinds[lbrace + 1] != TK_CASE && cur.kinds[lbrace + 1] != TK_DEFAULT) return false;
+        for (uint32_t p = lbrace + 1; p < end; p++) {
+            const uint8_t k = cur.kinds[p];
+            if (k != TK_CASE && k != TK_DEFAULT) continue;
+            const uint8_t before = cur.kinds[p - 1];
+            if (before != TK_LBRACE && before != TK_SEMI && before != TK_RBRACE && before != TK_COLON) return false;
+        }
+        int nested = 0;
+        for (uint32_t p = lbrace + 1; p < end; p++) {
+            const uint8_t k = cur.kinds[p];
+            if (k == TK_SWITCH) {   // its cases are its own
+                uint32_t q = p + 1;
+                if (q < end && cur.kinds[q] == TK_LPAREN && cur.ts->d_match[q] < end) q = cur.ts->d_match[q] + 1;
+                if (q < end && cur.kinds[q] == TK_LBRACE && cur.ts->d_match[q] < end) { p = cur.ts->d_match[q]; continue; }
+                return false;
+            }
+            if (k == TK_LBRACE) nested++;
+            else if (k == TK_RBRACE) nested--;
+            else if (nested && (k == TK_CASE || k == TK_DEFAULT)) return false;
+        }
+        return !range_has_label(lbrace + 1, end);
+    }
+
     // Outlined `switch (expr) stmt` handler (keeps gen_stmt compact in L1I!)
     __device__ __noinline__ void gen_stmt_switch(int depth) {
         cur.pos++;
@@ -7776,7 +7809,8 @@ struct FuncCompilerT {
             cur.skip_balanced(TK_LPAREN, TK_RPAREN);
             uint32_t cond_e = (cur.pos > cond_s) ? (cur.pos - 1) : cond_s;
             int64_t sw_val = 0;
-            if (cur.kind() == TK_LBRACE && if_cond_maybe_const(cond_s, cond_e) && is_range_pure_const(cond_s, cond_e, sw_val)) {
+            if (cur.kind() == TK_LBRACE && if_cond_maybe_const(cond_s, cond_e) && is_range_pure_const(cond_s, cond_e, sw_val) &&
+                sw_val >= 0 && sw_val <= 0x7fffffff /* the same in each type */ && only_plain_cases(cur.pos)) {
                 uint32_t body_lbrace = cur.pos;
                 uint32_t body_rbrace = (cur.ts->d_match[body_lbrace] != UINT32_MAX && cur.ts->d_match[body_lbrace] < cur.end)
                                        ? cur.ts->d_match[body_lbrace] : cur.end;
@@ -7817,7 +7851,6 @@ struct FuncCompilerT {
                     while (cur.pos < cur.end && !broke) {
                         uint8_t nk = cur.kind();
                         if (nk == TK_CASE || nk == TK_DEFAULT) {
-                            if (num_breaks > b_start) { broke = true; break; }
                             if (nk == TK_CASE) {
                                 cur.pos++; parse_const_expr(cur, *env, 0);
                                 if (cur.match(TK_ELLIPSIS)) parse_const_expr(cur, *env, 0);
@@ -7827,13 +7860,10 @@ struct FuncCompilerT {
                         }
                         if (nk == TK_BREAK) { cur.pos++; cur.match(TK_SEMI); broke = true; break; }
                         uint32_t bf = cur.pos;
-                        uint32_t r_before = num_rets;
+                        stmt_terminated = false;
                         if (is_local_or_global_type_start()) gen_local_decl(depth + 1);
                         else gen_stmt(depth + 1);
-                        if (num_breaks > b_start || num_rets > r_before) {
-                            uint8_t after_k = cur.kind();
-                            if (after_k == TK_CASE || after_k == TK_DEFAULT || after_k == TK_RBRACE) { broke = true; break; }
-                        }
+                        if (stmt_terminated) { broke = true; break; }   // not after `if (x) break;`: the next case may follow
                         if (cur.pos == bf) cur.pos++;
                     }
                     pop_scope();
@@ -8305,7 +8335,10 @@ struct FuncCompilerT {
                     if (switch_depth > 0) {
                         for (int64_t cv = val; cv <= val_hi; cv++) {
                             if (num_cases >= FC_MAX_CASES) { fail(FE_MANY_CASES); break; }
-                            sc->cases[num_cases++] = {cv, a.pos, 0};
+                            // converted to the type of the switch: `case -1` of an unsigned one is 0xffffffff
+                            const TypeRec& st = env->types[sc->switches[switch_depth - 1].expr_tid];
+                            const int64_t at = st.size == 4 ? (st.is_unsigned ? (int64_t)(uint32_t)cv : (int64_t)(int32_t)cv) : cv;
+                            sc->cases[num_cases++] = {at, a.pos, 0};
                             sc->switches[switch_depth - 1].case_count++;
                         }
                     }
@@ -8766,6 +8799,32 @@ struct FuncCompilerT {
             }
         }
 
+        if (k == TK_IDENT && cur.kind(1) == TK_LPAREN && (cur.tok_val() == EH_MARK || cur.tok_val() == EH_LAND)) {   // made by the C++ front end
+            const bool mark = cur.tok_val() == EH_MARK;
+            cur.pos += 2;
+            if (mark) { a.eh_mark(cur.kind() == TK_INT ? (uint32_t)cur.tok_val() : 0u); cur.pos++; }
+            else {   // the two registers that the unwinder sets, to two local variables
+#ifdef GPUCC_ARCH_D_ONLY
+                if (par_chunk_res) par_chunk_abort = true;   // needs the frame of the whole function
+#endif
+                frame_used = max_frame_used;   // from here it goes back into scopes that are closed: their variables stay
+                for (int i = 0; i < 2; i++) {
+                    const int32_t li = cur.kind() == TK_IDENT ? find_local(cur.tok_val(), cur.tok_str(), cur.tok_len()) : -1;
+                    if (li < 0 || sc->locals[li].kind != 0) { fail(FE_SYNTAX); return; }
+                    a.mov_mr64(RBP, sc->locals[li].rbp_off, i ? RDX : RAX);
+                    cur.pos += 2;
+                }
+                cur.pos--;
+                const uint32_t at = a.eh_land();
+                a.patch32(at, eh_land_at);   // a list, until the size of the frame is known
+                eh_land_at = at;
+            }
+            if (!cur.match(TK_RPAREN)) fail(FE_SYNTAX);
+            need_semi();
+            stmt_terminated = false;
+            return;
+        }
+
         // Expression statement
         gen_expr(depth + 1);
         need_semi();
@@ -8781,6 +8840,7 @@ struct FuncCompilerT {
         num_locals = num_ltypedefs = scope_depth = num_breaks = num_conts = num_cases = 0;
         switch_depth = loop_depth = num_labels = num_gotos = num_rets = num_regions = 0;
         sret_rbp_off = rsa_rbp_off = 0;
+        eh_land_at = 0;
         va_gp_start = va_fp_start = 0;
         va_overflow_off = 16;
         static_seq = 0;
@@ -8980,6 +9040,7 @@ struct FuncCompilerT {
         uint32_t aligned_frame = ((uint32_t)max_frame_used + 15u) & ~15u;
         a.patch32(frame_imm_at, aligned_frame);
         for (uint32_t i = 0; i < num_regions; i++) a.patch32(sc->region_frame_at[i], aligned_frame);
+        for (uint32_t at = eh_land_at; at != 0;) { const uint32_t next = a.read32(at); a.patch32(at, 0u - aligned_frame); at = next; }
 
 #ifdef GPUCC_ARCH_D_ONLY
         // Persist const_memo_epoch back to scratch (may have incremented during function!)
@@ -8990,7 +9051,7 @@ struct FuncCompilerT {
         }
         if (par_desc && par_desc->skel_ok) {
             uint32_t hpos = par_desc->hole_ir_pos;
-            if (a.overflow || err_code != 0 || num_vla_blocks != 0 || num_labels > FC_MAX_LABELS || num_gotos > FC_MAX_GOTOS ||
+            if (a.overflow || err_code != 0 || eh_land_at != 0 || num_vla_blocks != 0 || num_labels > FC_MAX_LABELS || num_gotos > FC_MAX_GOTOS ||
                 hpos + 3u > a.cap) {
                 par_desc->skel_ok = 0;
             } else {
@@ -9062,6 +9123,7 @@ struct FuncCompilerT {
         va_fp_start           = pd.va_fp_start;
         va_overflow_off       = pd.va_overflow_off;
         frame_used            = pd.skel_frame_used;
+        eh_land_at            = 0;
         max_frame_used        = pd.skel_frame_used;
         num_locals            = pd.snap_num_locals;
         num_ltypedefs         = pd.snap_num_ltypedefs;

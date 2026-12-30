@@ -157,7 +157,8 @@ gpucc compiles the part of C++17 that its own source uses, for files named `.cpp
 kernel translates the C++ into C, which then takes the usual way through all four code generators.
 `GPUCC_TRACE_CXX=1` prints that C.
 
-* **Works:** classes with constructors, destructors, bases, operators and conversions; overloading; references and moves;
+* **Works:** classes with constructors, destructors, bases, operators and conversions; virtual functions, `dynamic_cast`
+  and `typeid`; overloading; references and moves;
   templates with specializations, packs, deduction and `if constexpr`; lambdas; `constexpr` functions; `auto`, structured
   bindings, range `for`; `new` and `delete`; namespaces; the usual `__builtin` and `__atomic` functions.
 * **Binary interface:** names, calls and classes are those of g++ and clang++ (Itanium ABI), so objects can be mixed. That
@@ -165,14 +166,18 @@ kernel translates the C++ into C, which then takes the usual way through all fou
   gap: when the *address* of a template function is taken whose parameters depend on `T` through an array or another
   class template, like `f(Box<T>)`, its name differs from g++'s.
 * **Library:** gpucc brings the headers that need no library: `<cstdint>`, `<cstring>` and the other C ones,
-  `<type_traits>`, `<utility>`, `<new>` and a small `<algorithm>`. There is no `<vector>`, `<string>` or `<iostream>`.
-* **Refused with a message:** exceptions, virtual base classes, pointers to members, inherited
+  `<type_traits>`, `<utility>`, `<new>`, `<typeinfo>`, `<exception>`, `<stdexcept>` (without `std::string`) and a small
+  `<algorithm>`. There is no `<vector>`, `<string>` or `<iostream>`.
+* **Exceptions:** `throw`, `try`, `catch`, function `try` blocks and `noexcept`, with the tables that g++ and clang++ use, so
+  an exception can cross their code and that of gpucc in both directions. `-fno-exceptions` leaves them out. For C code
+  that exceptions have to pass, such as a callback, use `-fexceptions`, as with gcc.
+* **Refused with a message:** virtual base classes, pointers to members, inherited
   constructors, explicit instantiations, members of class templates defined outside of the class, pointers as template
   arguments, deduction of class arguments (`Box b{1}` for `Box<int>`), `auto` parameters outside of lambdas, `initializer_list`, user-defined literals, template
-  lambdas, `[*this]`, static arrays of objects with destructors, `goto` beside objects with destructors, C++ with
-  `-fopenmp`.
-* Exceptions from other compilers' code cannot pass through functions by gpucc: they end the program. So does `new` without
-  memory, and there is no `std::nothrow`.
+  lambdas, `[*this]`, static arrays of objects with destructors, `goto` beside objects with destructors, `alloca` in a
+  function with `try`, initial values for `new T[n]`, C++ with `-fopenmp`.
+* **Accepted, though wrong:** the use of private members, and a function that may throw for a pointer to a `noexcept` one:
+  `noexcept` is not part of a function's type here.
 * `#x` in a macro shows numbers without their separators: `1000` for `1'000`.
 
 `tests/cxx` has the programs that test this, `tests/errors/cxx` the wrong ones.
@@ -246,7 +251,7 @@ checks that the new compiler makes the same object files and messages as the fir
 own kernels.
 
 The other half of gpucc, which reads files, starts the kernels and calls the linker, uses the C++ standard library and is
-still compiled by the system's C++ compiler. gpucc needs exceptions, virtual functions and much more of the library for
+still compiled by the system's C++ compiler. gpucc needs much more of the library for
 that. The compiler that gpucc builds is about 3.4 times slower than the one by `g++ -O1`, because gpucc hardly optimizes.
 
 `make selfhost` checks the C part: `chevron.c`, `gpucc_client.c` and `gpucc_mpi.c`.
