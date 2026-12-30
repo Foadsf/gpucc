@@ -188,8 +188,10 @@ jobs:
         run: |
           darling shell true > /dev/null 2>&1 < /dev/null || true   # sets up its files
           for f in x86_64 universal; do
-            r=0; timeout -k 5 400 darling shell sh -c "cd '/Volumes/SystemRoot$PWD' && sh scripts/smoke.sh dist/gpucc-macos-$f out-$f" > $f.log 2>&1 < /dev/null || r=$?
-            cat $f.log; echo "$f: exit code $r"; [ $r = 0 ]
+            check() { timeout -k 5 400 darling shell sh -c "cd '/Volumes/SystemRoot$PWD' && sh $1 scripts/smoke.sh dist/gpucc-macos-$f out-$f" > $f.log 2>&1 < /dev/null; }
+            r=0; check || r=$?
+            cat $f.log; echo "$f: exit code $r"
+            [ $r = 0 ] || { check -x || true; tail -n 30 $f.log; exit 1; }   # once more, with every command
           done
           sudo apt-get install -qy musl-tools > /dev/null
           sh scripts/compare.sh linux out-x86_64 out-universal
