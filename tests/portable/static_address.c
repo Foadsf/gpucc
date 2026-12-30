@@ -30,6 +30,13 @@ static int after(int x) { return x * 3; }
 long off = (long)&((struct node *)0)->name;
 int size0 = sizeof one.m, size1 = sizeof(arr) / sizeof *arr, size2 = sizeof two.name + sizeof (&one)->m[0];
 
+// Operands of sizeof are not values
+static char letter = 1, letters[3];
+static struct { int *p; } in_struct;
+static unsigned long sizes[] = { sizeof +letters[0], sizeof -letters[0] * 2, sizeof letter++, sizeof ~letter, sizeof !letter, sizeof -(char)letter,
+    sizeof (letter) + 1, sizeof *in_struct.p++, sizeof (in_struct).p, sizeof -(long)(letter) + 1, sizeof letters / sizeof letters[0], sizeof(-letter) };
+static const unsigned long right_sizes[] = { 4, 8, 1, 4, 4, 4, 2, 4, 8, 9, 3, 4 };
+
 int main(void) {
     static int *inner = &arr[2], *own_static[2] = { &arr[0], arr + 3 };
     static struct node local, *to_local = &local; static int *in_local = &((struct node *)&local)->m[1][1];
@@ -43,6 +50,7 @@ int main(void) {
     CHECK(rows[0].f == (fn)strlen && rows[1].f == (fn)own && rows[2].f == (fn)own && rows[3].f == (fn)own && rows[3].g == (fn)after && calls[0](5) == 15 && calls[1](5) == 6);
     CHECK(off == offsetof(struct node, name) && size0 == 48 && size1 == 4 && size2 == 24);
     CHECK(*inner == 3 && *own_static[1] == 4 && to_local == &local && in_local == &local.m[1][1]);
+    CHECK(!memcmp(sizes, right_sizes, sizeof sizes));
     puts(failures ? "static_address: failed" : "static_address: passed");
     return failures != 0;
 }

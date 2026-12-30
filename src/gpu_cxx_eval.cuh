@@ -299,7 +299,7 @@
         if (is("strlen")) { int64_t* q = (int64_t*)v; int64_t c = 0; while (ev_readable(q + c, 1) && q[c]) { if (++ev_steps > 20000000u) return false; c++; } if (!ev_readable(q + c, 1)) return false; out[0] = c; return true; }
         return false;
     }
-    enum { EV_NEXT, EV_BREAK, EV_CONTINUE, EV_RETURN, EV_FAIL };
+    enum { DO_NEXT, DO_BREAK, DO_CONTINUE, DO_RETURN, DO_FAIL };
     int64_t* ev_result;
     __device__ __noinline__ bool ev_call(Func* f, int64_t* self, Expr** args, uint32_t n, int64_t* out) {
         bool known;
@@ -333,8 +333,8 @@
             if (f->ret_expr) ok = ev_into(f->ret_expr, self);
             else for (uint32_t i = 0; i < f->nctor_inits && ok; i++) if (f->ctor_inits[i]) ok = ev_into(f->ctor_inits[i], self + c->fields[i]->cell);
         }
-        const int how = ok ? ev_run(f->code) : (int)EV_FAIL;
-        ok = how == EV_RETURN || (how == EV_NEXT && !nr);
+        const int how = ok ? ev_run(f->code) : (int)DO_FAIL;
+        ok = how == DO_RETURN || (how == DO_NEXT && !nr);
         if (ok && out) for (uint64_t i = 0; i < nr; i++) out[i] = ev_result[i];
         ev_depth--;
         ev_result = result;
@@ -357,57 +357,57 @@
         return false;
     }
     __device__ __noinline__ int ev_list(Stmt* s) {
-        for (; s; s = s->next) { const int r = ev_run(s); if (r != EV_NEXT) return r; }
-        return EV_NEXT;
+        for (; s; s = s->next) { const int r = ev_run(s); if (r != DO_NEXT) return r; }
+        return DO_NEXT;
     }
-    __device__ __noinline__ int ev_loop(int r, bool& leave) { leave = r == EV_BREAK || r == EV_RETURN || r == EV_FAIL; return r == EV_BREAK || r == EV_CONTINUE ? (int)EV_NEXT : r; }
+    __device__ __noinline__ int ev_loop(int r, bool& leave) { leave = r == DO_BREAK || r == DO_RETURN || r == DO_FAIL; return r == DO_BREAK || r == DO_CONTINUE ? (int)DO_NEXT : r; }
     __device__ __noinline__ int ev_run(Stmt* s) {
-        if (++ev_steps > 20000000u) { constant_problem = "this constant takes too long to compute:"; return EV_FAIL; }
+        if (++ev_steps > 20000000u) { constant_problem = "this constant takes too long to compute:"; return DO_FAIL; }
         int64_t c = 1;
         bool leave = false;
         const uint32_t vars = ev_nvars;
         const uint64_t mark = ev_used;
         switch (s->k) {
-            case ST_EMPTY: case ST_CASE: case ST_DEFAULT: case ST_LABEL: return EV_NEXT;
-            case ST_EXPR: return ev_drop(s->e) ? EV_NEXT : EV_FAIL;
+            case ST_EMPTY: case ST_CASE: case ST_DEFAULT: case ST_LABEL: return DO_NEXT;
+            case ST_EXPR: return ev_drop(s->e) ? DO_NEXT : DO_FAIL;
             case ST_VAR: {
                 Var* v = s->var;
-                if (v->is_static && !v->is_constexpr) return EV_FAIL;
-                if (v->ext) { int64_t* h = ev_alloc(cells_of(v->ext->t)); if (!h || !ev(v->ext->e, h) || !ev_bind(v->ext, h)) return EV_FAIL; }
+                if (v->is_static && !v->is_constexpr) return DO_FAIL;
+                if (v->ext) { int64_t* h = ev_alloc(cells_of(v->ext->t)); if (!h || !ev(v->ext->e, h) || !ev_bind(v->ext, h)) return DO_FAIL; }
                 int64_t* q = ev_alloc(is_ref(v->t) ? 1 : cells_of(v->t));
-                if (!q || (v->e && !ev(v->e, q)) || !ev_bind(v, q)) return EV_FAIL;
-                return EV_NEXT;
+                if (!q || (v->e && !ev(v->e, q)) || !ev_bind(v, q)) return DO_FAIL;
+                return DO_NEXT;
             }
-            case ST_BLOCK: { const int r = ev_list(s->a); ev_nvars = vars; if (r != EV_FAIL) ev_used = mark; return r; }
-            case ST_IF: if (!ev_num(s->e, c)) return EV_FAIL; return c ? ev_run(s->a) : s->b ? ev_run(s->b) : (int)EV_NEXT;
+            case ST_BLOCK: { const int r = ev_list(s->a); ev_nvars = vars; if (r != DO_FAIL) ev_used = mark; return r; }
+            case ST_IF: if (!ev_num(s->e, c)) return DO_FAIL; return c ? ev_run(s->a) : s->b ? ev_run(s->b) : (int)DO_NEXT;
             case ST_WHILE:
-                for (;;) { if (!ev_num(s->e, c)) return EV_FAIL; if (!c) return EV_NEXT; const int r = ev_loop(ev_run(s->a), leave); if (leave) return r; ev_used = mark; }
+                for (;;) { if (!ev_num(s->e, c)) return DO_FAIL; if (!c) return DO_NEXT; const int r = ev_loop(ev_run(s->a), leave); if (leave) return r; ev_used = mark; }
             case ST_DO:
-                for (;;) { const int r = ev_loop(ev_run(s->a), leave); if (leave) return r; if (!ev_num(s->e, c)) return EV_FAIL; if (!c) return EV_NEXT; ev_used = mark; }
+                for (;;) { const int r = ev_loop(ev_run(s->a), leave); if (leave) return r; if (!ev_num(s->e, c)) return DO_FAIL; if (!c) return DO_NEXT; ev_used = mark; }
             case ST_FOR:
                 for (;;) {
-                    if (s->e && !ev_num(s->e, c)) return EV_FAIL;
-                    if (!c) return EV_NEXT;
+                    if (s->e && !ev_num(s->e, c)) return DO_FAIL;
+                    if (!c) return DO_NEXT;
                     const int r = ev_loop(ev_run(s->a), leave);
                     if (leave) return r;
-                    if (s->e2 && !ev_drop(s->e2)) return EV_FAIL;
+                    if (s->e2 && !ev_drop(s->e2)) return DO_FAIL;
                     ev_used = mark;
                 }
             case ST_SWITCH: {
-                if (!ev_num(s->e, c)) return EV_FAIL;
-                if (nested_case(s->a->a, true)) return EV_FAIL;
+                if (!ev_num(s->e, c)) return DO_FAIL;
+                if (nested_case(s->a->a, true)) return DO_FAIL;
                 Stmt* to = nullptr;
                 const bool u = is_unsigned(s->e->t);
                 for (Stmt* q = s->a->a; q && !to; q = q->next) if (q->k == ST_CASE && (u ? (uint64_t)c >= (uint64_t)q->lo && (uint64_t)c <= (uint64_t)q->hi : c >= q->lo && c <= q->hi)) to = q;
                 for (Stmt* q = s->a->a; q && !to; q = q->next) if (q->k == ST_DEFAULT) to = q;
                 const int r = ev_list(to);
                 ev_nvars = vars;
-                return r == EV_BREAK ? (int)EV_NEXT : r;
+                return r == DO_BREAK ? (int)DO_NEXT : r;
             }
-            case ST_BREAK: return EV_BREAK;
-            case ST_CONTINUE: return EV_CONTINUE;
-            case ST_RETURN: return !s->e || is_void(s->e->t) ? (!s->e || ev_drop(s->e) ? EV_RETURN : EV_FAIL) : ev(s->e, ev_result) ? EV_RETURN : EV_FAIL;
-            default: return EV_FAIL;
+            case ST_BREAK: return DO_BREAK;
+            case ST_CONTINUE: return DO_CONTINUE;
+            case ST_RETURN: return !s->e || is_void(s->e->t) ? (!s->e || ev_drop(s->e) ? DO_RETURN : DO_FAIL) : ev(s->e, ev_result) ? DO_RETURN : DO_FAIL;
+            default: return DO_FAIL;
         }
     }
     // Runs `ev` from the outside

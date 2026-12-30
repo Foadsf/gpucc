@@ -4591,6 +4591,9 @@ struct StaticAddrs {
         return a;
     }
 };
+static __device__ bool is_prefix(uint8_t k) {
+    return k == TK_SIZEOF || k == TK_STAR || k == TK_AMP || k == TK_MINUS || k == TK_PLUS || k == TK_TILDE || k == TK_BANG || k == TK_INC || k == TK_DEC;
+}
 // Is there a variable or a call in this value, outside of sizeof and the like?
 static __device__ __noinline__ bool names_object(const TokCursor& cur, TuEnv& env, uint32_t s, uint32_t e, const LocalTypedefTable* ltabs) {
     TokCursor c = cur;
@@ -4598,12 +4601,18 @@ static __device__ __noinline__ bool names_object(const TokCursor& cur, TuEnv& en
         const uint8_t k = c.kind();
         if (k == TK_DOT || k == TK_ARROW) { c.pos++; continue; }
         if (k == TK_SIZEOF) {   // over its operand
-            do c.pos++; while (c.pos < e && (c.kind() == TK_SIZEOF || c.kind() == TK_STAR || c.kind() == TK_AMP || c.kind() == TK_MINUS));
-            if (c.kind() == TK_LPAREN) c.pos = closing(c, c.pos, e);
+            for (;;) {
+                do c.pos++; while (c.pos < e && is_prefix(c.kind()));
+                if (c.kind() != TK_LPAREN) break;
+                c.pos = closing(c, c.pos, e);
+                const uint8_t next = c.kind(1);   // behind a cast there is more
+                if (next != TK_IDENT && next != TK_STR && next != TK_BANG && next != TK_TILDE) break;
+            }
             while (c.pos < e) {
                 const uint8_t next = c.kind(1);
                 if (next == TK_LBRACK || next == TK_LPAREN || next == TK_LBRACE) c.pos = closing(c, c.pos + 1, e);
                 else if (next == TK_DOT || next == TK_ARROW) c.pos += 2;
+                else if (next == TK_INC || next == TK_DEC) c.pos++;
                 else break;
             }
             continue;
