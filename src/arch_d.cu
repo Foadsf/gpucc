@@ -8,6 +8,7 @@
 #include "gpu_ir.cuh"
 #include "gpu_parse_lean.cuh"
 #include "gpu_elf.cuh"
+#include "gpu_syntax.cuh"
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
 #include <cub/cub.cuh>
@@ -5009,6 +5010,46 @@ void gpu_arch_d_release_pool() {
     g_arch_d_pool.release_all();
 }
 
+// The first syntax error of each file, SYNTAX_OK if there is none.
+static std::vector<uint64_t> check_syntax(const TokenStreamSoA& ts, const TuDesc* d_tus, const TuEnv* d_envs, uint32_t num_tus) {
+    const uint32_t max_funcs = ts.total_tokens / 4u + 1u; // f(){} has five tokens
+    const uint32_t workers = std::max(num_tus, (uint32_t)gpu_dev_info().sm_count * 4u);
+    SyntaxScratch* d_scratch = nullptr;
+    SyntaxFunction* d_funcs = nullptr;
+    unsigned long long* d_first = nullptr;
+    uint32_t* d_count = nullptr; // [0]: functions, [1]: the next one
+    CUDA_CHECK(cudaMalloc(&d_scratch, sizeof(SyntaxScratch) * workers));
+    CUDA_CHECK(cudaMalloc(&d_funcs, sizeof(SyntaxFunction) * max_funcs));
+    CUDA_CHECK(cudaMalloc(&d_first, sizeof(unsigned long long) * num_tus));
+    CUDA_CHECK(cudaMalloc(&d_count, sizeof(uint32_t) * 2));
+    CUDA_CHECK(cudaMemset(d_first, 0xFF, sizeof(unsigned long long) * num_tus));
+    CUDA_CHECK(cudaMemset(d_count, 0, sizeof(uint32_t) * 2));
+    k_syntax_characters<<<num_tus, 256>>>(ts, d_tus, d_first);
+    k_syntax_declarations<<<num_tus, 1>>>(ts, d_tus, d_envs, d_scratch, d_funcs, max_funcs, d_count, d_first);
+    uint32_t num_funcs = 0;
+    CUDA_CHECK(cudaMemcpy(&num_funcs, d_count, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    num_funcs = std::min(num_funcs, max_funcs);
+    if (num_funcs > 0)
+        k_syntax_functions<<<std::min(workers, num_funcs), 1>>>(ts, d_tus, d_envs, d_scratch, d_funcs, num_funcs, d_count + 1, d_first);
+    std::vector<uint64_t> first(num_tus);
+    CUDA_CHECK(cudaMemcpy(first.data(), d_first, sizeof(uint64_t) * num_tus, cudaMemcpyDeviceToHost));
+    cudaFree(d_scratch); cudaFree(d_funcs); cudaFree(d_first); cudaFree(d_count);
+    return first;
+}
+
+// "expected ';' before 'x'" for a result of check_syntax()
+static std::string syntax_message(const TokenStreamSoA& ts, uint64_t error) {
+    const uint32_t tok = (uint32_t)(error >> 16);
+    uint8_t kind = TK_EOF;
+    uint32_t off = 0, len = 0;
+    CUDA_CHECK(cudaMemcpy(&kind, ts.d_kind + tok, 1, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&off, ts.d_off + tok, sizeof(off), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&len, ts.d_len + tok, sizeof(len), cudaMemcpyDeviceToHost));
+    std::string text(std::min(len, 60u), '\0');
+    if (!text.empty()) CUDA_CHECK(cudaMemcpy(&text[0], ts.d_src + off, text.size(), cudaMemcpyDeviceToHost));
+    return host_diag::syntax_text((uint8_t)error, (uint8_t)(error >> 8), kind == TK_EOF ? std::string() : text);
+}
+
 void gpu_build_multi_pch(
     const GpuVfs& vfs,
     const std::vector<int32_t>& synth_pch_fids,
@@ -5185,6 +5226,19 @@ void gpu_build_multi_pch(
         fflush(stderr);
         cudaEventDestroy(pe0); cudaEventDestroy(pe1); cudaEventDestroy(pe2); cudaEventDestroy(pe3);
     }
+    // Headers in front of many files are only seen here.
+    const std::vector<uint64_t> bad = check_syntax(out_pch.pch_ts, d_ptus, (const TuEnv*)out_pch.d_pch_envs, K);
+    for (uint64_t e : bad) {
+        if (e == SYNTAX_OK) continue;
+        uint32_t off = 0;
+        CUDA_CHECK(cudaMemcpy(&off, out_pch.pch_ts.d_off + (uint32_t)(e >> 16), sizeof(off), cudaMemcpyDeviceToHost));
+        const uint32_t from = off > 400u ? off - 400u : 0u;
+        std::string around(std::min(800u, out_pch.pch_ts.src_size - from), '\0');
+        CUDA_CHECK(cudaMemcpy(&around[0], out_pch.pch_ts.d_src + from, around.size(), cudaMemcpyDeviceToHost));
+        host_diag::error("a header that several files include", syntax_message(out_pch.pch_ts, e));
+        host_diag::show_line(around.data(), around.size(), off - from);
+    }
+
     k_tag_pch_env_offsets<<<K, 256>>>(
         (TuEnv*)out_pch.d_pch_envs, (FuncJob*)out_pch.d_pch_raw_jobs, out_pch.d_pch_fcnt, K, P_JOBS);
 
@@ -5259,6 +5313,7 @@ bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const
     CUDA_CHECK(cudaMemcpy(brace.data(), d_brace, sizeof(uint32_t) * num_tus, cudaMemcpyDeviceToHost));
     cudaFree(d_brace);
 
+    const std::vector<uint64_t> syntax = check_syntax(ts, d_tus, d_envs, num_tus);
     uint32_t before = host_diag::count();
     std::vector<std::string> pp(num_tus), original(num_tus);
     auto load = [&](uint32_t t) {
@@ -5293,8 +5348,25 @@ bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const
         if (at != SIZE_MAX) host_diag::show_line(pp[t].data(), pp[t].size(), at);
     };
 
+    auto name_of = [&](const FuncJob& j) {
+        SymRec sym{};
+        CUDA_CHECK(cudaMemcpy(&sym, envs[j.tu_id].syms + j.sym_id, sizeof(sym), cudaMemcpyDeviceToHost));
+        std::string name(sym.name_len, '\0');
+        const char* names = (sym.name_off & 0x80000000u) ? envs[j.tu_id].synth_names
+                          : (sym.name_off & 0x40000000u) ? pch_ts.d_src : ts.d_src;
+        if (names && !name.empty()) CUDA_CHECK(cudaMemcpy(&name[0], names + (sym.name_off & 0x3FFFFFFFu), name.size(), cudaMemcpyDeviceToHost));
+        return name;
+    };
+
     for (uint32_t t = 0; t < num_tus; t++) {
         if (brace[t] != UINT32_MAX) report(t, brace[t], "", "brace without a partner");
+        else if (syntax[t] != SYNTAX_OK) {
+            const uint32_t tok = (uint32_t)(syntax[t] >> 16);
+            std::string func;
+            for (const FuncJob& j : jobs)
+                if (j.tu_id == t && !(j.func_flags & 256u) && tok >= j.body_start && tok <= j.body_end) { func = name_of(j); break; }
+            report(t, tok, func, syntax_message(ts, syntax[t]));
+        }
         const TuEnv& e = envs[t];
         auto full = [&](const char* what, uint32_t used, uint32_t cap) {
             if (used > cap) report(t, UINT32_MAX, "", std::string("too many ") + what + " (the limit is " + std::to_string(cap) + ")");
@@ -5322,12 +5394,8 @@ bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const
     for (const FuncJob& j : jobs) {
         if (j.error_code == 0) continue;
         if (host_diag::count() - before >= 20) break;
-        SymRec sym{};
-        CUDA_CHECK(cudaMemcpy(&sym, envs[j.tu_id].syms + j.sym_id, sizeof(sym), cudaMemcpyDeviceToHost));
-        std::string name(sym.name_len, '\0');
-        const char* names = (sym.name_off & 0x80000000u) ? envs[j.tu_id].synth_names
-                          : (sym.name_off & 0x40000000u) ? pch_ts.d_src : ts.d_src;
-        if (names && !name.empty()) CUDA_CHECK(cudaMemcpy(&name[0], names + (sym.name_off & 0x3FFFFFFFu), name.size(), cudaMemcpyDeviceToHost));
+        if (syntax[j.tu_id] != SYNTAX_OK) continue; // a consequence, most of the time
+        const std::string name = name_of(j);
         if (j.error_code < 0) {
             report(j.tu_id, UINT32_MAX, name, "the function is too large");
             continue;

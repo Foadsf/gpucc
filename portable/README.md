@@ -123,8 +123,12 @@ wrong.c:4: error: in function 'main': undeclared identifier 'missing'
 This covers undeclared names, missing semicolons, members, labels and headers, `#error`, braces, nesting that is
 too deep, and every table that is full. The tables are much larger than in the CUDA build. Still open:
 
-* Not every error is found. In particular, gpucc hardly checks types, so use another compiler to check a program.
-  Outside functions it hardly checks the syntax either: `int x = 1 2;` is accepted.
+* Not every error is found. gpucc checks the syntax of the whole file, but hardly checks types, so use another compiler
+  to check a program.
+* **These forms are correct C, but gpucc generates wrong code for them without a message:** arrays of arrays with a
+  variable length (`int m[n][n];`, also as a parameter), `sizeof` of a variable-length array, `sizeof a[0]` without
+  parentheses outside functions (`sizeof(a[0])` works), and a member that is initialized twice in one list.
+* These forms are refused: the address of a label (`&&label`), `sizeof(type){...}`, and the old `{name: value}`.
 * `--arch=A`, `B` and `C` select upstream's older code generators. They compile only the `asm` statements that gpucc can
   encode itself, and refuse the others. The default, `D`, takes all of them.
 * An atomic parameter of a function is an ordinary variable inside it.

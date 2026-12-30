@@ -30,8 +30,7 @@ refused() {
   n=0
   for f in tests/errors/*.c tests/errors/openmp/*.c; do
     case $f in */openmp/*) flag=-fopenmp ;; *) flag= ;; esac
-    # Syntax errors outside functions are only noticed by --arch=D.
-    case $1$f in [ABC]*/junk.c) continue ;; [ABC]*/errors/asm.c) want="asm statements outside functions" ;;
+    case $1$f in [ABC]*/errors/asm.c) want="asm statements outside functions" ;;
       *) want=$(sed -n 's,^// ERROR: ,,p' "$f") ;; esac
     if "$gpucc" "--arch=$1" $flag -c "$f" -o "$out/bad$1.o" 2> "$out/bad$1.txt"; then echo "$f: accepted"; return 1; fi
     grep -qF "$want" "$out/bad$1.txt" || { echo "$f: expected: $want"; cat "$out/bad$1.txt"; return 1; }
@@ -48,6 +47,7 @@ wait
 for a in A B C D; do
   asm=-DNO_ASM; [ $a = D ] && asm=
   check "known-$a" program "known-$a" --arch=$a $asm tests/portable/known.c &
+  check "syntax-$a" program "syntax-$a" --arch=$a tests/portable/syntax.c &
   check "atomics-$a" program "atomics-$a" --arch=$a tests/portable/atomics.c &
   check "tls-$a" tls $a &
   check "refused-$a" refused $a &

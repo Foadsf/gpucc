@@ -413,6 +413,26 @@ struct TokenStreamSoA {
     uint32_t  cap_tokens;
 };
 
+// What gpu_syntax.cuh finds.
+enum SyntaxError : uint8_t {
+    SE_NONE = 0,
+    SE_EXPECTED,   // `want` is the token that is missing
+    SE_EXPRESSION, // no expression here
+    SE_NAME,       // no name here
+    SE_DECLARATION,// neither a declaration nor a function
+    SE_TYPE,       // a declaration without a type
+    SE_NO_TYPE,    // the name here is not a type
+    SE_TYPES,      // types that do not go together
+    SE_STORAGE,    // more than one storage class
+    SE_UNDECLARED,
+    SE_PLACE,      // case, default or continue in the wrong place
+    SE_NUMBER,
+    SE_STRAY,      // a character that C does not have
+    SE_DEEP,
+    SE_OLD_NAME,   // {name: value}, the form of GNU C before C99
+    SE_NAMES       // more local names than the table holds
+};
+
 // Why a function could not be compiled. FuncJob::error_code holds one of these in its low 8 bits and
 // the token's distance from the start of the body plus one in the rest (0: position unknown).
 enum FuncError : uint8_t {

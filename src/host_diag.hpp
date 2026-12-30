@@ -80,4 +80,34 @@ inline const char* text(uint32_t code) {
     }
 }
 
+// A SyntaxError of gpu_syntax.cuh. `token` is the text where it was noticed, empty at the end of the file.
+inline std::string syntax_text(uint8_t code, uint8_t want, const std::string& token) {
+    const std::string here = token.empty() ? " at the end of the file" : " before '" + token + "'";
+    const std::string quoted = "'" + token + "'";
+    switch (code) {
+        case SE_EXPECTED: {
+            const char* w = want == TK_SEMI ? "';'" : want == TK_COMMA ? "','" : want == TK_COLON ? "':'" : want == TK_ASSIGN ? "'='"
+                          : want == TK_LPAREN ? "'('" : want == TK_RPAREN ? "')'" : want == TK_LBRACK ? "'['" : want == TK_RBRACK ? "']'"
+                          : want == TK_LBRACE ? "'{'" : want == TK_RBRACE ? "'}'" : want == TK_WHILE ? "'while'" : want == TK_STR ? "a string"
+                          : want == TK_IDENT ? "a name" : "something else";
+            return std::string("syntax error: expected ") + w + here;
+        }
+        case SE_EXPRESSION:  return "syntax error: expected an expression" + here;
+        case SE_NAME:        return "syntax error: expected a name" + here;
+        case SE_DECLARATION: return "syntax error: expected a declaration" + here;
+        case SE_TYPE:        return "syntax error: expected a type" + here;
+        case SE_NO_TYPE:     return "unknown type " + quoted;
+        case SE_TYPES:       return "two types in one declaration, or keywords that do not go together: " + quoted;
+        case SE_STORAGE:     return "a storage class where none may be, or a second one," + here;
+        case SE_UNDECLARED:  return "undeclared identifier " + quoted;
+        case SE_PLACE:       return quoted + (token == "continue" ? " outside a loop" : " outside a switch");
+        case SE_NUMBER:      return "not a number: " + quoted;
+        case SE_STRAY:       return "a character that does not belong to C" + here;
+        case SE_DEEP:        return "nested too deeply";
+        case SE_OLD_NAME:    return "gpucc does not support the old form '" + token + ": value'; write '." + token + " = value'";
+        case SE_NAMES:       return "too many local variables or typedefs";
+        default:             return "syntax error" + here;
+    }
+}
+
 }  // namespace host_diag

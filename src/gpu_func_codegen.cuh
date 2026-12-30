@@ -667,7 +667,15 @@ struct FuncCompilerT {
         return false;
     }
 
-    __device__ inline bool is_local_or_global_type_start() const {
+    // __extension__ may stand in front of a declaration or of an expression.
+    __device__ inline bool is_local_or_global_type_start() {
+        const uint32_t at = cur.pos;
+        while (cur.kind() == TK_EXTENSION) cur.pos++;
+        const bool res = is_type_start_here();
+        cur.pos = at;
+        return res;
+    }
+    __device__ inline bool is_type_start_here() const {
         uint8_t k0 = cur.kind();
         // O(1) fast-reject for statements that can NEVER start a local declaration!
         if (k0 == TK_IF || k0 == TK_WHILE || k0 == TK_FOR || k0 == TK_DO || k0 == TK_SWITCH ||
