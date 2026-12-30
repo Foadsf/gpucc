@@ -24,6 +24,7 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 * Fixed in OpenCL kernels: `if (p)` and `p == 0` were wrong for the first variable in private or local memory, on drivers
   whose null pointer there is not 0 (Intel's).
 * Fixed: the SPIR-V of a kernel had other numbers when another C++ compiler had built gpucc.
+* Fixed on macOS: memory that kernels share could be misaligned by 8 bytes, depending on the build.
 * gpucc compiles all of its own kernels: `make -f portable/Makefile self`.
 
 **Wrong code of 0.2.0 fixed**

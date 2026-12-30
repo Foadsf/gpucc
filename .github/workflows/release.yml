@@ -191,21 +191,10 @@ jobs:
             check() { timeout -k 5 400 darling shell sh -c "cd '/Volumes/SystemRoot$PWD' && sh $1 scripts/smoke.sh dist/gpucc-macos-$f out-$f" > $f.log 2>&1 < /dev/null; }
             r=0; check || r=$?
             cat $f.log; echo "$f: exit code $r"
-            [ $r = 0 ] || { check -x || true; tail -n 30 $f.log; exit 1; }   # once more, with every command
+            [ $r = 0 ] || { check -x || true; tail -n 30 $f.log; exit 1; }   # Darling ends the shell too when a program crashes
           done
           sudo apt-get install -qy musl-tools > /dev/null
           sh scripts/compare.sh linux out-x86_64 out-universal
-      - name: Why the check failed
-        if: failure()
-        run: |
-          sudo dmesg | tail -n 15; free -m; echo 'int x;' > small.c
-          try() { r=0; timeout -k 5 60 darling shell sh -c "cd '/Volumes/SystemRoot$PWD' && $1" < /dev/null 2>&1 | tail -n 5 || true; echo "-> $1: ${PIPESTATUS[0]}"; }
-          G=dist/gpucc-macos-x86_64
-          for a in "true" "$G --version" "$G -c small.c -o small.o" "GPURT_WORKERS=1 $G -c small.c -o small.o" "$G -c portable/tools/chevron.c -o small.o"; do try "$a"; done
-          sudo apt-get install -qy strace > /dev/null; try true
-          sudo timeout 60 strace -f -o trace.txt -p "$(pgrep -o darlingserver)" & sleep 2
-          try "$G -c small.c -o small.o"; sudo pkill strace || true; wait || true
-          sudo grep -nE 'SIG(SEGV|BUS|ABRT|KILL|ILL|TRAP|SYS)|ENOMEM|killed by|exit_group' trace.txt | tail -n 25; sudo tail -n 40 trace.txt | cut -c1-200
 
   real-mac:
     needs: macos

@@ -73,17 +73,26 @@ def check_signature(b, at, identifier):
     return name
 
 
+def thread_sections(b, at):
+    """address and alignment of the thread-local sections in a segment"""
+    for i in range(struct.unpack_from("<I", b, at + 64)[0]):
+        address, _, _, power, _, _, flags = struct.unpack_from("<2Q5I", b, at + 72 + 80 * i + 32)
+        if flags & 0xFF in (0x11, 0x12):  # with initial values, zeroed
+            yield address, 1 << power
+
+
 def check(path, identifier):
     whole = open(path, "rb").read()
     for offset, size in slices(whole):
         b = whole[offset:offset + size]
         arch, page = CPU[struct.unpack_from("<I", b, 4)[0]]
-        libs, name, system = [], None, None
+        libs, name, system, local = [], None, None, []
         for cmd, at, _ in commands(b, 0):
             if cmd == LC_SEGMENT_64:
                 address, length, _, in_file, protection = struct.unpack_from("<4QI", b, at + 24)
                 assert address % page == 0 and (length % page == 0 or length == in_file), "a segment is not aligned"
                 assert length == in_file or not protection & 4, "a segment with code has zeroed memory"
+                local += thread_sections(b, at)
             elif cmd in DYLIBS:
                 start = at + struct.unpack_from("<I", b, at + 8)[0]
                 libs.append(b[start:b.index(b"\0", start)].decode())
@@ -92,6 +101,10 @@ def check(path, identifier):
             elif cmd == LC_CODE_SIGNATURE:
                 name = check_signature(b, struct.unpack_from("<I", b, at + 8)[0], identifier)
             assert cmd != LC_RPATH, "has a library path"
+        # Each thread has a copy from malloc, which starts with the first of these sections.
+        if local:
+            need = max(a for _, a in local)
+            assert need <= 16 and min(local)[0] % need == 0, f"{arch}: thread-local variables are not aligned: {local}"
         assert libs == ["/usr/lib/libSystem.B.dylib"], f"needs {libs}"
         assert name, "not signed"
         assert system is not None and system <= MAX_SYSTEM, "needs a newer macOS"

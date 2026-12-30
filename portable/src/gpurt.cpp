@@ -44,6 +44,12 @@ namespace gpurt {
 
 __thread Tls tls;
 
+#if defined(__APPLE__)
+// A thread gets a copy of all sections with thread-local variables, which starts with the first one, at a multiple of 16.
+// zig's linker aligns that section only for its own variables, so one of them needs the alignment that __shared__ arrays have.
+alignas(16) __attribute__((used)) __thread char first_section[16] = {1};
+#endif
+
 static constexpr uint32_t WARP          = 32;
 static constexpr size_t   STACK_LEAD    = 64u << 20;  // lane 0: 1-thread blocks recurse deeply
 static constexpr size_t   STACK_DEFAULT = 2u << 20;
