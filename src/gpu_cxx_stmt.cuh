@@ -571,6 +571,7 @@
                 }
                 Expr* v = nullptr;
                 Type* t = self ? c->t : to->t;
+                abstract_ok = self || to->is_base;
                 if (kind() == P_LBC) { Expr* l = list(); if (bad()) return; v = is_ref(t) ? convert(l->n == 1 ? l->list[0] : l, t) : t->k == TY_CLASS || t->k == TY_ARRAY ? from_list(l, t->unq) : from_list(l, t->unq); }
                 else if (kind() == P_LPAR) {
                     List<Expr*> l{};
@@ -581,6 +582,7 @@
                     else if (l.n > 1 || t->k == TY_ARRAY) { fail(tok, "too many initial values"); return; }
                     else v = convert(l.p[0], t);
                 } else { fail("expected '(' or '{'"); return; }
+                abstract_ok = false;
                 if (bad()) return;
                 if (self) { f->ret_expr = v; return; }
                 if (done[to->index]) { fail(tok, "this member gets two initial values:", n); return; }
@@ -594,7 +596,7 @@
             if (done[i] || (c->is_union && any)) continue;
             if (m->init) { Func* self = f; f->ctor_inits[i] = field_default(m, self); }
             else if (is_ref(m->t)) fail(f->tok, "this reference needs an initial value:", m->name);
-            else f->ctor_inits[i] = m->anon && m->t->cls->defaults ? value_init(m->t, f->tok, true) : default_init(m->t, f->tok);
+            else { abstract_ok = m->is_base; f->ctor_inits[i] = m->anon && m->t->cls->defaults ? value_init(m->t, f->tok, true) : default_init(m->t, f->tok); abstract_ok = false; }
         }
     }
 

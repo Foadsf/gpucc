@@ -196,13 +196,13 @@
     __device__ static bool has_nested(Class* c) { for (uint32_t i = 0; i < c->nfields; i++) if (c->fields[i]->t->k == TY_CLASS || c->fields[i]->t->k == TY_ARRAY) return true; return false; }
     bool in_user;               // one user-defined conversion is enough
 
-    __device__ static bool aggregate(Class* c) { return !c->ctors && !c->closure; }
+    __device__ static bool aggregate(Class* c) { return !c->ctors && !c->closure && !c->dynamic; }
     __device__ __noinline__ bool trivial_dtor(Type* t) {
         while (t->k == TY_ARRAY) t = t->base;
         if (t->k != TY_CLASS) return true;
         Class* c = t->cls;
         complete(c);
-        if (c->user_dtor) return false;
+        if (c->user_dtor || (c->dtor && c->dtor->is_virtual)) return false;
         if (c->is_union) return true;
         for (uint32_t i = 0; i < c->nfields; i++) if (!trivial_dtor(c->fields[i]->t)) return false;
         return true;
@@ -212,7 +212,7 @@
         if (t->k != TY_CLASS) return true;
         Class* c = t->cls;
         complete(c);
-        if (c->user_copy) return false;
+        if (c->user_copy || c->dynamic) return false;
         if (c->is_union) return true;
         for (uint32_t i = 0; i < c->nfields; i++) if (!is_ref(c->fields[i]->t) && !trivial_copy(c->fields[i]->t)) return false;
         return true;
@@ -222,7 +222,7 @@
         if (t->k != TY_CLASS) return true;
         Class* c = t->cls;
         complete(c);
-        if (c->user_assign) return false;
+        if (c->user_assign || c->dynamic) return false;
         if (c->is_union) return true;
         for (uint32_t i = 0; i < c->nfields; i++) if (!trivial_assign(c->fields[i]->t)) return false;
         return true;
@@ -232,6 +232,7 @@
         if (t->k != TY_CLASS) return true;
         Class* c = t->cls;
         complete(c);
+        if (c->dynamic) return false;
         if (c->ctors || c->defaults) { if (c->defaults) return false; Func* f = default_ctor(c); return f && f->synth == SY_DEFAULT && members_trivial(c); }
         return members_trivial(c);
     }
@@ -298,7 +299,16 @@
         Expr* o = ex(E_DEREF, e->t->base, 1, e->tok, e);
         Expr* b = address(to_base(o, to->base->cls));
         b->t = to->unq;
-        return b;
+        uint32_t off = 0;
+        base_path(e->t->base->cls, to->base->cls, off);
+        return shifted(e, b, off);
+    }
+    // r is e with another offset. Null stays null.
+    __device__ __noinline__ Expr* shifted(Expr* e, Expr* r, int64_t off) {
+        if (!off || e->k == E_ADDR || e->k == E_DECAY || e->k == E_NEW || (e->k == E_VAR && e->var->fn && e->var->fn->this_var == e->var)) return r;
+        Expr* s = ex(E_SHIFT, r->t, 0, e->tok, e, r);
+        s->v = off;
+        return s;
     }
     __device__ __noinline__ Expr* no_conversion(Expr* e, Type* to) {
         if (e->k == E_OVERLOADS) return wrong(e->tok, "none of these functions has the type that is needed:", e->d->name);
@@ -340,6 +350,8 @@
         if (f->is_deleted) return wrong(tok, "this constructor is deleted:", c->name);
         e->fn = f;
         e->list = arguments(f, args, n, tok, e->n);
+        if (c->abstract && !abstract_ok) return wrong(tok, "this class is abstract, a function has no definition:", c->name);
+        if (f->synth == SY_DEFAULT && c->dynamic) { e->post = true; return e; }
         if (f->synth == SY_DEFAULT && !bad()) return value_init(c->t, tok, true);
         if ((f->synth == SY_COPY || f->synth == SY_MOVE) && trivial_copy(c->t) && n == 1 && !bad()) return ex(E_COPY, c->t, 0, tok, materialize(args[0]));
         return e;
@@ -384,8 +396,12 @@
         while (el->k == TY_ARRAY) el = el->base;
         if (trivial_default(t)) return nullptr;
         if (t->k == TY_ARRAY) { Expr* e = ex(E_AGG, t->unq, 0, tok); e->n = 0; e->c = t->base->k == TY_ARRAY || el->k == TY_CLASS ? default_init(t->base, tok) : nullptr; return e; }
-        return value_init(t, tok, false);
+        Expr* e = value_init(t, tok, false);
+        if (e->k == E_CTOR) e->post = false;
+        return e;
     }
+    bool abstract_ok;           // for a base
+    bool no_dispatch;           // in an operator= made here
 
     // ---- lists
     __device__ __noinline__ Expr* from_list(Expr* l, Type* t) {
@@ -785,7 +801,7 @@
         if (e->k == E_NULL && e->t->k == TY_NULLPTR) return ex(E_NULL, ptr(basic[TY_VOID]), 0, e->tok);
         return cast(e, e->t->k == TY_FLOAT ? basic[TY_DOUBLE] : e->t->k == TY_ENUM && e->t->en->scoped ? e->t->en->under : is_arith(e->t) || e->t->k == TY_ENUM ? promoted(e->t) : e->t);
     }
-    __device__ __noinline__ Expr* call(Func* f, Expr* obj, Expr** args, uint32_t n, uint32_t tok) {
+    __device__ __noinline__ Expr* call(Func* f, Expr* obj, Expr** args, uint32_t n, uint32_t tok, bool named = false) {   // named: C::f
         if (bad()) return error(tok);
         if (f->is_deleted) return wrong(tok, "this function is deleted:", f->name);
         if (f->auto_ret) need_body(f);
@@ -798,6 +814,7 @@
             obj = materialize(obj);
             if (obj->t->cls != f->cls && derives(obj->t->cls, f->cls)) obj = to_base(obj, f->cls);
             e->a = address(obj);
+            e->arrow = f->is_virtual && !named && !no_dispatch;
         } else if (obj && has_effects(obj)) return ex(E_COMMA, e->t, e->vc, tok, obj, object(e));
         if (e->t->k != TY_VOID && !is_ref(e->t)) e->t = e->t->k == TY_CLASS ? e->t : e->t->unq;
         if (e->t->k == TY_CLASS && e->t->cv) e->t = e->t->unq;
@@ -834,7 +851,7 @@
             }
             Expr* obj = g->is_method ? f->a : f->a && f->arrow ? nullptr : f->a;
             if (g->is_method && !obj) obj = this_for(g->cls, tok);
-            return call(g, obj, args, n, tok);
+            return call(g, obj, args, n, tok, f->post);
         }
         if (f->k == E_FUNC) return call(f->fn, nullptr, args, n, tok);
         if (f->t->k == TY_CLASS) {
@@ -986,6 +1003,12 @@
         c->caps[c->ncaps - 1] = v;
     }
 
+    // The object for a member of c. `B::m` goes through the base B, where m may come from a class that is there more than once
+    __device__ __noinline__ Expr* this_through(QName& q, Class* c, uint32_t tok) {
+        Class* in = q.qualified && q.in && q.in->k == S_CLASS ? q.in->cls : nullptr;
+        if (in && in != c) if (Expr* o = this_for(in, tok)) return o->t->cls == in || !derives(o->t->cls, in) ? o : to_base(o, in);
+        return this_for(c, tok);
+    }
     __device__ __noinline__ Expr* name_expr() {
         QName q{};
         const uint32_t tok = p;
@@ -1003,7 +1026,7 @@
         if (d->k == D_CONST) { if (d->t == t_dep) return wrong(tok, "this depends on a template parameter"); return int_ex(d->val, d->t, tok); }
         if (d->k == D_VAR) return var_ex(d->var, tok);
         if (d->k == D_FIELD) {
-            Expr* o = this_for(d->field->cls, tok);
+            Expr* o = this_through(q, d->field->cls, tok);
             if (!o) { if (unevaluated) { Type* t = d->field->t; return ex(E_DEREF, unref(t), 1, tok, ex(E_NULL, ptr(unref(t)), 0, tok)); } return wrong(tok, "this member needs an object:", q.name); }
             return field_of(o, d->field, tok);
         }
@@ -1014,9 +1037,9 @@
         }
         if (d->k == D_FUNC || (d->k == D_TEMPLATE && d->tm->k == 0)) {
             Expr* e = ex(E_OVERLOADS, basic[TY_VOID], 0, tok);
-            e->d = d; e->name = q.name; e->has_targs = q.has_targs; e->targs = q.targs; e->ntargs = q.ntargs; e->flag = adl;
+            e->d = d; e->name = q.name; e->has_targs = q.has_targs; e->targs = q.targs; e->ntargs = q.ntargs; e->flag = adl; e->post = q.qualified;
             Class* c = d->scope->k == S_CLASS ? d->scope->cls : nullptr;
-            if (c) { e->a = this_for(c, tok); e->arrow = true; e->flag = false; }
+            if (c) { e->a = this_through(q, c, tok); e->arrow = true; e->flag = false; }
             if (kind() != P_LPAR && !e->d->next && d->k == D_FUNC) { if (d->fn->auto_ret) need_body(d->fn); Expr* f = function_ex(d->fn, tok); return d->fn->is_method ? e : f; }
             return e;
         }
@@ -1168,7 +1191,8 @@
             if (!find(a->t->cls->scope, op_name(P_ASSIGN)) || !user_assign_fits(a, b)) b = convert(b, a->t->unq);
             if (bad()) return error(tok);
         }
-        if (op != P_ASSIGN || a->t->k == TY_CLASS) if (Expr* u = user_op(op, a, b, tok)) return u;
+        // the operator= of a base is hidden, for each class has its own
+        if (op != P_ASSIGN || (a->t->k == TY_CLASS && find(a->t->cls->scope, op_name(P_ASSIGN)))) if (Expr* u = user_op(op, a, b, tok)) return u;
         if (a->t->k == TY_CLASS) {
             if (op != P_ASSIGN) return wrong(tok, "this operator does not know these operands");
             if (a->t->cv & CV_CONST) return wrong(tok, "this is const and cannot be changed");
@@ -1326,7 +1350,7 @@
             if (fn_num && tn) return cast(e, t);
             if (t->k == TY_PTR && f->k == TY_PTR && f->base->k == TY_CLASS && t->base->k == TY_CLASS && f->base->cls != t->base->cls) {
                 if (derives(f->base->cls, t->base->cls)) return base_pointer(e, t);
-                if (derives(t->base->cls, f->base->cls)) { uint32_t off = 0; base_path(t->base->cls, f->base->cls, off); Expr* c = ex(E_CAST, ptr(basic[TY_CHAR]), 0, tok, e); Expr* m = ex(E_BIN, c->t, 0, tok, c, int_ex(-(int64_t)off, basic[TY_LONG], tok)); m->op = P_PLUS; return ex(E_CAST, t, 0, tok, m); }
+                if (derives(t->base->cls, f->base->cls)) { uint32_t off = 0; base_path(t->base->cls, f->base->cls, off); Expr* c = ex(E_CAST, ptr(basic[TY_CHAR]), 0, tok, e); Expr* m = ex(E_BIN, c->t, 0, tok, c, int_ex(-(int64_t)off, basic[TY_LONG], tok)); m->op = P_PLUS; return shifted(e, ex(E_CAST, t, 0, tok, m), -(int64_t)off); }
             }
             if (rank(e, t) != C_NO) return convert(e, t);
             if (t->k == TY_BOOL && f->k == TY_PTR) return cast(e, t);
@@ -1454,7 +1478,7 @@
             }
             case K_NEW: return new_expr();
             case K_DELETE: return delete_expr();
-            case P_SCOPE: if (kind(1) == K_NEW || kind(1) == K_DELETE) { p++; return kind() == K_NEW ? new_expr() : delete_expr(); } break;
+            case P_SCOPE: if (kind(1) == K_NEW || kind(1) == K_DELETE) { p++; return kind() == K_NEW ? new_expr(true) : delete_expr(true); } break;
             case K_NOEXCEPT: {
                 p++;
                 if (kind() != P_LPAR) return wrong(p, "expected '('");
@@ -1598,7 +1622,9 @@
                     if (kind() == T_ID && kind(1) != P_SCOPE && kind(1) != P_LT) { q.name = toks[p].name; p++; }
                     else {
                         Scope* was = sc;
-                        if (kind() == T_ID && kind(1) == P_LT && find_in_class(e->t->cls, toks[p].name)) {
+                        const uint32_t angle = kind() == T_ID && kind(1) == P_LT ? angle_end(p + 1) : 0;
+                        if (angle && kind_at(angle) == P_SCOPE) { if (!qualified_name(q)) return error(tok); }   // x.Base<T>::f
+                        else if (kind() == T_ID && kind(1) == P_LT && find_in_class(e->t->cls, toks[p].name)) {
                             // member templates with arguments: the arguments belong to the scope outside
                             Name* n = toks[p].name;
                             Decl* d = find_in_class(e->t->cls, n);
@@ -1614,11 +1640,12 @@
                         }
                         sc = was;
                         if (bad()) return error(tok);
-                        if (q.kind == F_DTOR) { if (kind() == P_LPAR) skip(); e = destroy(e, tok); break; }
+                        if (q.kind == F_DTOR) { if (kind() == P_LPAR) skip(); if (q.qualified && q.in && q.in->k == S_CLASS && e->t->k == TY_CLASS && q.in->cls != e->t->cls) e = to_base(e, q.in->cls); e = bad() ? error(tok) : destroy(e, tok, q.qualified); break; }
                         if (q.in && q.in->k == S_CLASS && q.in->cls != e->t->cls) e = to_base(e, q.in->cls);
                     }
                     if (bad()) return error(tok);
                     e = member(e, q.name, at);
+                    if (e->k == E_OVERLOADS) e->post = q.qualified;
                     if (e->k == E_OVERLOADS && q.has_targs) { e->has_targs = true; e->targs = q.targs; e->ntargs = q.ntargs; }
                     break;
                 }
@@ -1627,10 +1654,10 @@
         }
         return e;
     }
-    __device__ __noinline__ Expr* destroy(Expr* e, uint32_t tok) {
+    __device__ __noinline__ Expr* destroy(Expr* e, uint32_t tok, bool named = false) {
         if (e->t->k != TY_CLASS || trivial_dtor(e->t)) return ex(E_CAST, basic[TY_VOID], 0, tok, e);
         Func* f = dtor_of(e->t->cls);
-        return f ? call(f, e, nullptr, 0, tok) : error(tok);
+        return f ? call(f, e, nullptr, 0, tok, named) : error(tok);
     }
     // The destructor of a class that needs one; made here if the program has none
     __device__ __noinline__ Func* dtor_of(Class* c) {
@@ -1934,7 +1961,7 @@
                 c->paren = true;
                 return c;
             }
-            case K_STATIC_CAST: case K_CONST_CAST: case K_REINTERPRET_CAST: {
+            case K_STATIC_CAST: case K_CONST_CAST: case K_REINTERPRET_CAST: case K_DYNAMIC_CAST: {
                 p++;
                 expect(P_LT, "expected '<'");
                 const bool was = no_gt;
@@ -1948,9 +1975,9 @@
                 no_gt = was;
                 if (!bad() && p != end) return wrong(p, "expected ')'");
                 p = end + 1;
-                return explicit_cast(k, e, t, tok);
+                return k == K_DYNAMIC_CAST ? dynamic_cast_(e, t, tok) : explicit_cast(k, e, t, tok);
             }
-            case K_DYNAMIC_CAST: case K_TYPEID: return wrong(tok, "gpucc does not know types at run time");
+            case K_TYPEID: return typeid_expr();
             case P_LBR: return lambda();
             case K_OPERATOR: return name_expr();
             case T_ID: case P_SCOPE: if (!type_ahead()) return name_expr(); break;
@@ -1984,15 +2011,17 @@
     }
 
     // ---- new and delete
-    __device__ __noinline__ Func* allocator(uint8_t op, Expr** args, uint32_t n, uint32_t tok) {
+    // operator new or delete: those of the class before those of all
+    __device__ __noinline__ Func* allocator(uint8_t op, Expr** args, uint32_t n, uint32_t tok, Type* t = nullptr) {
         Set s{};
         Name* nm = op_name(op);
-        for (Decl* d = find(global, nm); d; d = d->next) candidate(s, d, nullptr, nullptr, args, n, true);
+        Decl* own = t && t->k == TY_CLASS ? find_in_class(t->cls, nm) : nullptr;
+        for (Decl* d = own ? own : find(global, nm); d; d = d->next) candidate(s, d, nullptr, nullptr, args, n, true);
         Func* f = best_of(s, args, tok, nm);
         if (!f && !bad()) fail(tok, "no allocation function fits:", nm);
         return f;
     }
-    __device__ __noinline__ Expr* new_expr() {
+    __device__ __noinline__ Expr* new_expr(bool global_only = false) {
         const uint32_t tok = p;
         p++;
         List<Expr*> place{};
@@ -2025,13 +2054,18 @@
         if (bad()) return error(tok);
         const bool cookie = count && !trivial_dtor(t);
         Expr* e = ex(E_NEW, ptr(t), 0, tok, count, init);
-        e->fn = allocator(count ? K_AUTO : K_NEW, place.p, place.n, tok);
+        e->fn = allocator(count ? K_AUTO : K_NEW, place.p, place.n, tok, global_only ? nullptr : t);
         if (bad()) return error(tok);
         e->list = arguments(e->fn, place.p, place.n, tok, e->n);
         e->t2 = t; e->flag = cookie; e->v = (int64_t)size_of(t);
         return e;
     }
-    __device__ __noinline__ Expr* delete_expr() {
+    __device__ __noinline__ Func* deallocator(Class* c, uint8_t op, Expr** args, uint32_t n, uint32_t tok) {
+        Decl* d = c ? find_in_class(c, op_name(op)) : nullptr;
+        if (d && d->k == D_FUNC) return allocator(op, args, d->fn->t->nargs == 2 ? 2 : 1, tok, c->t);
+        return allocator(op, args, n, tok);
+    }
+    __device__ __noinline__ Expr* delete_expr(bool global_only = false) {
         const uint32_t tok = p;
         p++;
         const bool many = kind() == P_LBR;
@@ -2040,8 +2074,9 @@
         if (bad()) return error(tok);
         if (a->t->k != TY_PTR) return wrong(tok, "this is not a pointer");
         Expr* e = ex(E_DELETE, basic[TY_VOID], 0, tok, a);
-        Expr* q = ex(E_NULL, ptr(basic[TY_VOID]), 0, tok);
-        e->fn = allocator(many ? K_VOID : K_DELETE, &q, 1, tok);
+        Expr* q[2] = { ex(E_NULL, ptr(basic[TY_VOID]), 0, tok), int_ex(0, basic[TY_ULONG], tok) };
+        if (a->t->base->k == TY_CLASS) complete(a->t->base->cls);
+        e->fn = deallocator(a->t->base->k == TY_CLASS && !global_only ? a->t->base->cls : nullptr, many ? K_VOID : K_DELETE, q, 1, tok);
         e->t2 = a->t->base; e->post = many;
         if (a->t->base->k == TY_CLASS) { complete(a->t->base->cls); if (!trivial_dtor(a->t->base)) { Func* f = dtor_of(a->t->base->cls); e->flag = true; (void)f; } }
         return e;
@@ -2071,7 +2106,7 @@
             {"__builtin_va_start", ""}, {"__builtin_va_end", ""}, {"__builtin_va_copy", ""}, {"__builtin_va_arg", ""}, {"__builtin_offsetof", ""}, {"__builtin_constant_p", ""},
             {"__builtin_types_compatible_p", ""}, {"__builtin_add_overflow", ""}, {"__builtin_sub_overflow", ""}, {"__builtin_mul_overflow", ""}, {"__builtin_is_constant_evaluated", ""}, {"__builtin_addressof", ""},
             {"__is_trivially_copyable", ""}, {"__is_trivially_destructible", ""}, {"__is_same", ""}, {"__is_base_of", ""}, {"__is_class", ""}, {"__is_union", ""}, {"__is_enum", ""}, {"__is_empty", ""},
-            {"__is_convertible", ""}, {"__is_constructible", ""}, {"__is_aggregate", ""}, {"__is_trivially_constructible", ""}, {"__is_pod", ""}, {"__underlying_type", ""},
+            {"__is_convertible", ""}, {"__is_constructible", ""}, {"__is_aggregate", ""}, {"__is_polymorphic", ""}, {"__is_abstract", ""}, {"__is_final", ""}, {"__has_virtual_destructor", ""}, {"__is_trivially_constructible", ""}, {"__is_pod", ""}, {"__underlying_type", ""},
             {"__sync_fetch_and_add", ""}, {"__sync_fetch_and_sub", ""}, {"__sync_fetch_and_or", ""}, {"__sync_fetch_and_and", ""}, {"__sync_fetch_and_xor", ""}, {"__sync_add_and_fetch", ""}, {"__sync_sub_and_fetch", ""},
             {"__sync_val_compare_and_swap", ""}, {"__sync_bool_compare_and_swap", ""}, {"__sync_lock_test_and_set", ""}, {"__sync_lock_release", ""},
             {"__atomic_load_n", ""}, {"__atomic_store_n", ""}, {"__atomic_exchange_n", ""}, {"__atomic_compare_exchange_n", ""}, {"__atomic_fetch_add", ""}, {"__atomic_fetch_sub", ""}, {"__atomic_fetch_or", ""},
@@ -2092,6 +2127,7 @@
             f->name = n; f->t = func_type(builtin_type(t[0]), ts, na, false); f->nparams = na; f->params = make<Param>(na + 1);
             for (uint32_t j = 0; j < na; j++) f->params[j].t = ts[j];
             f->scope = f->def_scope = global; f->is_extern_c = true; f->proto = true; f->link = n; f->tok = tok; f->emitted = true; f->state = 2;
+            if (is_word_(n, "__builtin_strcmp")) { f->link = intern("strcmp"); f->proto = false; }   // the C part does not know it
             Expr* e = ex(E_OVERLOADS, basic[TY_VOID], 0, tok);
             e->name = n;
             e->d = declare(global, n, D_FUNC, tok);
@@ -2108,7 +2144,7 @@
         const uint32_t end = match[p];
         auto is = [&](const char* s) { return is_word_(n, s); };
         auto yes = [&](bool v) { p = end + 1; return int_ex(v, basic[TY_BOOL], tok); };
-        if (n->s[2] == 'i' && n->s[3] == 's') {   // __is_...
+        if ((n->s[2] == 'i' && n->s[3] == 's') || is("__has_virtual_destructor")) {   // __is_...
             p++;
             Type* a = type_id_();
             Type* c = nullptr;
@@ -2127,6 +2163,10 @@
             if (is("__is_union")) return yes(cl && a->cls->is_union);
             if (is("__is_enum")) return yes(a->k == TY_ENUM);
             if (is("__is_empty")) return yes(cl && a->cls->empty);
+            if (is("__is_polymorphic")) return yes(cl && a->cls->dynamic);
+            if (is("__is_abstract")) return yes(cl && a->cls->abstract);
+            if (is("__is_final")) return yes(cl && a->cls->is_final);
+            if (is("__has_virtual_destructor")) return yes(cl && a->cls->dtor && a->cls->dtor->is_virtual);
             if (is("__is_aggregate")) return yes(a->k == TY_ARRAY || (cl && aggregate(a->cls)));
             if (is("__is_base_of")) return yes(cl && c && c->k == TY_CLASS && (a->cls == c->cls || derives(c->cls, a->cls)));
             auto value = [&](Type* t) { Expr* v = ex(E_CALL, unref(t), t->k == TY_LREF ? 1 : t->k == TY_RREF ? 2 : 2, tok); return v; };

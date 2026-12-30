@@ -1031,6 +1031,7 @@ static __device__ __noinline__ uint32_t sizeof_operand_end(const TokCursor& at) 
 // ============================================================
 // Constant Integer Expression Evaluator (for enums, array sizes, bitfields, case labels)
 // ============================================================
+static __device__ __noinline__ bool address_difference(TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth, int64_t& v);
 struct ConstEval {
     TokCursor& cur;
     TuEnv&     env;
@@ -1638,6 +1639,7 @@ struct ConstEval {
 
     __device__ int64_t eval_unary() {
         uint8_t k = cur.kind();
+        if (k == TK_LPAREN || k == TK_AMP || k == TK_IDENT || k == TK_STAR) { int64_t v; if (address_difference(cur, env, ltabs, depth, v)) { last_ct = 2; return v; } }
         if (k == TK_PLUS)  { cur.pos++; return eval_unary(); }
         if (k == TK_MINUS) { cur.pos++; int64_t v = eval_unary(); ce_apply_unary(31, v, last_ct); return v; }
         if (k == TK_TILDE) { cur.pos++; int64_t v = eval_unary(); ce_apply_unary(32, v, last_ct); return v; }
@@ -4483,6 +4485,7 @@ static __device__ __noinline__ bool chosen_value(const TokCursor& cur, TuEnv& en
     return found;
 }
 
+static __device__ __noinline__ bool names_object(const TokCursor& cur, TuEnv& env, uint32_t s, uint32_t e, const LocalTypedefTable* ltabs);
 // The address of a static object, or a pointer made from one, as in `&((struct s *)&x.y[2])->z` or `(char *)table + 4`
 struct StaticAddr {
     enum Kind : uint8_t { NONE, NUMBER, OBJECT, POINTER /* to an object of type tid */ };
@@ -4494,6 +4497,7 @@ struct StaticAddr {
 };
 struct StaticAddrs {
     TokCursor& cur; TuEnv& env; const LocalTypedefTable* ltabs;
+    bool found = false;   // the difference that `sum` was told to look for
 
     __device__ uint32_t size_of(uint32_t tid) { ensure_type_complete(env, cur.ts, tid, cur.dscr, 0); const uint32_t n = env.types[tid].size; return n ? n : 1; }
     __device__ StaticAddr pointer(StaticAddr a) {   // an array or function as a value
@@ -4505,15 +4509,16 @@ struct StaticAddrs {
     // A number up to one of the tokens at the end; without variables
     __device__ __noinline__ bool number(uint32_t end, int64_t& v, int depth) {
         if (end <= cur.pos) return false;
-        for (uint32_t i = cur.pos; i < end; i++) if (__ldg(cur.kinds + i) == TK_AMP && (i == cur.pos || __ldg(cur.kinds + i - 1) == TK_LPAREN)) return false;
+        if (names_object(cur, env, cur.pos, end, ltabs)) return false;
         TokCursor part = cur;
         part.end = end;
+        part.runtime = false;
         v = parse_const_expr(part, env, depth + 1);
-        if (part.pos != end) return false;
+        if (part.pos != end || part.runtime) return false;
         cur.pos = end;
         return true;
     }
-    __device__ __noinline__ StaticAddr sum(int depth) {
+    __device__ __noinline__ StaticAddr sum(int depth, bool difference = false) {
         StaticAddr a = unary(depth + 1);
         while (a.k != StaticAddr::NONE && (cur.kind() == TK_PLUS || cur.kind() == TK_MINUS)) {
             const bool minus = cur.kind() == TK_MINUS;
@@ -4526,6 +4531,17 @@ struct StaticAddrs {
             }
             int64_t v = 0;
             a = pointer(a);
+            if (difference && minus && a.k == StaticAddr::POINTER && !a.fn) {
+                const uint32_t at = cur.pos;
+                const StaticAddr b = pointer(unary(depth + 1));
+                if (b.k == StaticAddr::POINTER && !b.fn && b.rel == a.rel && (!a.rel || b.sid == a.sid)) {
+                    a.off = (a.off - b.off) / (int64_t)size_of(a.tid);
+                    a.k = StaticAddr::NUMBER; a.rel = false;
+                    found = true;
+                    return a;
+                }
+                cur.pos = at;
+            }
             if (a.k == StaticAddr::NONE || !number(e, v, depth)) { a.k = StaticAddr::NONE; break; }
             if (a.k == StaticAddr::POINTER) v *= a.fn ? 1 : (int64_t)size_of(a.tid);
             a.off += minus ? -v : v;
@@ -4591,6 +4607,47 @@ struct StaticAddrs {
         return a;
     }
 };
+// `&x[5] - x` and `(char *)&((struct s *)0)->m - (char *)0`, or an address that is a number, as in `(long)&((struct s *)0)->m`:
+// false, and nothing is read, for all else
+static __device__ __noinline__ bool address_difference(TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth, int64_t& v) {
+    if (depth > DECL_DEPTH(14)) return false;   // each level may read its operands twice
+    const uint8_t first = cur.kind();
+    uint32_t minus = cur.pos;
+    bool difference = false;
+    for (; minus < cur.end; minus++) {
+        const uint8_t k = __ldg(cur.kinds + minus);
+        if (k == TK_LPAREN || k == TK_LBRACK) minus = closing(cur, minus, cur.end);
+        else if (k == TK_MINUS && minus > cur.pos) { difference = true; break; }
+        else if (k != TK_IDENT && k != TK_AMP && k != TK_STAR && k != TK_DOT && k != TK_ARROW && k != TK_PLUS && k != TK_INT) break;
+    }
+    if (!difference && first != TK_LPAREN && first != TK_AMP) return false;
+    bool address = false;
+    for (uint32_t i = cur.pos; i < minus && !address; i++) {
+        const uint8_t k = __ldg(cur.kinds + i), next = __ldg(cur.kinds + i + 1);
+        if (k == TK_STAR) address = next == TK_RPAREN;
+        else if (k == TK_AMP) address = i == cur.pos || __ldg(cur.kinds + i - 1) == TK_LPAREN || __ldg(cur.kinds + i - 1) == TK_RPAREN;
+        else if (difference && k == TK_IDENT && next != TK_LPAREN) {
+            TokCursor c = cur;
+            c.pos = i;
+            const int32_t sid = tu_find_sym(env, cur.ts->d_src, env.sym_hash, c.tok_val(), c.tok_str(), c.tok_len());
+            address = sid >= 0 && env.syms[sid].kind == SYM_VAR;
+        }
+    }
+    if (!address) return false;
+    const uint32_t start = cur.pos;
+    StaticAddrs s{cur, env, ltabs};
+    if (difference) {
+        const StaticAddr a = s.sum(depth + 1, true);
+        if (s.found && a.k == StaticAddr::NUMBER && !a.rel) { v = a.off; return true; }
+        cur.pos = start;
+    }
+    if (first == TK_LPAREN || first == TK_AMP) {
+        const StaticAddr a = s.unary(depth + 1);
+        if ((a.k == StaticAddr::NUMBER || a.k == StaticAddr::POINTER) && !a.rel) { v = a.off; return true; }
+        cur.pos = start;
+    }
+    return false;
+}
 static __device__ bool is_prefix(uint8_t k) {
     return k == TK_SIZEOF || k == TK_STAR || k == TK_AMP || k == TK_MINUS || k == TK_PLUS || k == TK_TILDE || k == TK_BANG || k == TK_INC || k == TK_DEC;
 }
@@ -4599,7 +4656,14 @@ static __device__ __noinline__ bool names_object(const TokCursor& cur, TuEnv& en
     TokCursor c = cur;
     for (c.pos = s; c.pos < e; c.pos++) {
         const uint8_t k = c.kind();
-        if (k == TK_DOT || k == TK_ARROW) { c.pos++; continue; }
+        if (k == TK_DOT || k == TK_ARROW || ((k == TK_STRUCT || k == TK_UNION || k == TK_ENUM) && c.kind(1) == TK_IDENT)) { c.pos++; continue; }
+        const uint8_t before = c.pos > s ? __ldg(c.kinds + c.pos - 1) : (uint8_t)TK_EOF;
+        if ((k == TK_LPAREN || k == TK_AMP || k == TK_IDENT || k == TK_STAR) && before != TK_IDENT && before != TK_RBRACK && before != TK_INT) {
+            TokCursor d = c;
+            d.end = e;
+            int64_t v;
+            if (address_difference(d, env, ltabs, 0, v)) { c.pos = d.pos - 1; continue; }
+        }
         if (k == TK_SIZEOF) {   // over its operand
             for (;;) {
                 do c.pos++; while (c.pos < e && is_prefix(c.kind()));
@@ -4771,9 +4835,14 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
                                 inner_parens = rem_in;
                                 while (inner_parens > 0 && cur.match(TK_RPAREN)) inner_parens--;
                                 while (outer_parens > 0 && cur.match(TK_RPAREN)) outer_parens--;
-                                res.has_reloc = false;
-                                res.ival = off;
-                                return res;
+                                const uint8_t next = cur.pos < cur.end ? cur.kind() : (uint8_t)TK_EOF;
+                                if (outer_parens == 0 && inner_parens == 0 && (next == TK_COMMA || next == TK_SEMI || next == TK_RBRACE || next == TK_EOF)) {
+                                    res.has_reloc = false;
+                                    res.ival = off;
+                                    return res;
+                                }
+                                cur.pos = save;   // it goes on: the evaluator below reads all of it
+                                break;
                             }
                         }
                     }

@@ -39,3 +39,26 @@ Half half(float f);
 Pads pads(long l);
 void copy_base(Closed& to, const Closed& from);
 int through(int (*f)(Nothing, int, Half), int x);
+
+// Virtual functions: tables, thunks and types at run time. defs.cpp defines the key functions of the first ones, uses.cpp the others'.
+#include <typeinfo>
+namespace virt {
+struct Shape { virtual ~Shape(); virtual int area() const = 0; virtual Shape* twin() const = 0; virtual Big big(Big b, int k) { b.v[0] += k + tag; return b; } int tag = 1; };
+struct Named { virtual const char* name() const; virtual int version() { return 1; } virtual ~Named(); long id = 77; char c = 5; };
+struct Square : Shape, Named { int side; short s = 9; explicit Square(int n); ~Square() override; int area() const override; Square* twin() const override; Big big(Big b, int k) override; const char* name() const override; virtual int extra(float f, double d) const; };
+struct Inline { virtual int one() { return 1; } virtual int two() const { return 2; } int x = 6; };          // no key function: a table in each file
+struct Deep : Square, Inline { Deep(int n) : Square(n) { x = n; } int one() override { return x * 100; } const char* name() const override { return "deep"; } Deep* twin() const override { return new Deep(side + 1); } };
+template <class T> struct Holder : Named { T t; Holder(T v) : t(v) { } int version() override { return (int)sizeof(T); } virtual T get() const { return t; } };
+class Late : private Named, public Inline { public: virtual int late(); int two() const override; int three; Late(); };   // defined in uses.cpp
+struct Data { int plain; }; struct Lead : Data { virtual int f() const; double d; Lead(); };
+Shape* make_shape(int kind, int n);
+Named* make_named(int kind);
+Inline* make_inline(int n);
+Late* make_late();
+int visit(const Shape& s, Named* n, Inline* i);
+const std::type_info& type_of(int which);
+bool is_square(Shape* s);
+Inline* cross(Shape* s);
+extern int gone;
+}
+int run_virtual();

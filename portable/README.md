@@ -166,7 +166,7 @@ kernel translates the C++ into C, which then takes the usual way through all fou
   class template, like `f(Box<T>)`, its name differs from g++'s.
 * **Library:** gpucc brings the headers that need no library: `<cstdint>`, `<cstring>` and the other C ones,
   `<type_traits>`, `<utility>`, `<new>` and a small `<algorithm>`. There is no `<vector>`, `<string>` or `<iostream>`.
-* **Refused with a message:** virtual functions, exceptions, `dynamic_cast` and `typeid`, pointers to members, inherited
+* **Refused with a message:** exceptions, virtual base classes, pointers to members, inherited
   constructors, explicit instantiations, members of class templates defined outside of the class, pointers as template
   arguments, deduction of class arguments (`Box b{1}` for `Box<int>`), `auto` parameters outside of lambdas, `initializer_list`, user-defined literals, template
   lambdas, `[*this]`, static arrays of objects with destructors, `goto` beside objects with destructors, C++ with

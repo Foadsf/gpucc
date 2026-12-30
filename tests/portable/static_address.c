@@ -37,6 +37,18 @@ static unsigned long sizes[] = { sizeof +letters[0], sizeof -letters[0] * 2, siz
     sizeof (letter) + 1, sizeof *in_struct.p++, sizeof (in_struct).p, sizeof -(long)(letter) + 1, sizeof letters / sizeof letters[0], sizeof(-letter) };
 static const unsigned long right_sizes[] = { 4, 8, 1, 4, 4, 4, 2, 4, 8, 9, 3, 4 };
 
+// Differences of addresses, also as in the offsetof of some C libraries
+struct part { int a; char c[5]; struct { long q; int z[4]; } s; } part, parts[4];
+#define OFF(type, member) ((size_t)((char *)&(((type *)0)->member) - (char *)0))
+static long diffs[] = { &arr[3] - &arr[1], (char *)&arr[3] - (char *)arr, (arr + 2) - arr, (char *)&part.s - (char *)&part, ((char *)&((struct part *)0)->s.z[2] - (char *)0) / 4,
+    OFF(struct part, s), OFF(struct part, c[2]) * 2 + 1, &parts[3] - parts, &parts[1].s.z[3] - &parts[0].s.z[1], -(&arr[3] - arr), sizeof(int) - (arr + 1 - arr), &arr[0] - &arr[2] < 0 ? 5 : 6 };
+static const long right_diffs[] = { 2, 12, 2, 16, 8, 16, 13, 3, 12, -3, 3, 5 };
+static char by_offset[OFF(struct part, s.z[1])];
+enum { E_OFF = (int)OFF(struct part, s), E_DIFF = &((struct part *)0)->s.z[3] - &((struct part *)0)->s.z[0] };
+static int by_enum[E_DIFF] = { [(char *)&((struct part *)0)->a - (char *)0] = 7 }, *moved = arr + (&arr[3] - &arr[1]);
+struct bits { int low : (char *)&part.c - (char *)&part; };
+_Static_assert(OFF(struct part, s) == __builtin_offsetof(struct part, s), "offsets");
+
 int main(void) {
     static int *inner = &arr[2], *own_static[2] = { &arr[0], arr + 3 };
     static struct node local, *to_local = &local; static int *in_local = &((struct node *)&local)->m[1][1];
@@ -51,6 +63,12 @@ int main(void) {
     CHECK(off == offsetof(struct node, name) && size0 == 48 && size1 == 4 && size2 == 24);
     CHECK(*inner == 3 && *own_static[1] == 4 && to_local == &local && in_local == &local.m[1][1]);
     CHECK(!memcmp(sizes, right_sizes, sizeof sizes));
+    CHECK(!memcmp(diffs, right_diffs, sizeof diffs));
+    static long inside = (char *)&arr[2] - (char *)&arr[1];
+    int seen = 0;
+    switch (16) { case OFF(struct part, s): seen = 1; }
+    struct bits low = { 7 };
+    CHECK(sizeof by_offset == 28 && E_OFF == 16 && E_DIFF == 3 && sizeof by_enum == 12 && by_enum[0] == 7 && moved == arr + 2 && inside == 4 && seen && low.low == 7);
     puts(failures ? "static_address: failed" : "static_address: passed");
     return failures != 0;
 }

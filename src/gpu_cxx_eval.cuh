@@ -264,9 +264,10 @@
                 for (uint32_t i = 0; i < e->n && i < c->nfields; i++) if (e->list[i]) { if (!ev(e->list[i], out + c->fields[i]->cell)) return false; if (c->fields[i]->is_bits) out[c->fields[i]->cell] = ev_field(c->fields[i], out[c->fields[i]->cell]); }
                 return true;
             }
+            case E_SHIFT: { int64_t v; if (!ev_num(e->a, v)) return false; if (!v) { out[0] = 0; return true; } return ev(e->b, out); }
             case E_CTOR: { const uint64_t n = cells_of(e->t); for (uint64_t i = 0; i < n; i++) out[i] = 0; return ev_call(e->fn, out, e->list, e->n, nullptr); }
             case E_CALL: {
-                if (!e->fn) return false;
+                if (!e->fn || (e->arrow && !exact(e->a, e->fn))) return false;
                 int64_t self = 0;
                 if (e->a && !ev_num(e->a, self)) return false;
                 return ev_call(e->fn, (int64_t*)self, e->list, e->n, out);

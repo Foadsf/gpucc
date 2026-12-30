@@ -5,6 +5,53 @@ static int failures;
 #define CHECK(...) do { if (!(__VA_ARGS__)) { printf("line %d: %s\n", __LINE__, #__VA_ARGS__); failures++; } } while (0)
 static int cb(int a, char c) { return a + c; }
 static Point turn(Point* p, Point& q) { return Point{p->y, q.x * 10}; }
+namespace virt {
+int Late::late() { return three * 3; }
+int Late::two() const { return three * 2; }
+Late::Late() : three(5) { }
+struct Outer : Square { Outer() : Square(6) { } int area() const override { return Square::area() + 1; } int version() override { return 8; } Big big(Big b, int k) override { b.v[1] = 5000 + k; return b; } };
+struct Two : Named, Holder<short> { Two() : Holder<short>(3) { } };
+}
+int run_virtual() {
+    using namespace virt;
+    int failures = 0;
+    gone = 0;
+    CHECK(sizeof(Shape) == 16 && sizeof(Named) == 24 && sizeof(Square) == 48 && sizeof(Deep) == 64 && sizeof(Late) == 40 && sizeof(Lead) == 24 && sizeof(Two) == 48);
+    for (int kind = 0; kind < 2; kind++) {
+        Shape* s = make_shape(kind, 7);
+        CHECK(s->area() == 49 && s->tag == 1);
+        Shape* t = s->twin();
+        CHECK(t->area() == (kind ? 64 : 289));
+        Big b{{1, 2, 3, 4, 5}, 0.5};
+        Big c = s->big(b, 3);
+        CHECK(c.v[0] == 1 && c.v[1] == 10 && c.d == 0.5 && b.v[1] == 2);
+        CHECK(is_square(s) == !kind && (dynamic_cast<Deep*>(s) != nullptr) == (kind == 1) && dynamic_cast<Square*>(s) != nullptr);
+        Named* n = dynamic_cast<Named*>(s);
+        CHECK(n && n->id == 77 && n->c == 5 && n->name()[0] == (kind ? 'd' : 's') && n == static_cast<Square*>(s));
+        Inline* i = dynamic_cast<Inline*>(s);
+        CHECK((i != nullptr) == (kind == 1) && cross(s) == i && (!i || (i->one() == 700 && i->x == 7 && dynamic_cast<Shape*>(i) == s)));
+        CHECK(static_cast<Square*>(s)->extra(2.0f, 3.5) == 14);
+        delete t;
+        delete n;
+    }
+    CHECK(gone == 444);
+    CHECK(make_named(1)->version() == 8 && make_named(2)->version() == 8 && make_named(0)->version() == 1 && make_named(3)->name()[1] == 'e');
+    CHECK(static_cast<Holder<double>*>(make_named(1))->get() == 1.5);
+    Holder<Named*> h(nullptr);
+    CHECK(dynamic_cast<Holder<Named*>*>(make_named(2)) != nullptr && dynamic_cast<Holder<double>*>(make_named(2)) == nullptr);
+    Late* l = make_late();
+    CHECK(l->late() == 15 && l->two() == 10 && l->Inline::two() == 2 && static_cast<Inline*>(l)->one() == 1 && static_cast<Inline*>(l)->two() == 10);
+    Outer o;
+    CHECK(visit(o, &o, make_inline(0)) == 37 * 1000 + 800 + 's' + 2 && visit(*make_shape(1, 2), make_named(1), make_inline(3)) == 4000 + 800 + 'n' + 600);
+    const Shape& so = o;
+    CHECK(typeid(so) == typeid(Outer) && typeid(so) != type_of(0) && type_of(0) == typeid(Square) && type_of(1) == typeid(Shape) && type_of(2) == typeid(Deep*) && type_of(3) == typeid(Holder<double>));
+    CHECK(type_of(4) == typeid(Late) && type_of(5) == typeid(Kind) && type_of(6) == typeid(int (*)(char)) && type_of(7) == typeid(Inline) && type_of(8) == typeid(int));
+    CHECK(static_cast<Shape&>(o).big(Big{}, 4).v[1] == 5004 && Lead().f() == 42);
+    Two two;
+    CHECK(two.Holder<short>::get() == 3 && static_cast<Named*>(static_cast<Holder<short>*>(&two))->version() == 2 && dynamic_cast<Two*>(static_cast<Holder<short>*>(&two)) == &two);
+    return failures;
+}
+
 int main() {
     Point p = Point::make(1, 2), q = Point::make(3, 4);
     CHECK(Point::made == 2 && p.sum() == 3 && (p + q) == Point{4, 6} && p.move(5).move(1, Kind::b).sum() == 16);
@@ -49,6 +96,7 @@ int main() {
         CHECK(t.c == 4 && t.sum() == 9);
         CHECK(through([](Nothing, int x, Half h) { return x * 100 + (int)(h.f * 10 + h.d); }, 2) == 218);
     }
+    failures += run_virtual();
     printf(failures ? "%d failed\n" : "abi ok\n", failures);
     return failures != 0;
 }

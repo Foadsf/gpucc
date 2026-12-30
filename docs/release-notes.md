@@ -3,8 +3,12 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 
 **New since 0.2.0**
 
-* C++, first stage: the part of C++17 that gpucc's own kernels use. Objects link with those of g++ and clang++. No virtual
-  functions, exceptions or standard containers yet.
+* C++, first stage: the part of C++17 that gpucc's own kernels use. Objects link with those of g++ and clang++. No
+  exceptions or standard containers yet.
+* C++: virtual functions, `dynamic_cast` and `typeid`, with the tables and thunks of the Itanium ABI. Classes can be
+  shared with g++ and clang++ in both directions. Virtual base classes are refused.
+* Fixed: static initial values such as `&a[3] - a` or `(size_t)&((struct s *)0)->m / 4` were wrong.
+* Fixed: assigning a class whose base has tail padding could run a destructor once too often.
 * gpucc compiles all of its own kernels: `make -f portable/Makefile self`.
 
 **Wrong code of 0.2.0 fixed**

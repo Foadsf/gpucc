@@ -37,7 +37,7 @@
     };
     struct Declr {
         QName    q;
-        bool     named, is_fn, no_throw, is_const, is_mutable, deleted, defaulted, has_params;
+        bool     named, is_fn, no_throw, is_const, is_mutable, deleted, defaulted, has_params, is_override, is_final;
         Type*    t;
         Param*   params; uint32_t nparams;
         Attrs    at;
@@ -514,7 +514,6 @@
         }
         asm_label(d.at);
         attributes(d.at);
-        while (kind() == T_ID && (is_name(p, "override") || is_name(p, "final"))) p++;
         if (accept(P_ARROW)) {
             Scope* was = sc;
             sc = inner;
@@ -522,6 +521,7 @@
             else d.t = type_id_();
             sc = was;
         }
+        while (kind() == T_ID && (is_name(p, "override") || is_name(p, "final"))) { if (is_name(p, "final")) d.is_final = true; else d.is_override = true; p++; }
         if (d.t) d.t = func_type(d.t, ts.p, ts.n, variadic, d.is_const);
     }
     __device__ void skip_value() {   // up to , ) ; or } at this level
@@ -705,7 +705,8 @@
             }
             n = toks[p].name; p++;
         }
-        if (is_name(p, "final") && (kind(1) == P_LBC || kind(1) == P_COLON)) p++;
+        const bool last = is_name(p, "final") && (kind(1) == P_LBC || kind(1) == P_COLON);
+        if (last) p++;
         const bool body = kind() == P_LBC || (kind() == P_COLON && !bad());
         Scope* home = sc;
         while (home->k == S_PARAMS) home = home->parent;
@@ -721,7 +722,7 @@
             c->is_union = key == K_UNION; c->is_struct = key == K_STRUCT;
             if (n) declare(home, n, D_TYPE, tok)->t = c->t;
         }
-        if (body) { class_body(c, at, key); if (bad()) return nullptr; if (at.align > c->align) c->align = at.align; }
+        if (body) { c->is_final = last; class_body(c, at, key); if (bad()) return nullptr; if (at.align > c->align) c->align = at.align; }
         (void)s;
         return c->t;
     }
@@ -748,7 +749,8 @@
         c->is_union = key == K_UNION; c->is_struct = key == K_STRUCT;
         if (accept(P_COLON)) {
             do {
-                while (kind() == K_PUBLIC || kind() == K_PRIVATE || kind() == K_PROTECTED || kind() == K_VIRTUAL) { if (kind() == K_VIRTUAL) fail("gpucc does not know virtual base classes"); p++; }
+                bool open = c->is_struct;
+                while (kind() == K_PUBLIC || kind() == K_PRIVATE || kind() == K_PROTECTED || kind() == K_VIRTUAL) { if (kind() == K_VIRTUAL) fail("gpucc does not know virtual base classes"); else open = kind() == K_PUBLIC; p++; }
                 const uint32_t tok = p;
                 Specs s{};
                 specifiers(s, false);
@@ -759,7 +761,9 @@
                 complete(s.t->cls);
                 if (!s.t->cls->complete) { fail(tok, "this needs the definition of", s.t->cls->name); return; }
                 Field* base = add_field(c, nullptr, s.t->unq, tok);
-                base->is_base = base->shares = true;
+                if (s.t->cls->is_final) { fail(tok, "this class is final:", s.t->cls->name); return; }
+                if (bad()) return;
+                base->is_base = base->shares = true; base->is_public = open;
             } while (accept(P_COMMA));
         }
         if (kind() != P_LBC) { fail("expected '{'"); return; }
@@ -775,9 +779,12 @@
         if (bad()) return;
         p = end + 1;
         attributes(at);
+        find_virtual(c);
+        if (bad()) return;
         layout(c, at);
         c->completing = false;
         c->complete = true;
+        make_vtable(c);
     }
     __device__ __noinline__ void member(Class* c) {
         const uint8_t k = kind();
@@ -789,7 +796,6 @@
         Specs s{};
         specifiers(s);
         if (bad()) return;
-        if (s.is_virtual) { fail(s.tok, "gpucc does not know virtual functions"); return; }
         if (s.is_friend) {
             if (kind() == P_SEMI) { p++; return; }
             Declr d{};
@@ -822,7 +828,7 @@
             if (s.is_typedef) { add_typedef(c->scope, d, s, tok); }
             else if (d.is_fn) {
                 Func* f = declare_function(s, d, c->scope, c);
-                if (first && f && (kind() == P_LBC || kind() == P_COLON || kind() == P_ASSIGN || kind() == K_TRY)) { f->is_inline = true; function_end(f); return; }
+                if (first && f && (kind() == P_LBC || kind() == P_COLON || kind() == P_ASSIGN || kind() == K_TRY)) { const bool was = f->is_inline; f->is_inline = true; function_end(f); if (f->is_pure) f->is_inline = was; return; }
             } else if (s.is_static) {
                 Var* v = new_var(d.q.name, d.t, d.q.tok);
                 v->cls = c; v->scope = c->scope; v->is_static = true; v->is_inline = s.is_inline || s.is_constexpr; v->is_constexpr = s.is_constexpr; v->is_tls = s.is_tls; v->at = s.at;
@@ -889,13 +895,19 @@
         for (uint32_t i = 0; i < t->cls->nfields; i++) if (!t->cls->fields[i]->is_bits && clash(c, n, t->cls->fields[i]->t, off + t->cls->fields[i]->off, ext)) return true;
         return false;
     }
+    // The members as they follow each other in memory: the base with the pointer to the table is the first one
+    __device__ static Field* by_place(Class* c, uint32_t i) {
+        if (!c->primary || i > c->primary->index) return c->fields[i];
+        return i ? c->fields[i - 1] : c->primary;
+    }
     __device__ __noinline__ void layout(Class* c, Attrs& at) {
-        uint64_t bits = 0, most = 0, ext = 0;   // ext: the end with the empty objects
-        uint32_t al = 1;
-        bool pod = !(c->provided || c->user_dtor || c->defaults || c->hides);
-        c->empty = !c->is_union;
+        const bool pointer = c->dynamic && !c->primary;   // to the table, in front of all
+        uint64_t bits = pointer ? 64 : 0, most = bits, ext = bits / 8;   // ext: the end with the empty objects
+        uint32_t al = pointer ? 8 : 1;
+        bool pod = !(c->dynamic || c->provided || c->user_dtor || c->defaults || c->hides);
+        c->empty = !c->is_union && !c->dynamic;
         for (uint32_t i = 0; i < c->nfields && !bad(); i++) {
-            Field* f = c->fields[i];
+            Field* f = by_place(c, i);
             Type* t = f->t;
             if (t->k == TY_ARRAY && t->n < 0) { if (i + 1 != c->nfields) { fail(c->tok, "only the last member can be an array without a length"); return; } t = t->base; f->t = array(t, 0); }
             if (is_void(t) || t->k == TY_FUNC) { fail(c->tok, "a member cannot have this type:", f->name); return; }
@@ -920,8 +932,8 @@
                 if (!f->name) a = 1;
             } else {
                 uint64_t off = ((bits + 7) / 8 + a - 1) / a * a;
-                if (tuck == 2 && !clash(c, i, t, 0, ext)) off = 0;
-                else while (!c->is_union && clash(c, i, t, off, ext)) off += a;
+                if (tuck == 2 && !clash(c, f->index, t, 0, ext)) off = 0;
+                else while (!c->is_union && clash(c, f->index, t, off, ext)) off += a;
                 f->off = (uint32_t)off;
                 if (tuck != 2) bits = (off + size) * 8;
                 if (off + size > ext) ext = off + size;
@@ -1501,6 +1513,8 @@
         Func* f = make<Func>();
         f->name = d.q.name; f->t = d.t; f->params = d.params; f->nparams = d.nparams; f->cls = c;
         f->scope = home; f->def_scope = home; f->kind = d.q.kind; f->op = d.q.op; f->tok = d.q.tok;
+        f->is_virtual = s.is_virtual; f->is_override = d.is_override; f->is_final = d.is_final;
+        if (s.is_virtual && (!c || s.is_static || d.q.kind == F_CTOR)) fail(d.q.tok, "this function cannot be virtual:", d.q.name);
         f->is_static = s.is_static; f->is_inline = s.is_inline || s.is_constexpr; f->is_constexpr = s.is_constexpr; f->is_explicit = s.is_explicit;
         f->is_extern_c = c_linkage > 0 && !c && d.q.kind == F_PLAIN;
         f->no_throw = d.no_throw;
@@ -1534,12 +1548,14 @@
         Name* key = d.q.kind == F_CTOR ? intern("{}") : d.q.name;
         if (d.t->k != TY_FUNC) { fail(d.q.tok, "expected a function"); return nullptr; }
         if (d.t->base->k == TY_ARRAY || d.t->base->k == TY_FUNC) { fail(d.q.tok, "a function cannot return this type:", d.q.name); return nullptr; }
+        Decl* instead = nullptr;
         for (Decl* o = find(home, key); o; o = o->next) {
             if (o->k == D_TYPE || o->k == D_TEMPLATE) continue;
             if (o->k != D_FUNC) { fail(d.q.tok, "this name is something else already:", d.q.name); return nullptr; }
             Func* f = o->fn;
             if (!same_params(f->t, d.t) || (d.q.kind == F_CONV && f->t != d.t)) continue;
             if (c_linkage > 0 && !f->is_extern_c && !f->cls && f->scope != home) continue;
+            if (c && f->cls != c) { instead = o; continue; }   // `using` brought the one of a base, which this one hides
             if (f->t->base != d.t->base && !f->auto_ret) { fail(d.q.tok, "this function was declared with another result:", d.q.name); return nullptr; }
             const bool def = kind() == P_LBC || kind() == P_COLON;
             if (f->cls && home->cls && home->cls->completing) { fail(d.q.tok, "this function is declared twice:", d.q.name); return nullptr; }
@@ -1554,9 +1570,9 @@
         }
         Func* f = new_function(s, d, home, c);
         f->declared_inline = f->is_inline;
-        Decl* e = declare(home, key, D_FUNC, d.q.tok);
+        Decl* e = instead ? instead : declare(home, key, D_FUNC, d.q.tok);
         e->fn = f;
-        if (c && !bad()) special_member(f);
+        if (c && !bad()) { special_member(f); if (f->is_method && f->kind != F_CTOR) push(c->methods, f); }
         return f;
     }
     __device__ __noinline__ void special_member(Func* f) {
@@ -1577,13 +1593,14 @@
             p++;
             if (accept(K_DEFAULT)) {
                 f->is_defaulted = true;
-                if (f->kind == F_DTOR) { f->synth = SY_DTOR; f->cls->user_dtor = false; }
-                else if (f->kind == F_CTOR) { f->synth = !copies(f) ? SY_DEFAULT : f->t->args[0]->k == TY_RREF ? SY_MOVE : SY_COPY; if (f->synth != SY_DEFAULT) f->cls->user_copy = false; }
-                else if (f->kind == F_OP && f->op == P_ASSIGN) { f->synth = f->t->args[0]->k == TY_RREF ? SY_MOVE_ASSIGN : SY_ASSIGN; f->cls->user_assign = false; }
+                f->outside = f->cls && !f->cls->completing && !f->is_inline;
+                if (f->kind == F_DTOR) { f->synth = SY_DTOR; if (!f->outside) f->cls->user_dtor = false; }
+                else if (f->kind == F_CTOR) { f->synth = !copies(f) ? SY_DEFAULT : f->t->args[0]->k == TY_RREF ? SY_MOVE : SY_COPY; if (f->synth != SY_DEFAULT && !f->outside) f->cls->user_copy = false; }
+                else if (f->kind == F_OP && f->op == P_ASSIGN) { f->synth = f->t->args[0]->k == TY_RREF ? SY_MOVE_ASSIGN : SY_ASSIGN; if (!f->outside) f->cls->user_assign = false; }
                 else fail("this function cannot be defaulted:", f->name);
             }
             else if (accept(K_DELETE)) f->is_deleted = true;
-            else if (kind() == T_NUM) fail("gpucc does not know virtual functions");
+            else if (kind() == T_NUM && toks[p].len == 1 && src[toks[p].off] == '0' && f->cls) { p++; f->is_pure = true; }
             else fail("expected 'default' or 'delete'");
             return;
         }
@@ -1666,6 +1683,7 @@
             for (Decl* o = d; o; o = o->next) {
                 bool there = false;
                 for (Decl* h = find(sc, q.name); h; h = h->next) there = there || (h->k == o->k && h->fn == o->fn && h->tm == o->tm && h->t == o->t && h->var == o->var);
+                if (sc->k == S_CLASS && o->k == D_FUNC) for (Decl* h = find(sc, q.name); h; h = h->next) there = there || (h->k == D_FUNC && h->fn->cls == sc->cls && same_params(h->fn->t, o->fn->t));   // hidden
                 if (there) continue;
                 Decl* c = declare(sc, q.name, o->k, q.tok);
                 c->t = o->t; c->val = o->val; c->fn = o->fn; c->var = o->var; c->tm = o->tm; c->ns = o->ns; c->field = o->field;

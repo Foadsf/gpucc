@@ -161,7 +161,7 @@
     }
     __device__ __noinline__ void unqualified(Func* f, bool base) {
         if (f->kind == F_CTOR) { w(base ? "C2" : "C1"); return; }
-        if (f->kind == F_DTOR) { w(base ? "D2" : "D1"); return; }
+        if (f->kind == F_DTOR) { w(dtor_part ? "D0" : base ? "D2" : "D1"); return; }
         if (f->kind == F_CONV) { w("cv"); mangle(f->t->base); return; }
         if (f->kind != F_OP) { source_name(f->name); return; }
         const uint32_t n = f->t->nargs + (f->is_method ? 1 : 0);
@@ -203,7 +203,7 @@
         return t.k == T_STR && t.len >= 2 ? intern(src + t.off + 1, t.len - 2) : intern("");
     }
     // Functions that other files can see get their name from the ABI, all others a number.
-    __device__ static bool visible(Func* f) { return !f->is_inline && !f->tm && !(f->is_static && !f->cls) && !f->synth && !f->scope->anon; }
+    __device__ static bool visible(Func* f) { return !f->is_inline && !f->tm && !(f->is_static && !f->cls) && (!f->synth || f->outside) && !f->scope->anon; }
     __device__ __noinline__ Name* link_name(Func* f) {
         if (f->link) return f->link;
         if (f->at.asm_label) return f->link = token_text(f->at.asm_label);
@@ -299,11 +299,13 @@
         tag(c);
         w("{");
         bool packed = false;
-        uint32_t natural = 1;
-        uint64_t bits = 0;
+        const bool pointer = c->dynamic && !c->primary;
+        uint32_t natural = pointer ? 8 : 1;
+        uint64_t bits = pointer ? 64 : 0;
         uint32_t pads = 0;
+        if (pointer) w("const void**_vptr;");
         for (uint32_t i = 0; i < c->nfields; i++) {
-            Field* f = c->fields[i];
+            Field* f = by_place(c, i);
             const uint8_t tuck = tucked(f);
             if (tuck == 2) continue;
             const uint32_t a = is_ref(f->t) ? 8 : align_of(f->t);
@@ -320,7 +322,7 @@
             if (f->align > a) { w(" __attribute__((aligned("); wu(f->align); w(")))"); if (f->align > natural) natural = f->align; }
             wc(';');
         }
-        if (!c->nfields) w("char e;");
+        if (!c->nfields && !pointer) w("char e;");
         else if (natural > c->align) packed = true;
         const uint64_t end = (bits + 7) / 8;
         if (c->odd && (end + c->align - 1) / c->align * c->align < c->size) pad_c(c->used - end, pads);
@@ -345,10 +347,12 @@
         Buf* was = o;
         o = &text_types;
         tag(c); w("_part{");
-        uint64_t bits = 0;
+        const bool pointer = c->dynamic && !c->primary;
+        uint64_t bits = pointer ? 64 : 0;
         uint32_t pads = 0;
+        if (pointer) w("const void**_vptr;");
         for (uint32_t i = 0; i < c->nfields; i++) {
-            Field* f = c->fields[i];
+            Field* f = by_place(c, i);
             const uint8_t tuck = tucked(f);
             if (tuck == 2 || (f->is_bits && !f->width)) continue;
             const uint64_t at = 8 * (uint64_t)f->off + (f->is_bits ? f->bit : 0);
@@ -660,6 +664,7 @@
         }
         if (t->k == TY_CLASS) {
             Class* c = t->cls;
+            if (c->dynamic) return false;
             cells_of(t);
             wc('{');
             bool any = false;
@@ -840,9 +845,11 @@
         switch (e->k) {
             case E_CTOR: {
                 use(e->fn);
+                if (e->post) { wc('('); clear(at); wc(','); }
                 before_call(e);
                 wn(link_name(e->fn)); w("(&"); place(at);
                 rest_of_args(e, true);
+                if (e->post) wc(')');
                 return;
             }
             case E_CALL: if (by_pointer(t)) { call_c(e, at); return; } break;
@@ -929,6 +936,16 @@
     __device__ __noinline__ void call_c(Expr* e, Place* at) {
         const bool mem_ret = by_pointer(e->t);
         before_call(e);
+        if (e->fn && e->arrow && !exact(e->a, e->fn)) {   // through the table
+            need_class(e->fn->cls, true);
+            const uint32_t id = new_temp(ptr(e->fn->cls->t));
+            w("(_t"); wu(id); wc('='); val(e->a); w(",(("); method_pointer(e->fn); w(")(*(const void***)_t"); wu(id); w(")["); wu(e->fn->vslot); w("])(");
+            if (mem_ret) { wc('&'); place(at); wc(','); }
+            w("_t"); wu(id);
+            rest_of_args(e, true);
+            wc(')');
+            return;
+        }
         if (e->fn) { use(e->fn); if (e->t->k == TY_CLASS) need_type(e->t, true); wn(link_name(e->fn)); } else { need_type(e->t, true); val(e->b); }
         wc('(');
         bool any = false;
@@ -982,6 +999,9 @@
             case E_STMTS: statements_c(e); return;
             case E_BUILTIN: builtin_c(e); return;
             case E_NEW: new_c(e); return;
+            case E_SHIFT: shift_c(e); return;
+            case E_DYNAMIC: dynamic_c(e); return;
+            case E_TYPEID: lval(e); return;
             case E_DELETE: delete_c(e); return;
             case E_MEMBER: case E_DEREF: case E_TEMP: lval(e); return;
             case E_STR: string_c(e); return;
@@ -1036,6 +1056,7 @@
             case E_FUNC: wn(address_name(e->fn)); return;
             case E_STR: w("(("); type(ptr(e->t)); wc(')'); string_c(e); wc(')'); return;
             case E_DEREF: val(e->a); return;
+            case E_TYPEID: typeid_c(e); return;
             case E_MEMBER: w("(&"); lval(e); wc(')'); return;
             case E_TEMP: { wc('('); const uint32_t id = to_temp(e->a); w("&_t"); wu(id); wc(')'); return; }
             case E_COND: if (!e->vc) break; wc('('); val(e->a); wc('?'); addr(e->b); wc(':'); addr(e->c); wc(')'); return;
@@ -1045,6 +1066,13 @@
                 const uint32_t id = new_temp(ptr(e->a->t));
                 if (e->k == E_ASSIGN && partial(e)) {
                     w("(_t"); wu(id); wc('='); addr(e->a); wc(',');
+                    if (e->b->vc) {   // from where it is; a temporary would be destroyed later
+                        const uint32_t at = new_temp(ptr(e->a->t));
+                        w("_t"); wu(at); w("=(void*)"); addr(e->b); wc(',');
+                        if (!e->a->t->cls->empty) { w("__builtin_memmove(_t"); wu(id); w(",_t"); wu(at); wc(','); wu(e->a->t->cls->used); w("),"); }
+                        w("_t"); wu(id); wc(')');
+                        return;
+                    }
                     const uint32_t from = to_temp(e->b);
                     if (!e->a->t->cls->empty) { w("__builtin_memcpy(_t"); wu(id); w(",&_t"); wu(from); wc(','); wu(e->a->t->cls->used); w("),"); }
                     w("_t"); wu(id); wc(')');
@@ -1118,9 +1146,20 @@
         }
         w("_t"); wu(id); w(";})");
     }
+    // A pointer to a base or a derived class, or null
+    __device__ __noinline__ void shift_c(Expr* e) {
+        const uint32_t id = new_temp(ptr(basic[TY_VOID]));
+        w("(_t"); wu(id); w("=(void*)"); val(e->a); w(",("); type(e->t); w(")(_t"); wu(id); w("?(void*)((char*)_t"); wu(id);
+        if (e->v < 0) { wc('-'); wu((uint64_t)-e->v); } else { wc('+'); wu((uint64_t)e->v); }
+        w("):0))");
+    }
     __device__ __noinline__ void delete_c(Expr* e) {
         const uint32_t id = new_temp(e->a->t);
         w("({_t"); wu(id); wc('='); val(e->a); w(";if(_t"); wu(id); w("){");
+        if (e->flag && !e->post && e->t2->cls->dtor && e->t2->cls->dtor->is_virtual && !e->t2->cls->is_final) {
+            w("((void(*)(void*))(*(const void***)_t"); wu(id); w(")["); wu(e->t2->cls->dtor->vslot + 1); w("])((void*)_t"); wu(id); w(");}(void)0;})");
+            return;
+        }
         if (e->flag) {
             Func* d = dtor_of(e->t2->cls);
             use(d);
@@ -1133,7 +1172,7 @@
             }
             wn(link_name(d)); w("(_t"); wu(id); w(");");
         }
-        use(e->fn); wn(link_name(e->fn)); w("((void*)_t"); wu(id); w(");}(void)0;})");
+        use(e->fn); wn(link_name(e->fn)); w("((void*)_t"); wu(id); if (e->fn->t->nargs > 1) { wc(','); wu(size_of(e->t2)); } w(");}(void)0;})");
     }
 
     // ---- statements
@@ -1357,9 +1396,14 @@
                 if (m->is_bits && !m->name) continue;
                 Expr* x = ex(E_MEMBER, is_ref(m->t) ? m->t : qual(m->t, other->t->cv), other->vc, tok, other);
                 x->field = m;
+                abstract_ok = m->is_base;
                 f->ctor_inits[i] = is_ref(m->t) ? ex(E_BOUND, m->t, 0, tok, object(x)) : m->t->k == TY_ARRAY ? array_copy(x, m->t, tok) : convert(x, m->t->unq);
+                abstract_ok = false;
             }
-        } else if (f->synth == SY_ASSIGN || f->synth == SY_MOVE_ASSIGN) {
+        } else if (f->synth == SY_DEFAULT) constructor_inits(f);
+        else if (f->synth == SY_ASSIGN || f->synth == SY_MOVE_ASSIGN) {
+            const bool was = no_dispatch;
+            no_dispatch = true;
             for (uint32_t i = 0; i < c->nfields && !bad(); i++) {
                 Field* m = c->fields[i];
                 if (m->is_bits && !m->name) continue;
@@ -1369,6 +1413,7 @@
                 if (m->t->k == TY_ARRAY) array_assign(l, y, x, m->t, tok);
                 else push(l, st(ST_EXPR, tok, assign(P_ASSIGN, y, x, tok)));
             }
+            no_dispatch = was;
             Stmt* r = st(ST_RETURN, tok, ex(E_BOUND, f->t->base, 0, tok, self));
             if (!is_void(f->t->base)) push(l, r);
         }
@@ -1433,14 +1478,18 @@
                 self.fn = f;
                 Place at{};
                 at.k = PL_THIS; at.v = &self;
+                bool tables = !f->ret_expr && f->cls->dynamic;
                 if (f->ret_expr) { put(&at, f->ret_expr); w(";\n"); finish_temps(temps); }
                 else for (uint32_t i = 0; i < f->nctor_inits; i++) if (f->ctor_inits[i]) {
+                    if (tables && !f->cls->fields[i]->is_base) { set_tables(f); tables = false; }
                     Place q{};
                     q.k = PL_FIELD; q.up = &at; q.f = f->cls->fields[i];
                     put(&q, f->ctor_inits[i]); w(";\n");
                     finish_temps(temps);
                 }
+                if (tables) set_tables(f);
             }
+            if (f->kind == F_DTOR) set_tables(f);
             if (f->code) block_c(f->code);
             if (f->kind == F_DTOR) {
                 Class* c = f->cls;
@@ -1469,6 +1518,7 @@
         w("}\n");
         if (f->at.constructor) { w("static void(*const _init"); wu(++next_id); w(")(void) __attribute__((section(\".init_array\"),used))="); wn(link_name(f)); w(";\n"); }
         // a constructor or destructor that a class of another file derives from
+        for_others(f);
         if ((f->kind == F_CTOR || f->kind == F_DTOR) && visible(f) && !hidden_scope(f->scope)) {
             signature(f, true, function_name(f, true));
             wc('{'); wn(link_name(f)); wc('('); wn(link_name(this_var(f)));
@@ -1505,7 +1555,7 @@
         for (Func* f = all_functions; f; f = f->next) n++;
         Func** l = make<Func*>(n + 1);
         for (Func* f = all_functions; f; f = f->next) l[--n] = f;
-        for (uint32_t i = 0; l[i] && !bad(); i++) if (l[i]->body && !dependent(l[i]) && ((visible(l[i]) && !hidden_scope(l[i]->scope)) || l[i]->at.used || l[i]->at.constructor)) use(l[i]);
+        for (uint32_t i = 0; l[i] && !bad(); i++) if ((l[i]->body || l[i]->outside) && !dependent(l[i]) && ((visible(l[i]) && !hidden_scope(l[i]->scope)) || l[i]->at.used || l[i]->at.constructor)) use(l[i]);
         while (wanted_first && !bad()) { Func* f = wanted_first; wanted_first = f->wnext; if (!wanted_first) wanted_last = nullptr; write_function(f); }
         o = &text_code;
         for (uint32_t i = 0; i < addressed.n && !bad(); i++) {

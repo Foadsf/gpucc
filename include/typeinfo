@@ -1,0 +1,37 @@
+#ifndef _GPUCC_TYPEINFO
+#define _GPUCC_TYPEINFO
+#include <exception>
+
+namespace std {
+size_t _Hash_bytes(const void*, size_t, size_t);
+class type_info {   // as the C++ library has it
+public:
+    virtual ~type_info();
+    const char* name() const noexcept { return __name[0] == '*' ? __name + 1 : __name; }
+    bool before(const type_info& o) const noexcept { return __name[0] == '*' && o.__name[0] == '*' ? __name < o.__name : __builtin_strcmp(__name, o.__name) < 0; }
+    bool operator==(const type_info& o) const noexcept { return __name == o.__name || (__name[0] != '*' && __builtin_strcmp(__name, o.name()) == 0); }
+    bool operator!=(const type_info& o) const noexcept { return !(*this == o); }
+    size_t hash_code() const noexcept { return _Hash_bytes(name(), __builtin_strlen(name()), 0xc70f6907ul); }
+    virtual bool __is_pointer_p() const;
+    virtual bool __is_function_p() const;
+    virtual bool __do_catch(const type_info* type, void** object, unsigned outer) const;
+    type_info(const type_info&) = delete;
+    type_info& operator=(const type_info&) = delete;
+protected:
+    const char* __name;
+};
+class bad_cast : public exception {
+public:
+    bad_cast() noexcept { }
+    virtual ~bad_cast() noexcept;
+    virtual const char* what() const noexcept;
+};
+class bad_typeid : public exception {
+public:
+    bad_typeid() noexcept { }
+    virtual ~bad_typeid() noexcept;
+    virtual const char* what() const noexcept;
+};
+}
+
+#endif

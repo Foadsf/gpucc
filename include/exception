@@ -1,0 +1,23 @@
+#ifndef _GPUCC_EXCEPTION
+#define _GPUCC_EXCEPTION
+#include <cstddef>
+
+namespace std {
+class exception {   // the functions are in the C++ library
+public:
+    exception() noexcept { }
+    exception(const exception&) = default;
+    exception& operator=(const exception&) = default;
+    virtual ~exception() noexcept;
+    virtual const char* what() const noexcept;
+};
+class bad_exception : public exception {
+public:
+    bad_exception() noexcept { }
+    virtual ~bad_exception() noexcept;
+    virtual const char* what() const noexcept;
+};
+[[noreturn]] void terminate() noexcept;
+}
+
+#endif

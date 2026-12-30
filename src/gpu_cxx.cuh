@@ -129,10 +129,20 @@ struct Field {
     uint32_t off, bit, width;   // width 0: no bit field
     uint32_t init;              // token of the default value
     uint32_t index, align, cell;
-    bool     is_base, is_bits, anon, is_mutable;
+    bool     is_base, is_bits, anon, is_mutable, is_public;   // is_public: for bases
     bool     shares;            // others may use the end of it: a base, or [[no_unique_address]]
     Class*   cls;
 };
+template <class T> struct List {   // grows in the arena
+    T*       p;
+    uint32_t n, cap;
+};
+
+// The tables for virtual functions, see gpu_cxx_virtual.cuh
+struct VSlot { Func *sig, *fn; uint8_t part; };                 // sig: the callers' type; part 1: the destructor that frees the memory
+enum { VE_NUMBER, VE_TYPE, VE_FUNC };
+struct VEntry { uint8_t k, part; int64_t v; Func* fn; int64_t adjust, result; };
+struct VPoint { uint64_t off, index; };                         // where a pointer to the table is in the object, and to which entry
 struct Class {
     Name*     name;
     Type*     t;
@@ -148,7 +158,15 @@ struct Class {
     bool      copies_made;      // the implicit constructors that copy and move are declared
     uint32_t  id;
     uint64_t  cells;            // for constant expressions
-    bool      is_union, is_struct, complete, completing, closure, local, dynamic;
+    bool      is_union, is_struct, complete, completing, closure, local;
+    bool      dynamic, abstract, is_final;   // dynamic: has virtual functions
+    Field*    primary;          // the base whose pointer to the table is also that of this class
+    List<Func*> methods;        // in the order of their declaration
+    List<VSlot> slots;
+    List<VEntry> table;
+    List<VPoint> points;
+    Func*     key;              // the file that defines this function has the table
+    Name*     vtable;
     bool      ctors, user_copy, user_dtor, user_assign, defaults;   // declared by the program; `defaults`: members with initial values
     bool      generic;          // closure with auto parameters
     uint8_t   emitted;
@@ -224,6 +242,9 @@ struct Func {
     Class*   invoker_of;
     Expr*    ret_expr;
     bool     declared_inline;
+    bool     is_virtual, is_pure, is_override, is_final, outside;   // outside: `= default` behind the class
+    uint32_t vslot;             // in the table of its class
+    Name*    deleter;           // the destructor that frees the memory, too
 };
 struct TParam {
     Name*    name;
@@ -253,7 +274,8 @@ struct Template {
 
 enum Ex : uint8_t {
     E_ERROR, E_INT, E_FLOAT, E_STR, E_NULL, E_VAR, E_FUNC, E_OVERLOADS, E_MEMBER, E_DEREF, E_ADDR, E_DECAY, E_UN, E_BIN, E_ASSIGN, E_INCDEC, E_COND, E_COMMA,
-    E_CALL, E_CAST, E_TEMP, E_LIST, E_AGG, E_CTOR, E_LAMBDA, E_STMTS, E_BUILTIN, E_ZERO, E_NEW, E_DELETE, E_TYPE, E_BOUND, E_COPY, E_DEFER, E_THROW
+    E_CALL, E_CAST, E_TEMP, E_LIST, E_AGG, E_CTOR, E_LAMBDA, E_STMTS, E_BUILTIN, E_ZERO, E_NEW, E_DELETE, E_TYPE, E_BOUND, E_COPY, E_DEFER, E_THROW,
+    E_SHIFT, E_TYPEID, E_DYNAMIC
 };
 struct Expr {
     uint8_t   k, op, vc;        // vc: 0 a value, 1 an lvalue, 2 an xvalue
@@ -298,11 +320,6 @@ struct Result {
     uint32_t note_at;
     char     msg[300];
     uint64_t out, out_len;      // the C text, from the start of the memory
-};
-
-template <class T> struct List {   // grows in the arena
-    T*       p;
-    uint32_t n, cap;
 };
 
 struct Compiler {
@@ -755,6 +772,7 @@ struct Compiler {
 #include "gpu_cxx_stmt.cuh"
 #include "gpu_cxx_eval.cuh"
 #include "gpu_cxx_emit.cuh"
+#include "gpu_cxx_virtual.cuh"
 
     __device__ __noinline__ void run(const char* text, uint32_t len, char* memory, uint64_t memory_cap, Result* r) {
         mem = memory; used = 0; cap = memory_cap; res = r; src = text; src_len = len; pack_at = -1;

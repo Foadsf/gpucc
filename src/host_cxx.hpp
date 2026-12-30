@@ -24,8 +24,8 @@ inline bool rewrite(const char* s, size_t n, std::string& out) {
         if (c == '/' && i + 1 < n && s[i + 1] == '/') {
             while (i < n && s[i] != '\n') i += s[i] == '\\' && i + 1 < n ? 2 : 1;
         } else if (c == '/' && i + 1 < n && s[i + 1] == '*') {
-            const char* e = i + 2 < n ? (const char*)memmem(s + i + 2, n - i - 2, "*/", 2) : nullptr;
-            i = e ? (size_t)(e - s) + 2 : n;
+            const size_t e = i + 2 < n ? std::string_view(s, n).find("*/", i + 2) : std::string_view::npos;   // Windows has no memmem
+            i = e != std::string_view::npos ? e + 2 : n;
         } else if (c == '"' || c == '\'') {
             for (i++; i < n && s[i] != c && s[i] != '\n'; i++) if (s[i] == '\\') i++;
             i++;

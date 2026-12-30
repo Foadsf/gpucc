@@ -52,3 +52,27 @@ Half half(float f) { Half h; h.f = f; h.d = 2 * f; return h; }
 Pads pads(long l) { Pads p; p.l = l; return p; }
 void copy_base(Closed& to, const Closed& from) { to = from; }
 int through(int (*f)(Nothing, int, Half), int x) { return f(Nothing(), x, half(1.5f)); }
+
+namespace virt {
+int gone;
+Shape::~Shape() { gone += 1; }
+Named::~Named() { gone += 10; }
+const char* Named::name() const { return "named"; }
+Square::Square(int n) : side(n) { }
+Square::~Square() { gone += 100; }
+int Square::area() const { return side * side; }
+Square* Square::twin() const { return new Square(side + 10); }
+Big Square::big(Big b, int k) { b.v[1] = b.v[0] * k + side; return b; }
+const char* Square::name() const { return "square"; }
+int Square::extra(float f, double d) const { return (int)(f * d) + side; }
+Lead::Lead() : d(2.5) { plain = 4; }
+int Lead::f() const { return plain * 10 + (int)d; }
+Shape* make_shape(int kind, int n) { if (kind) return new Deep(n); return new Square(n); }
+Named* make_named(int kind) { if (kind == 0) return new Named; if (kind == 1) return new Holder<double>(1.5); if (kind == 2) return new Holder<Named*>(nullptr); return new Deep(3); }
+Inline* make_inline(int n) { if (n) return new Deep(n); return new Inline; }
+Late* make_late() { return new Late; }
+int visit(const Shape& s, Named* n, Inline* i) { return s.area() * 1000 + n->version() * 100 + n->name()[0] + i->one() * i->two(); }
+const std::type_info& type_of(int which) { static const Square s(1); const Shape& r = s; switch (which) { case 0: return typeid(r); case 1: return typeid(Shape); case 2: return typeid(Deep*); case 3: return typeid(const Holder<double>); case 4: return typeid(Late); case 5: return typeid(Kind); case 6: return typeid(int (*)(char)); case 7: return typeid(Inline); default: return typeid(int); } }
+bool is_square(Shape* s) { return typeid(*s) == typeid(Square); }
+Inline* cross(Shape* s) { return dynamic_cast<Inline*>(s); }
+}
