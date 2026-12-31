@@ -48,6 +48,7 @@ enum { SYS_FUTEX = 202, SYS_SETAFFINITY = 203, SYS_GETAFFINITY = 204, FUTEX_WAIT
 
 static int processors = 1;
 static int running = 1;          // threads in teams
+static int looking;              // threads without work that are not asleep, but for the first moments
 static long spin = 300000, spin_crowded = 100;   // how often to look before going to sleep; the second if there are more threads than processors
 
 static long patience(void) { return peek(&running) > processors ? spin_crowded : spin; }
@@ -634,6 +635,7 @@ static void after_fork(void) {
     idle_lock = 0;
     idle = 0;
     running = 1;
+    looking = 0;
     if (!self || self->team->level) return;
     self->thread->nkept = 0;
     self->thread->teams = 0;
@@ -641,10 +643,33 @@ static void after_fork(void) {
 
 static void barrier(Member* m);
 
+// Waits for work. After a region with many threads, those that the next ones have no use for must not take the processors
+// from the others.
+static void dock(Thread* t) {
+    int counted = 0;
+    long looks = 0, left = patience();
+    while (!get(&t->busy)) {
+        if (left > 0) {
+            left--;
+            pause_cpu();
+            if (++looks % 1024) continue;
+            if (!counted) { counted = 1; add(&looking, 1); }
+            if (peek(&running) + peek(&looking) > processors) left = 0;
+            continue;
+        }
+        if (counted) { counted = 0; sub(&looking, 1); }
+        add(&t->bell.asleep, 1);
+        const int ticks = __atomic_load_n(&t->bell.ticks, __ATOMIC_SEQ_CST);
+        if (!get(&t->busy)) call(SYS_FUTEX, (long)&t->bell.ticks, FUTEX_WAIT_PRIVATE, ticks);
+        sub(&t->bell.asleep, 1);
+    }
+    if (counted) sub(&looking, 1);
+}
+
 static void* work(void* p) {
     Thread* t = p;
     for (;;) {
-        WAIT_UNTIL(&t->bell, get(&t->busy));
+        dock(t);
         Member* m = t->job;
         begin_member(m, m->team, m->id, t);
         choose_place(m, m->team->parent, m->team->n, m->team->bind);

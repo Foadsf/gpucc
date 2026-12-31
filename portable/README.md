@@ -132,9 +132,9 @@ and `<omp.h>` need:
   tasks below its own, not only with direct children.
 * A program may `fork` after a parallel region and use OpenMP in the child, where `libgomp` hangs.
 * Threads have the stack size of the first thread (`ulimit -s`), not the 128 KB of musl.
-* With two threads on the two cores of a laptop, a barrier takes 0.4 µs (`libgomp`: 0.9) and a task of a recursive function 0.27 µs
-  (0.62). A thread that makes many empty tasks for others needs 0.47 µs for each (0.17). A nested region takes 1.3 µs (49), or about
-  as long as with `libgomp` if `OMP_PLACES` binds the threads (150). `scripts/openmp_speed.c` measures this.
+* With two threads on the two cores of a laptop, a barrier takes 0.28 µs (`libgomp`: 0.61) and a task of a recursive function 0.16 µs
+  (0.48). A thread that makes many empty tasks for others needs 0.28 µs for each (0.12). A nested region with bound threads
+  (`OMP_PLACES=cores`) takes 82 µs (60); with four threads that are not bound, 1 µs (20). `scripts/openmp_speed.c` measures this.
 * It is for objects of gpucc. Those of gcc and clang call more functions than it has; the linker then names what is missing.
 
 ## Kernels for GPUs: OpenCL C to SPIR-V
