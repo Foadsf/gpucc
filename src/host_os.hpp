@@ -318,4 +318,6 @@ inline const gpucc_embedded_file* find(const char* name) {
 }
 inline bool is_path(const std::string& p) { return p.compare(0, strlen(ROOT), ROOT) == 0 && p.size() > strlen(ROOT); }
 inline const gpucc_embedded_file* find_path(const std::string& p) { return is_path(p) ? find(p.c_str() + strlen(ROOT) + 1) : nullptr; }
+// The C library inside this executable, in the form of a --sysroot, or "" if there is none
+inline std::string libc() { return find("libc/include/stdio.h") && find("libc/lib/libc.a") ? std::string(ROOT) + "/libc" : ""; }
 }  // namespace embedded

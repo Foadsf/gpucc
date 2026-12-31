@@ -37,4 +37,5 @@ own $flags -c --emit-archive "$out/lib/libc.a" $files || exit 1
 own $flags -c --outdir "$out/lib" crt/crt1.c crt/$arch/crti.s crt/$arch/crtn.s || exit 1
 for l in m pthread rt dl util resolv crypt xnet; do printf '!<arch>\n' > "$out/lib/lib$l.a"; done
 rm -rf "$out/private"
+cp COPYRIGHT "$out/"
 echo "musl.sh: $(echo "$files" | wc -l) files of musl $(cat VERSION) compiled, assembled and archived by gpucc: $out"

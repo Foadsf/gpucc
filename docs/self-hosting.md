@@ -16,7 +16,7 @@ and 3 must be identical byte for byte, for each target, and the test suites must
 | C++ library | the headers, in `include/`, and what is under them: `new`, exceptions and `type_info`, in `include/support/` | libstdc++ takes the place of the latter where it is installed |
 | Assembler | yes, for x86-64, also for files (`.s`) | files that need the preprocessor (`.S`) or macros |
 | Linker | yes, for static programs (`src/host_link.hpp`) | the system's `cc` for programs with shared libraries |
-| C library | yes, musl 1.2.5 from its source (`scripts/musl.sh`) | glibc or that of the system, unless `--sysroot` names the one by gpucc |
+| C library | yes, musl 1.2.5 from its source (`scripts/musl.sh`) | glibc or that of the system, where there is one, unless `-mmusl` asks for the one inside gpucc |
 | Processors | x86-64 | the releases for ARM, RISC-V and PowerPC come from zig, and there gpucc still makes x86-64 code |
 | File formats | ELF | PE (Windows) and Mach-O (macOS) come from zig |
 
@@ -40,9 +40,12 @@ Each step ends with something that can be checked, and is useful alone.
    for 128-bit integers and complex numbers is in `include/support/arith.c`, which gpucc compiles when a program needs it.
    What is under C++ is there in the same way: `cxx.cpp` (`new`, `dynamic_cast`, exceptions), `types.c` (`type_info` of the
    built-in types) and `unwind.c`, which reads `.eh_frame`. Code of g++ and clang++ prints the same with them as with libstdc++.
-   `SYSROOT=DIR sh scripts/bootstrap.sh ...` runs the three stages with both, so **the gpucc that comes out has no code of any
-   other compiler in it**, and passes all tests. The CI checks this too.
-   Still open: the C library inside the executable, so that one file makes programs on a system without any development package.
+   `make -f portable/Makefile full MUSL_SOURCE=...` puts that library **inside the executable**, so one file makes C and C++
+   programs on a system without any development package, or without anything at all (`scripts/nothing.sh`).
+   `LIBC=-mmusl sh scripts/bootstrap.sh ...` runs the three stages with what is inside, so **the gpucc that comes out has no code
+   of any other compiler in it**. It passes all tests, has the same library inside, and makes that library again with the same
+   bytes. The CI checks all this, and that gpucc writes the same programs on every system it runs on.
+   Still open: OpenMP programs need GCC's `libgomp`, and real x87 `long double` is missing.
 4. **More processors:** AArch64 first, then RISC-V 64 and PowerPC 64. The intermediate code of generator D is the place
    to start from. *Check: the test suites under QEMU, and the three stages for each.*
 5. **More systems:** PE with import tables for Windows, Mach-O with a signature for macOS, FreeBSD. *Check: the tests under

@@ -15,7 +15,8 @@ LDFLAGS  ?= -pthread
 INC      := -Iportable/include -I$(GEN)
 # HOSTCC builds the two tools that run during the build.
 HOSTCC   ?= $(CC)
-# MUSL: installed musl headers for x86_64, to embed for machines that have no C library headers for the target.
+# MUSL: the C library to put inside the executable, as scripts/musl.sh makes it, for -mmusl and for machines without one.
+# `make full` makes it first.
 MUSL     ?=
 
 HDRS := $(patsubst src/%,$(GEN)/%,$(wildcard src/*.cuh src/*.hpp))
@@ -23,8 +24,9 @@ UNITS := frontend arch_abc arch_d arch_spirv arch_cxx main
 OBJS := $(UNITS:%=$(B)/%.o) $(B)/gpurt.o $(B)/lex_opencl.o $(B)/embedded.o
 RT   := portable/include/gpurt.h portable/include/cuda_runtime.h portable/include/cub/cub.cuh portable/include/lex_offload.h portable/include/lex_device.h src/host_os.hpp
 INCLUDED := $(wildcard include/*.h include/bits/*.h include/sys/*.h include/sycl/*.hpp include/CL/*.hpp include/support/*.c include/support/*.cpp) $(filter-out %.h include/bits include/sys include/sycl include/CL include/support,$(wildcard include/*))
-EMBED := $(foreach f,$(INCLUDED),$(f)=$(f)) lexer.spv=portable/spirv/lexer.spv \
-         $(if $(MUSL),$(foreach f,$(shell find $(MUSL) -name '*.h'),$(f:$(MUSL)/%=libc/%)=$(f)))
+EMBED := $(foreach f,$(INCLUDED),$(f)=$(f)) lexer.spv=portable/spirv/lexer.spv LICENSE=LICENSE
+# $(call libc,DIR): the files of a C library
+libc  = $(foreach f,$(shell find $(1) -type f),$(f:$(1)/%=libc/%)=$(f))
 
 .DELETE_ON_ERROR:
 all: $(B)/gpucc$(EXE)
@@ -37,7 +39,7 @@ $(B)/chevron: portable/tools/chevron.c | $(GEN)
 $(B)/embed: portable/tools/embed.c | $(GEN)
 	$(HOSTCC) -std=c99 -O2 -Wall -Wextra $< -o $@
 $(B)/embedded.c: $(B)/embed $(INCLUDED) portable/spirv/lexer.spv
-	$(B)/embed $@ $(EMBED)
+	$(B)/embed $@ $(EMBED) $(if $(MUSL),$(call libc,$(MUSL)))
 $(B)/embedded.o: $(B)/embedded.c
 	$(CC) $(EXTRA) -c $< -o $@
 $(B)/lex_opencl.o: portable/src/lex_opencl.c portable/include/lex_device.h portable/include/cl_dyn.h | $(GEN)
@@ -66,6 +68,16 @@ test: all
 # musl, a C library, made by gpucc alone, and programs with it. MUSL_SOURCE is the unpacked source of musl 1.2.5, https://musl.libc.org
 libc: all
 	sh scripts/libc.sh $(B)/gpucc $(MUSL_SOURCE) $(B)/test
+# gpucc with that library inside, so that this one file makes programs on any system
+full: $(B)/full/gpucc$(EXE)
+$(B)/full/musl/lib/libc.a: $(B)/gpucc$(EXE) scripts/musl.sh
+	GPURT_WORKERS=1 sh scripts/musl.sh $< $(MUSL_SOURCE) $(B)/full/musl
+$(B)/full/embedded.c: $(B)/full/musl/lib/libc.a $(B)/embed $(INCLUDED) portable/spirv/lexer.spv
+	$(B)/embed $@ $(EMBED) $(call libc,$(B)/full/musl)
+$(B)/full/embedded.o: $(B)/full/embedded.c
+	$(CC) $(EXTRA) -c $< -o $@
+$(B)/full/gpucc$(EXE): $(OBJS:$(B)/embedded.o=$(B)/full/embedded.o)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 # On the devices of this computer; with NEED=need everything has to be there.
 hpc: all
 	sh scripts/hpc.sh $(B)/gpucc $(NEED)
@@ -73,7 +85,7 @@ hpc: all
 clean:
 	rm -rf $(B)
 
-.PHONY: all test libc hpc clean
+.PHONY: all test libc full hpc clean
 .SECONDARY:
 
 # ---- PCUDA: the same kernels through AdaptiveCpp's generic compiler (SPIR-V, PTX, GCN, host).

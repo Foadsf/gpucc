@@ -183,23 +183,28 @@ struct Linker {
     }
 
     // ------------------------------------------------------------ files
-    const std::string* read(const std::string& path) {
+    bool read(const std::string& path, std::string_view& to) {
+        if (const gpucc_embedded_file* e = embedded::find_path(path)) { to = std::string_view((const char*)e->data, e->size); return true; }
         FILE* f = fopen(path.c_str(), "rb");
-        if (!f) return nullptr;
+        if (!f) return false;
         std::unique_ptr<std::string> s(new std::string);
         fseek(f, 0, SEEK_END);
         const long n = ftell(f);
         fseek(f, 0, SEEK_SET);
-        if (n < 0) { fclose(f); return nullptr; }
+        if (n < 0) { fclose(f); return false; }
         s->resize((size_t)n);
         const bool ok = !n || fread(&(*s)[0], 1, (size_t)n, f) == (size_t)n;
         fclose(f);
-        if (!ok) return nullptr;
+        if (!ok) return false;
         contents.push_back(std::move(s));
-        return contents.back().get();
+        to = *contents.back();
+        return true;
     }
 
-    static bool exists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG; }
+    static bool exists(const std::string& p) {
+        struct stat st;
+        return embedded::is_path(p) ? embedded::find_path(p) != nullptr : stat(p.c_str(), &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG;
+    }
 
     std::string find_library(const std::string& name) {   // what follows -l
         const std::string file = name[0] == ':' ? name.substr(1) : "lib" + name + ".a";
@@ -216,9 +221,8 @@ struct Linker {
     // An object, an archive, or a text in the language of linker scripts, as glibc's libm.a is one.
     void add(const std::string& path) {
         if (opened.count(path) && !whole) return;
-        const std::string* s = read(path);
-        if (!s) { error("cannot read " + path); return; }
-        const std::string_view d(*s);
+        std::string_view d;
+        if (!read(path, d)) { error("cannot read " + path); return; }
         if (begins(d, "\177ELF")) { object(path, d); drain(); return; }
         opened[path] = true;
         if (begins(d, "!<arch>\n") || begins(d, "!<thin>\n")) { archive(path, d); drain(); return; }
@@ -282,9 +286,7 @@ struct Linker {
         uint64_t from = at + 60;
         if (a.thin && !m.special) {
             const std::string p = n[0] == '/' ? m.name : a.path.substr(0, a.path.find_last_of('/') + 1) + m.name;
-            const std::string* s = read(p);
-            if (!s) { error("cannot read " + p + ", which " + a.path + " names"); return m; }
-            m.data = *s;
+            if (!read(p, m.data)) { error("cannot read " + p + ", which " + a.path + " names"); return m; }
             m.next = from;
             m.ok = true;
             return m;
@@ -1121,6 +1123,7 @@ struct Linker {
     std::string gcc_dir;   // of the newest gcc that has static libraries: start files, libgcc, libstdc++
     void find_system() {
         const std::string r = job.sysroot;
+        if (embedded::is_path(r)) { dirs.push_back(r + "/lib"); return; }
         for (const char* d : {"/usr/local/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/x86_64-linux-gnu/lib", "/usr/local/lib64", "/usr/lib64", "/lib64", "/usr/local/lib", "/usr/lib", "/lib"}) {
             std::error_code ec;
             if (std::filesystem::is_directory(r + d, ec)) dirs.push_back(r + d);
@@ -1144,7 +1147,7 @@ struct Linker {
 
     bool start_file(const char* name, bool needed) {
         for (const std::string& d : dirs) if (exists(d + "/" + name)) { add(d + "/" + name); return true; }
-        if (needed) error(std::string("the C library for static programs is not there: no ") + name + (job.sysroot.empty() ? "" : " under " + job.sysroot));
+        if (needed) error(std::string("the C library for static programs is not there: no ") + name + (!job.sysroot.empty() ? " under " + job.sysroot : embedded::libc().empty() ? "" : "; -mmusl takes the one inside gpucc"));
         return false;
     }
 

@@ -291,19 +291,29 @@ struct FileAsm {
         return false;
     }
 
+    // In the order of the names: that of a hash table depends on the C++ library, and so would the file.
+    template <class T> static std::vector<const typename T::value_type*> sorted(const T& table) {
+        std::vector<const typename T::value_type*> v;
+        for (const auto& e : table) v.push_back(&e);
+        std::sort(v.begin(), v.end(), [](const typename T::value_type* a, const typename T::value_type* b) { return a->first < b->first; });
+        return v;
+    }
+
     void finish(MiniElfBuilder& elf) {
         for (const Common& c : commons) {
             MiniElfSym& s = elf.syms[elf.intern_sym(c.name)];
             s.sec_idx = 0xfff2; s.value = c.align;   // SHN_COMMON: the value is the alignment
         }
-        for (const auto& d : syms.defs) {
+        for (const auto* dp : sorted(syms.defs)) {
+            const auto& d = *dp;
             if (d.first.compare(0, 2, ".L") == 0) continue;
             MiniElfSym& s = elf.syms[elf.intern_sym(d.first)];
             s.sec_idx = d.second.sec == FileSymbols::ABS ? 0xfff1 : (uint16_t)d.second.sec;
             s.value = d.second.off;
             s.bind = 0;
         }
-        for (const auto& a : attrs) {
+        for (const auto* ap : sorted(attrs)) {
+            const auto& a = *ap;
             // A name that is only declared matters if it is weak: then it may be missing. Others appear when used.
             if (!elf.sym_map.count(a.first) && !(a.second.named && a.second.bind == 2)) continue;
             MiniElfSym& s = elf.syms[elf.intern_sym(a.first)];
@@ -315,7 +325,9 @@ struct FileAsm {
             if (r.sym_idx >= 0 && (r.rtype == 19 || r.rtype == 21 || r.rtype == 22 || r.rtype == 23 || r.rtype == 34)) elf.syms[r.sym_idx].type = 6;
         for (const auto& z : sizes) { auto it = elf.sym_map.find(z.first); if (it != elf.sym_map.end()) elf.syms[it->second].size = z.second; }
         for (const auto& f : set_from) {   // a second name has the first one's kind
-            auto a = elf.sym_map.find(f.first), b = elf.sym_map.find(f.second);
+            std::string from = f.second;   // which may be a second name itself
+            for (size_t n = 0; n < set_from.size(); n++) { auto i = set_from.find(from); if (i == set_from.end()) break; from = i->second; }
+            auto a = elf.sym_map.find(f.first), b = elf.sym_map.find(from);
             if (a == elf.sym_map.end() || b == elf.sym_map.end()) continue;
             if (!elf.syms[a->second].type) elf.syms[a->second].type = elf.syms[b->second].type;
             if (!elf.syms[a->second].size) elf.syms[a->second].size = elf.syms[b->second].size;

@@ -24,7 +24,23 @@ env:
   MUSL_SHA256: a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
 
 jobs:
+  library:
+    name: C library for the inside of gpucc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: gpucc makes musl for its target
+        run: |
+          curl -sSfL --retry 5 "https://musl.libc.org/releases/$MUSL.tar.gz" -o musl.tar.gz
+          echo "$MUSL_SHA256  musl.tar.gz" | sha256sum -c
+          tar xzf musl.tar.gz
+          make -j4 -f portable/Makefile build-portable/full/musl/lib/libc.a MUSL_SOURCE="$MUSL"
+      - uses: actions/upload-artifact@v7
+        with: { name: library, path: build-portable/full/musl }
+
   executable:
+    needs: library
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -46,15 +62,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: pip install --user --break-system-packages ziglang==0.15.1
-      - name: C library headers for the target of gpucc
-        run: |
-          curl -sSfL "https://musl.libc.org/releases/$MUSL.tar.gz" -o "$RUNNER_TEMP/musl.tar.gz"
-          echo "$MUSL_SHA256  $RUNNER_TEMP/musl.tar.gz" | sha256sum -c
-          tar xf "$RUNNER_TEMP/musl.tar.gz" -C "$RUNNER_TEMP"
-          make -s -C "$RUNNER_TEMP/$MUSL" install-headers ARCH=x86_64 prefix="$RUNNER_TEMP/libc"
+      - uses: actions/download-artifact@v8
+        with: { name: library, path: library }
       - name: Build
         run: |
-          make -j4 -f portable/Makefile HOSTCC=cc MUSL="$RUNNER_TEMP/libc/include" EXE=${{ matrix.exe }} \
+          make -j4 -f portable/Makefile HOSTCC=cc MUSL=library EXE=${{ matrix.exe }} \
             CC="python3 -m ziglang cc -target ${{ matrix.target }}" CXX="python3 -m ziglang c++ -target ${{ matrix.target }}" \
             EXTRA="${{ matrix.extra }}" LDFLAGS="-pthread -s ${{ matrix.link }}"
           mkdir dist && cp build-portable/gpucc${{ matrix.exe }} dist/gpucc-${{ matrix.name }}${{ matrix.exe }}
@@ -140,7 +152,6 @@ jobs:
       - uses: actions/download-artifact@v8
         with: { pattern: out-*, path: outputs }
       - run: |
-          sudo apt-get install -qy musl-tools > /dev/null
           sh scripts/compare.sh outputs/out-linux-x86_64 $(ls -d outputs/* | grep -v 'linux-x86_64$')
 
   # No Mac: signed and merged with open tools as in github.com/Foadsf/floss-macos-gui-mwe, checked by scripts/macho.py.
@@ -193,7 +204,6 @@ jobs:
             cat $f.log; echo "$f: exit code $r"
             [ $r = 0 ] || { check -x || true; tail -n 30 $f.log; exit 1; }   # Darling ends the shell too when a program crashes
           done
-          sudo apt-get install -qy musl-tools > /dev/null
           sh scripts/compare.sh linux out-x86_64 out-universal
 
   real-mac:
@@ -234,15 +244,23 @@ jobs:
           python3 scripts/fuzz_link.py build-portable/boot/gpucc 1 300 test-boot/link
       - name: gpucc makes a C library, and programs with it that nothing else had a part in
         run: |
-          curl -fsSL --retry 5 -o musl.tar.gz https://musl.libc.org/releases/musl-1.2.5.tar.gz
-          echo "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4  musl.tar.gz" | sha256sum -c
+          curl -fsSL --retry 5 -o musl.tar.gz "https://musl.libc.org/releases/$MUSL.tar.gz"
+          echo "$MUSL_SHA256  musl.tar.gz" | sha256sum -c
           tar xzf musl.tar.gz
-          sh scripts/libc.sh build-portable/boot/gpucc musl-1.2.5 test-boot
-      - name: gpucc makes itself with that library, without any code of another compiler
+          sh scripts/libc.sh build-portable/boot/gpucc "$MUSL" test-boot
+      - name: gpucc with that library inside makes itself, without any code of another compiler
         run: |
-          SYSROOT=test-boot/libc/musl sh scripts/bootstrap.sh build-portable/boot/gpucc build-portable/gen build-portable/embedded.c build-portable/alone
+          make -f portable/Makefile full MUSL_SOURCE="$MUSL"
+          LIBC=-mmusl sh scripts/bootstrap.sh build-portable/full/gpucc build-portable/gen build-portable/full/embedded.c build-portable/alone
           if strings -a build-portable/alone/gpucc | grep "GCC: (\|GNU C Library"; then exit 1; fi
           LINK=-static sh scripts/test.sh build-portable/alone/gpucc test-alone
+          sh scripts/libc.sh build-portable/alone/gpucc -mmusl test-alone
+      - name: The library that it makes is the one inside it
+        run: |
+          GPURT_WORKERS=1 sh scripts/musl.sh build-portable/alone/gpucc "$MUSL" again
+          diff -r again build-portable/full/musl
+      - name: That one file makes programs where there is nothing else
+        run: sh scripts/nothing.sh build-portable/alone/gpucc
       - name: C++ objects link with those of clang++
         run: CXX=clang++ sh scripts/test.sh build-portable/gpucc test-clang
       - name: Same object files with the lexer on an OpenCL device (Mesa's, on the processor)
