@@ -34,6 +34,8 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
   `make -f portable/Makefile bootstrap`.
 * **A C library made by gpucc alone:** `scripts/musl.sh` compiles, assembles and archives musl 1.2.5.
   `--sysroot=DIR` then finds its headers and libraries.
+* **A C++ runtime of its own:** `new`, `dynamic_cast`, `type_info` and exceptions work without libstdc++ and libgcc. With it
+  and musl, `scripts/bootstrap.sh` makes a gpucc that has no code of any other compiler in it.
 * **Complex numbers** in C: all operators, `__real__` and `__imag__`, constants such as `2.0i`, `__builtin_complex`, static
   initial values, arguments and results as gcc passes them, `<complex.h>`, and `<tgmath.h>`. Before, `double _Complex` was
   silently a `double`.

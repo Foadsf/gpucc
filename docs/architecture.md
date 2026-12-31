@@ -76,7 +76,8 @@ the host code, for the system's compiler. `chevron --host` turns kernel definiti
 
 **Linking.** `host_link.hpp` reads objects and archives, settles which definition of each name counts (archive members come in when
 a name is still missing), lays out three segments, and applies the relocations. Accesses through tables become direct ones, since
-nothing moves in a static program.
+nothing moves in a static program. When names are missing that libgcc or libstdc++ would have, `support_for` says which files of
+`include/support` have them, and `main.cu` compiles those.
 
 ## 5. Source Layout
 
