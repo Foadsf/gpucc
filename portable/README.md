@@ -24,7 +24,7 @@ byte for byte the same object files, and CI compares them.
   `x86_64-linux-gnu-gcc` or similar elsewhere. `GPUCC_CC` names another one, `GPUCC_AS` another assembler, which
   only unusual inline assembly needs.
 * C library headers come from `--sysroot=DIR`, else from the machine if it is x86-64 Linux, else from musl 1.2.5
-  inside the executable. `-nostdinc "-I<gpucc>/libc"` asks for the latter.
+  inside the executable. `-nostdinc "-I<gpucc>/include" "-I<gpucc>/libc"` asks for the latter.
 * The macOS files have an ad-hoc signature, the Windows files none. Both systems may ask before they start a downloaded program.
 * The daemon needs Unix sockets and is not available on Windows. CI does not test it.
 
@@ -238,6 +238,9 @@ constructors with priorities, tables for debuggers.
 * Not there yet: shared libraries, programs at a random address (`-static-pie`), link-time optimization, `--gc-sections`, and merging of
   equal strings, so files are about 3 % bigger than those of GNU ld.
 * Without `-static`, the system's C compiler links, against its shared libraries.
+* Division of 128-bit integers, their conversion from and to floating-point numbers, and the difficult cases of complex
+  multiplication and division are calls to functions that libgcc has. Where there is no libgcc, gpucc's linker compiles its
+  own, `include/support/arith.c`. Their results are the same.
 
 `scripts/link.sh` compares it with the system's linker, `scripts/fuzz_link.py` gives it damaged files.
 
@@ -258,11 +261,11 @@ preprocessor (`.S`).
 
 ```sh
 sh scripts/musl.sh build-portable/gpucc musl-1.2.5 sysroot   # the unpacked source from https://musl.libc.org; 5 seconds
-build-portable/gpucc -nostdinc -I sysroot/include -static --sysroot=sysroot hello.c -o hello
+build-portable/gpucc -static --sysroot=sysroot hello.c -o hello
 ```
 
-No other compiler, assembler, linker or archiver takes part. The library has everything of musl but the 68 functions for
-complex numbers. `long double` is a `double` in it, as in musl for ARM, so here `printf("%Lf")` works with gpucc's
+No other compiler, assembler, linker or archiver takes part. The library has everything of musl, the
+functions of `<complex.h>` included. `long double` is a `double` in it, as in musl for ARM, so here `printf("%Lf")` works with gpucc's
 programs. Do not mix it with objects of other compilers that use `long double`. C++ programs need more than a C library,
 and get that from the system so far.
 
@@ -290,9 +293,10 @@ too deep, and every table that is full. Most tables are much larger than in the 
   encode itself, and refuse the others. The default, `D`, takes all of them.
 * An atomic parameter of a function is an ordinary variable inside it.
 * `long double` is calculated as `double`. Do not pass one to functions by another compiler, `printf("%Lf")` included.
-* `__int128` can be stored, converted and shifted. All other arithmetic uses only its low 64 bits, and a program with `-x` or
-  `~x` of one crashes.
-* There are no complex numbers. Headers can declare functions with them, all other uses are refused.
+* Complex numbers are floating-point numbers, and for C only: `int _Complex` and complex numbers in C++ are refused.
+  `long double _Complex` has the precision of `double`, and like `long double` it must not go to functions by another compiler.
+* In C, of the `__builtin_` functions that stand for one of the C library, only those for memory and `strlen` are known, so
+  not `__builtin_fabs` or `__builtin_sqrt`. A program with one of the others does not link.
 * Parameters and compound literals with an alignment above 16 are not aligned. Variables and members are.
 * Arrays are limited to 2 GB.
 * `-E`, `-S` and `-M` are not supported. The optimization options are accepted and ignored.
