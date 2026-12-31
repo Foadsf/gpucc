@@ -1,0 +1,47 @@
+#ifndef _GPUCC_THREAD
+#define _GPUCC_THREAD
+#include <chrono>
+#include <exception>
+#include <pthread.h>
+#include <sched.h>
+#include <stdexcept>
+#include <unistd.h>
+#include <utility>
+
+namespace std {
+inline namespace __gpucc {
+// The function gets no arguments: a lambda can hold them.
+class thread {
+    pthread_t t;
+    bool      on;
+    template <class F> static void* run(void* p) { F* f = (F*)p; (*f)(); delete f; return nullptr; }
+public:
+    using native_handle_type = pthread_t;
+    thread() noexcept : t(), on(false) {}
+    template <class F> explicit thread(F f) : t(), on(true) {
+        F* own = new F(std::move(f));
+        if (pthread_create(&t, nullptr, &thread::template run<F>, own) != 0) { on = false; delete own; throw runtime_error("std::thread: no more threads"); }
+    }
+    thread(thread&& o) noexcept : t(o.t), on(o.on) { o.on = false; }
+    thread& operator=(thread&& o) noexcept { if (on) terminate(); t = o.t; on = o.on; o.on = false; return *this; }
+    thread(const thread&) = delete;
+    thread& operator=(const thread&) = delete;
+    ~thread() { if (on) terminate(); }
+    bool joinable() const noexcept { return on; }
+    void join() { pthread_join(t, nullptr); on = false; }
+    void detach() { pthread_detach(t); on = false; }
+    pthread_t native_handle() { return t; }
+    static unsigned hardware_concurrency() noexcept { const long n = sysconf(_SC_NPROCESSORS_ONLN); return n > 0 ? (unsigned)n : 0u; }
+};
+}
+namespace this_thread {
+inline void yield() noexcept { sched_yield(); }
+template <class R, class P> void sleep_for(const chrono::duration<R, P>& d) {
+    const int64_t n = chrono::duration_cast<chrono::nanoseconds>(d).count();
+    if (n <= 0) return;
+    struct timespec t = {(time_t)(n / 1000000000), (long)(n % 1000000000)};
+    while (nanosleep(&t, &t) != 0) {}
+}
+}
+}
+#endif

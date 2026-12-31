@@ -10,14 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <unistd.h>
-#include <fcntl.h>
-#include <spawn.h>
-#include <sys/wait.h>
+#include "host_os.hpp"
 #include <thread>
 #include <atomic>
 
-extern char** environ;
 
 // ============================================================
 // Hybrid Host GAS `.s` Serializer + Fast posix_spawn `/usr/bin/as` Driver
@@ -73,34 +69,6 @@ static inline void app_hex2(std::string& out, uint8_t b) {
     out.push_back(H[b >> 4]);
     out.push_back(H[b & 15]);
 }
-
-// ============================================================
-// Compact GPU-Packed Mini-GAS Descriptors (ZERO h_src_wave / syms D2H!)
-// ============================================================
-struct MiniFuncDesc {
-    uint32_t sym_id;
-    uint32_t name_off;
-    uint32_t name_len;
-    uint32_t sec_off;          // 0 if standard .text
-    uint32_t sec_len;          // 0 if standard .text
-    uint32_t op_off;           // index into packed mini_ops
-    uint32_t op_len;
-    uint8_t  linkage;
-    uint8_t  is_weak;
-    uint8_t  used_callee_mask;
-    uint8_t  pad;
-    int32_t  callee_save_base;
-};
-
-struct MiniAliasDesc {
-    uint32_t name_off;
-    uint32_t name_len;
-    uint32_t tgt_off;
-    uint32_t tgt_len;
-    uint8_t  linkage;
-    uint8_t  is_weak;
-    uint16_t pad;
-};
 
 struct MiniTuSlice {
     uint32_t tu_id;
@@ -375,7 +343,15 @@ static inline void emit_ir_func_body(
                 append_asm_text(out, o.imm);
                 out.append("#NO_APP\n", 8);
                 break;
-            default: break;
+            case IR_EH_MARK:    // see host_eh.hpp
+                out.append("\t.reloc ., R_X86_64_NONE, "); app_u64(out, (uint32_t)o.imm); out.push_back('\n');
+                break;
+            case IR_EH_LAND:    // always with four bytes of offset, like the other code generators
+                out.append("\tleaq.d32 "); app_i64(out, (int32_t)o.imm); out.append("(%rbp), %rsp\n");
+                break;
+            default:            // must not go missing without a word
+                out.append("\t.error \"internal error: operation "); app_u64(out, o.op); out.append(" has no text\"\n");
+                break;
         }
     }
 }
@@ -479,6 +455,7 @@ struct TuAsmInput {
     std::vector<uint8_t>        rodata;
     std::vector<uint8_t>        data;
     uint32_t                    bss_size;
+    uint32_t                    data_align = 16;
     std::vector<RelocRec>       data_relocs;
     std::vector<char>           synth_names;
     std::vector<CustomSecRec>   custom_secs;
@@ -559,7 +536,7 @@ static inline void emit_data_section_body(
     std::vector<RelocRec>& rels)
 {
     std::sort(labels.begin(), labels.end());
-    std::sort(rels.begin(), rels.end(), [](const RelocRec& a, const RelocRec& b) { return a.offset < b.offset; });
+    std::stable_sort(rels.begin(), rels.end(), [](const RelocRec& a, const RelocRec& b) { return a.offset < b.offset; });
     size_t li = 0, ri = 0;
     uint32_t cur = 0;
     auto flush_labels_at = [&](uint32_t off) {
@@ -608,7 +585,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
         }
     }
     if (!ti.rodata.empty()) {
-        out.append("\t.section .rodata,\"a\",@progbits\n\t.p2align 4\n.Lrodata_base:\n");
+        out.append("\t.section .rodata,\"a\",@progbits\n\t.balign "); app_u64(out, ti.data_align); out.append("\n.Lrodata_base:\n");
         emit_bytes_gas(out, ti.rodata.data(), (uint32_t)ti.rodata.size());
     }
     {
@@ -621,7 +598,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
         std::vector<RelocRec> drels;
         for (const auto& rr : ti.data_relocs) if (rr.src_sec < SEC_FIRST_CUSTOM) drels.push_back(rr);
         if (!ti.data.empty() || !dlabels.empty()) {
-            out.append("\t.section .data,\"aw\",@progbits\n\t.p2align 4\n.Ldata_base:\n");
+            out.append("\t.section .data,\"aw\",@progbits\n\t.balign "); app_u64(out, ti.data_align); out.append("\n.Ldata_base:\n");
             emit_data_section_body(out, ti, h_src, ti.data.data(), (uint32_t)ti.data.size(), dlabels, drels);
         }
     }
@@ -633,7 +610,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
                 blabels.push_back({(uint32_t)s.val, i});
         }
         if (ti.bss_size > 0 || !blabels.empty()) {
-            out.append("\t.section .bss,\"aw\",@nobits\n\t.p2align 4\n.Lbss_base:\n");
+            out.append("\t.section .bss,\"aw\",@nobits\n\t.balign "); app_u64(out, ti.data_align); out.append("\n.Lbss_base:\n");
             std::vector<RelocRec> empty_r;
             emit_data_section_body(out, ti, h_src, nullptr, ti.bss_size, blabels, empty_r);
         }
@@ -751,62 +728,34 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
 
 // Fast posix_spawn + pipe stdin + /dev/shm tmpfs driver (eliminates CUDA UVA fork() & /tmp .s I/O!)
 static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid, std::vector<uint8_t>& out_obj) {
-    static std::atomic<uint32_t> seq_gen{0};
-    uint32_t seq = seq_gen.fetch_add(1);
-    pid_t pid = getpid();
+    (void)uid;
     bool keep_s = (getenv("GPUCC_KEEP_ASM") != nullptr);
 
-    char opath[128];
-    snprintf(opath, sizeof(opath), "/dev/shm/gpucc_as_%d_%u_%u.o", (int)pid, uid, seq);
-
+    std::string opath, spath;
     if (keep_s) {
-        char spath[128];
-        snprintf(spath, sizeof(spath), "/tmp/gpucc_as_%d_%u_%u.s", (int)pid, uid, seq);
-        FILE* fp = fopen(spath, "wb");
-        if (fp) { fwrite(asm_src.data(), 1, asm_src.size(), fp); fclose(fp); }
+        int sfd = host_os::make_temp_file(host_os::temp_root().c_str(), ".s", spath);
+        FILE* fp = (sfd >= 0) ? fdopen(sfd, "wb") : nullptr;
+        if (fp) {
+            fwrite(asm_src.data(), 1, asm_src.size(), fp);
+            fclose(fp);
+            fprintf(stderr, "gpucc: kept %s\n", spath.c_str());
+        }
     }
+    int ofd = host_os::make_temp_file("/dev/shm", ".o", opath);
+    if (ofd < 0) ofd = host_os::make_temp_file(host_os::temp_root().c_str(), ".o", opath);
+    if (ofd < 0) return false;
+    close(ofd);
 
-    int pfd[2];
-    if (pipe2(pfd, O_CLOEXEC) != 0) return false;
-
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, pfd[0], STDIN_FILENO);
-    posix_spawn_file_actions_addclose(&fa, pfd[0]);
-    posix_spawn_file_actions_addclose(&fa, pfd[1]);
-
-    char* argv[] = { (char*)"as", (char*)"--64", (char*)"-o", opath, (char*)"--", nullptr };
-    pid_t cpid = -1;
-    int rc = posix_spawn(&cpid, "/usr/bin/as", &fa, nullptr, argv, environ);
-    posix_spawn_file_actions_destroy(&fa);
-    close(pfd[0]);
-
-    if (rc != 0) {
-        close(pfd[1]);
+    int status = host_os::run_first(host_os::assemblers(), {"--64", "-o", opath, "--"}, &asm_src);
+    if (status != 0) {
+        if (status < 0) fprintf(stderr, "gpucc: this file needs an assembler for x86-64 Linux, and none was found; GPUCC_AS names one\n");
+        else fprintf(stderr, "gpucc: the assembler failed (GPUCC_KEEP_ASM=1 keeps its input)\n");
+        unlink(opath.c_str());
         return false;
     }
 
-    // Stream `.s` directly to `as` stdin (avoids deadlock for any size!)
-    const char* ptr = asm_src.data();
-    size_t rem = asm_src.size();
-    while (rem > 0) {
-        ssize_t nw = write(pfd[1], ptr, rem);
-        if (nw <= 0) break;
-        ptr += nw; rem -= (size_t)nw;
-    }
-    close(pfd[1]);
-
-    int status = 0;
-    waitpid(cpid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fprintf(stderr, "gpucc: /usr/bin/as failed (status=%d) on uid=%u (set GPUCC_KEEP_ASM=1 to inspect)\n",
-                WEXITSTATUS(status), uid);
-        unlink(opath);
-        return false;
-    }
-
-    int fd = open(opath, O_RDONLY);
-    if (fd < 0) { unlink(opath); return false; }
+    int fd = open(opath.c_str(), O_RDONLY);
+    if (fd < 0) { unlink(opath.c_str()); return false; }
     off_t sz = lseek(fd, 0, SEEK_END);
     lseek(fd, 0, SEEK_SET);
     out_obj.resize((size_t)(sz > 0 ? sz : 0));
@@ -818,7 +767,7 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     }
     out_obj.resize(got);
     close(fd);
-    unlink(opath);
+    unlink(opath.c_str());
     return true;
 }
 
@@ -1083,7 +1032,9 @@ static inline bool assemble_mini_funcs_inproc(
                     }
                     break;
                 }
-                default: break;
+                case IR_EH_MARK: enc.add_reloc(enc.pos(), -1, 0u /* R_X86_64_NONE */, (int64_t)(uint32_t)o.imm); break;
+                case IR_EH_LAND: enc.emit8(0x48); enc.emit8(0x8D); enc.emit8(0xA5); enc.emit32((uint32_t)o.imm); break;
+                default: return false;   // the text form reports it
             }
         }
         uint32_t fn_end = enc.pos();

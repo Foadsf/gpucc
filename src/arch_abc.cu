@@ -4,8 +4,15 @@
 #include "gpu_decl_pass.cuh"
 #include "gpu_func_codegen.cuh"
 #include "gpu_elf.cuh"
+#if GPUCC_PART != 1
 #include <cub/cub.cuh>
 #include <chrono>
+#include <vector>
+
+// In arch_d.cu: reports what could not be compiled and returns false after an error.
+bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const TuDesc* d_tus,
+                   const TuEnv* d_envs, uint32_t num_tus, const std::vector<FuncJob>& jobs);
+#endif
 
 __global__ void k_compact_func_jobs_c(
     const FuncJob* __restrict__ d_raw_jobs,
@@ -31,6 +38,7 @@ __global__ void k_compact_func_jobs_c(
     }
 }
 
+#if GPUCC_PART != 1
 void gpu_run_backend_arch_c(
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
@@ -73,6 +81,9 @@ void gpu_run_backend_arch_c(
     CUDA_CHECK(cudaMalloc(&d_all_data,    (size_t)num_tus * MAX_DATA_TU));
     CUDA_CHECK(cudaMalloc(&d_all_drelocs, (size_t)num_tus * MAX_DRELOC_TU * sizeof(RelocRec)));
     CUDA_CHECK(cudaMalloc(&d_all_synth,   (size_t)num_tus * MAX_SYNTH_TU));
+    CustomSecRec* d_all_csecs; CustomDataItem* d_all_cdata; // sections other than the usual ones
+    CUDA_CHECK(cudaMalloc(&d_all_csecs,   (size_t)num_tus * MAX_CUSTOM_SECS_TU * sizeof(CustomSecRec)));
+    CUDA_CHECK(cudaMalloc(&d_all_cdata,   (size_t)num_tus * MAX_CDATA_ITEMS_TU * sizeof(CustomDataItem)));
     CUDA_CHECK(cudaMalloc(&d_envs,        (size_t)num_tus * sizeof(TuEnv)));
 
     CUDA_CHECK(cudaMemset(d_all_shash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
@@ -93,6 +104,8 @@ void gpu_run_backend_arch_c(
         e.data            = d_all_data    + (size_t)t * MAX_DATA_TU;    e.data_cap        = MAX_DATA_TU;
         e.data_relocs     = d_all_drelocs + (size_t)t * MAX_DRELOC_TU;  e.max_data_relocs = MAX_DRELOC_TU;
         e.synth_names     = d_all_synth   + (size_t)t * MAX_SYNTH_TU;   e.synth_cap       = MAX_SYNTH_TU;
+        e.custom_secs     = d_all_csecs   + (size_t)t * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
+        e.cdata_items     = d_all_cdata   + (size_t)t * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
         e.single_threaded = 1u;
     }
     CUDA_CHECK(cudaMemcpy(d_envs, h_envs.data(), sizeof(TuEnv) * num_tus, cudaMemcpyHostToDevice));
@@ -201,6 +214,20 @@ void gpu_run_backend_arch_c(
     uint32_t*      d_elf_szs  = nullptr;
     uint32_t*      d_elf_offs = nullptr;
     uint32_t*      d_sym_map  = nullptr;
+    uint8_t*       d_elf_buf  = nullptr;
+    auto release = [&] {
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+        cudaFree(d_all_types); cudaFree(d_all_fields); cudaFree(d_all_params);
+        cudaFree(d_all_syms); cudaFree(d_all_shash); cudaFree(d_all_thash);
+        cudaFree(d_all_rodata); cudaFree(d_all_data); cudaFree(d_all_drelocs); cudaFree(d_all_synth); cudaFree(d_all_csecs); cudaFree(d_all_cdata);
+        cudaFree(d_envs); cudaFree(d_jobs); cudaFree(d_code_arena); cudaFree(d_reloc_arena);
+        cudaFree(d_bumps); cudaFree(d_elf_out); cudaFree(d_elf_szs); cudaFree(d_elf_offs);
+        cudaFree(d_sym_map); cudaFree(d_elf_buf);
+    };
+    std::vector<FuncJob> h_jobs(total_funcs);
+    if (total_funcs) CUDA_CHECK(cudaMemcpy(h_jobs.data(), d_jobs, sizeof(FuncJob) * total_funcs, cudaMemcpyDeviceToHost));
+    if (!report_errors(ts, TokenStreamSoA{}, d_tus, d_envs, num_tus, h_jobs)) { release(); return; }
+
     CUDA_CHECK(cudaMalloc(&d_elf_out,  sizeof(ElfOutputDesc) * num_tus));
     CUDA_CHECK(cudaMalloc(&d_elf_szs,  sizeof(uint32_t) * (num_tus + 1)));
     CUDA_CHECK(cudaMalloc(&d_elf_offs, sizeof(uint32_t) * (num_tus + 1)));
@@ -208,7 +235,7 @@ void gpu_run_backend_arch_c(
     CUDA_CHECK(cudaMemset(d_elf_szs, 0, sizeof(uint32_t) * (num_tus + 1)));
 
     CUDA_CHECK(cudaEventRecord(ev0));
-    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, total_funcs, ts.d_src, d_elf_out, d_elf_szs);
+    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, total_funcs, d_reloc_arena, ts.d_src, d_elf_out, d_elf_szs);
 
     size_t tb_e = 0;
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, tb_e, d_elf_szs, d_elf_offs, num_tus + 1));
@@ -218,7 +245,6 @@ void gpu_run_backend_arch_c(
     CUDA_CHECK(cudaMemcpy(&total_elf_bytes, d_elf_offs + num_tus, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     cudaFree(d_tmp);
 
-    uint8_t* d_elf_buf = nullptr;
     CUDA_CHECK(cudaMalloc(&d_elf_buf, total_elf_bytes + 64));
     if (total_elf_bytes > 0) CUDA_CHECK(cudaMemsetAsync(d_elf_buf, 0, total_elf_bytes));
     k_elf_emit_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, d_code_arena, d_reloc_arena,
@@ -257,13 +283,7 @@ void gpu_run_backend_arch_c(
     }
     prof.total_code_bytes = code_sum;
 
-    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-    cudaFree(d_all_types); cudaFree(d_all_fields); cudaFree(d_all_params);
-    cudaFree(d_all_syms); cudaFree(d_all_shash); cudaFree(d_all_thash);
-    cudaFree(d_all_rodata); cudaFree(d_all_data); cudaFree(d_all_drelocs); cudaFree(d_all_synth);
-    cudaFree(d_envs); cudaFree(d_jobs); cudaFree(d_code_arena); cudaFree(d_reloc_arena);
-    cudaFree(d_bumps); cudaFree(d_elf_out); cudaFree(d_elf_szs); cudaFree(d_elf_offs);
-    cudaFree(d_sym_map); cudaFree(d_elf_buf);
+    release();
 }
 #include <chrono>
 
@@ -274,6 +294,7 @@ void gpu_run_backend_arch_c(
 // Each thread runs decl pass + compiles EVERY function in its TU sequentially.
 // Demonstrates: (1) severe inter-TU warp divergence, (2) catastrophic tail latency
 // on single-giant-file amalgamations like SQLite (1/2560th GPU utilization!).
+#endif
 
 __global__ void k_arch_a_tu_per_thread(
     TokenStreamSoA ts,
@@ -330,6 +351,7 @@ __global__ void k_arch_a_tu_per_thread(
     }
 }
 
+#if GPUCC_PART != 1
 // ============================================================
 // Arch B: Warp-Per-TU Cooperative Pipeline (1 Warp / 32 Threads per TU)
 // ============================================================
@@ -337,6 +359,7 @@ __global__ void k_arch_a_tu_per_thread(
 // - Eliminates inter-TU warp divergence (each TU gets its own SM warp!)
 // - Lane 0 runs TU decl pass; all 32 lanes cooperatively drain that TU's functions via shared work counter!
 // - Strong on 32-100+ file projects (32+ SMs busy), still bounded to 1 warp on single-file SQLite!
+#endif
 
 __global__ void k_arch_b_tu_per_warp(
     TokenStreamSoA ts,
@@ -406,6 +429,7 @@ __global__ void k_arch_b_tu_per_warp(
     }
 }
 
+#if GPUCC_PART != 1
 static void run_arch_ab_common(
     bool is_warp_b,
     const TokenStreamSoA& ts,
@@ -448,6 +472,9 @@ static void run_arch_ab_common(
     CUDA_CHECK(cudaMalloc(&d_all_data,    (size_t)num_tus * MAX_DATA_TU));
     CUDA_CHECK(cudaMalloc(&d_all_drelocs, (size_t)num_tus * MAX_DRELOC_TU * sizeof(RelocRec)));
     CUDA_CHECK(cudaMalloc(&d_all_synth,   (size_t)num_tus * MAX_SYNTH_TU));
+    CustomSecRec* d_all_csecs; CustomDataItem* d_all_cdata; // sections other than the usual ones
+    CUDA_CHECK(cudaMalloc(&d_all_csecs,   (size_t)num_tus * MAX_CUSTOM_SECS_TU * sizeof(CustomSecRec)));
+    CUDA_CHECK(cudaMalloc(&d_all_cdata,   (size_t)num_tus * MAX_CDATA_ITEMS_TU * sizeof(CustomDataItem)));
     CUDA_CHECK(cudaMalloc(&d_envs,        (size_t)num_tus * sizeof(TuEnv)));
 
     CUDA_CHECK(cudaMemset(d_all_shash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
@@ -468,6 +495,8 @@ static void run_arch_ab_common(
         e.data            = d_all_data    + (size_t)t * MAX_DATA_TU;    e.data_cap        = MAX_DATA_TU;
         e.data_relocs     = d_all_drelocs + (size_t)t * MAX_DRELOC_TU;  e.max_data_relocs = MAX_DRELOC_TU;
         e.synth_names     = d_all_synth   + (size_t)t * MAX_SYNTH_TU;   e.synth_cap       = MAX_SYNTH_TU;
+        e.custom_secs     = d_all_csecs   + (size_t)t * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
+        e.cdata_items     = d_all_cdata   + (size_t)t * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
         e.single_threaded = 1u;
     }
     CUDA_CHECK(cudaMemcpy(d_envs, h_envs.data(), sizeof(TuEnv) * num_tus, cudaMemcpyHostToDevice));
@@ -488,7 +517,7 @@ static void run_arch_ab_common(
 
     size_t n_sc = is_warp_b ? ((size_t)num_tus * 32) : (size_t)num_tus;
     CUDA_CHECK(cudaMalloc(&d_scratches, n_sc * sizeof(FuncScratch)));
-    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
+    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, GPU_STACK));
 
     cudaEvent_t ev0, ev1;
     CUDA_CHECK(cudaEventCreate(&ev0));
@@ -523,6 +552,24 @@ static void run_arch_ab_common(
     uint32_t*      d_elf_szs  = nullptr;
     uint32_t*      d_elf_offs = nullptr;
     uint32_t*      d_sym_map  = nullptr;
+    uint8_t*       d_elf_buf  = nullptr;
+    auto release = [&] {
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+        cudaFree(d_all_types); cudaFree(d_all_fields); cudaFree(d_all_params);
+        cudaFree(d_all_syms); cudaFree(d_all_shash); cudaFree(d_all_thash);
+        cudaFree(d_all_rodata); cudaFree(d_all_data); cudaFree(d_all_drelocs); cudaFree(d_all_synth); cudaFree(d_all_csecs); cudaFree(d_all_cdata);
+        cudaFree(d_envs); cudaFree(d_raw_jobs); cudaFree(d_code_arena); cudaFree(d_reloc_arena);
+        cudaFree(d_bumps); cudaFree(d_elf_out); cudaFree(d_elf_szs); cudaFree(d_elf_offs);
+        cudaFree(d_sym_map); cudaFree(d_elf_buf);
+    };
+    std::vector<FuncJob> h_jobs;
+    for (const TuDesc& tu : h_tus) {
+        size_t at = h_jobs.size();
+        h_jobs.resize(at + tu.func_count);
+        if (tu.func_count) CUDA_CHECK(cudaMemcpy(&h_jobs[at], d_raw_jobs + tu.func_start, sizeof(FuncJob) * tu.func_count, cudaMemcpyDeviceToHost));
+    }
+    if (!report_errors(ts, TokenStreamSoA{}, d_tus, d_envs, num_tus, h_jobs)) { release(); return; }
+
     CUDA_CHECK(cudaMalloc(&d_elf_out,  sizeof(ElfOutputDesc) * num_tus));
     CUDA_CHECK(cudaMalloc(&d_elf_szs,  sizeof(uint32_t) * (num_tus + 1)));
     CUDA_CHECK(cudaMalloc(&d_elf_offs, sizeof(uint32_t) * (num_tus + 1)));
@@ -530,7 +577,7 @@ static void run_arch_ab_common(
     CUDA_CHECK(cudaMemset(d_elf_szs, 0, sizeof(uint32_t) * (num_tus + 1)));
 
     CUDA_CHECK(cudaEventRecord(ev0));
-    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_raw_jobs, num_tus * MAX_JOBS_TU, ts.d_src, d_elf_out, d_elf_szs);
+    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_raw_jobs, num_tus * MAX_JOBS_TU, d_reloc_arena, ts.d_src, d_elf_out, d_elf_szs);
     size_t tb_e = 0;
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, tb_e, d_elf_szs, d_elf_offs, num_tus + 1));
     void* d_tmp = nullptr;
@@ -540,7 +587,6 @@ static void run_arch_ab_common(
     CUDA_CHECK(cudaMemcpy(&total_elf_bytes, d_elf_offs + num_tus, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     cudaFree(d_tmp);
 
-    uint8_t* d_elf_buf = nullptr;
     CUDA_CHECK(cudaMalloc(&d_elf_buf, total_elf_bytes + 64));
     if (total_elf_bytes > 0) CUDA_CHECK(cudaMemsetAsync(d_elf_buf, 0, total_elf_bytes));
     k_elf_emit_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_raw_jobs, d_code_arena, d_reloc_arena,
@@ -570,13 +616,7 @@ static void run_arch_ab_common(
     }
     prof.total_code_bytes = code_sum;
 
-    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-    cudaFree(d_all_types); cudaFree(d_all_fields); cudaFree(d_all_params);
-    cudaFree(d_all_syms); cudaFree(d_all_shash); cudaFree(d_all_thash);
-    cudaFree(d_all_rodata); cudaFree(d_all_data); cudaFree(d_all_drelocs); cudaFree(d_all_synth);
-    cudaFree(d_envs); cudaFree(d_raw_jobs); cudaFree(d_code_arena); cudaFree(d_reloc_arena);
-    cudaFree(d_bumps); cudaFree(d_elf_out); cudaFree(d_elf_szs); cudaFree(d_elf_offs);
-    cudaFree(d_sym_map); cudaFree(d_elf_buf);
+    release();
 }
 
 void gpu_run_backend_arch_a(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, CompileProfile& prof, CompiledObjResult& out) {
@@ -586,3 +626,4 @@ void gpu_run_backend_arch_a(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t nu
 void gpu_run_backend_arch_b(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, CompileProfile& prof, CompiledObjResult& out) {
     run_arch_ab_common(true, ts, d_tus, num_tus, prof, out);
 }
+#endif  // GPUCC_PART

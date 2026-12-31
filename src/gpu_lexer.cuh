@@ -88,6 +88,9 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
     switch (h) {
         case lex_kw_hash("_Bool"):                 return (len == 5)  ? TK_BOOL : TK_IDENT;
         case lex_kw_hash("_Generic"):              return (len == 8)  ? TK_GENERIC : TK_IDENT;
+        case lex_kw_hash("__gpucc_atomic"):        return (len == 14) ? TK_ATOMIC_OP : TK_IDENT;
+        case lex_kw_hash("__gpucc_parallel"):      return (len == 16) ? TK_PARALLEL : TK_IDENT;
+        case lex_kw_hash("__gpucc_task"):          return (len == 12) ? TK_PARALLEL : TK_IDENT;
         case lex_kw_hash("__auto_type"):           return (len == 11) ? TK_AUTO_TYPE : TK_IDENT;
         case lex_kw_hash("_Complex"):              return (len == 8)  ? TK_COMPLEX : TK_IDENT;
         case lex_kw_hash("_Alignof"):              return (len == 8)  ? TK_ALIGNOF : TK_IDENT;
@@ -249,7 +252,102 @@ __device__ __forceinline__ TokKind classify_keyword_hash(uint64_t h, uint32_t le
 // ============================================================
 // Literal Parsers (device helpers used by parallel classifier)
 // ============================================================
-// Cold float literal parser (keeps k_lex_emit_chunks register-lean!)
+// m * 2^e as the nearest double (float with is_f32), ties to even. If bits are missing below m, its lowest bit is set
+// and m has all 64 bits.
+__device__ __noinline__ double round_binary(uint64_t m, int e, bool is_f32) {
+    if (m == 0) return 0.0;
+    const int p = is_f32 ? 24 : 53;
+    const int top = e + 63 - __clzll(m);                  // 2^top <= m * 2^e < 2^(top + 1)
+    if (top > 1100) return ldexp(1.0, 2000);
+    if (top < -1100) return 0.0;
+    const int lowest = is_f32 ? -149 : -1074;             // exponent of the smallest subnormal number
+    const int unit = (top - p + 1 > lowest) ? top - p + 1 : lowest;
+    const int sh = unit - e;
+    uint64_t q = m;
+    if (sh <= 0) q = m << -sh;
+    else if (sh > 64) q = 0;
+    else {
+        q = (sh == 64) ? 0 : m >> sh;
+        const uint64_t half = 1ULL << (sh - 1);
+        const uint64_t rest = m & (half | (half - 1));
+        if (rest > half || (rest == half && (q & 1))) q++;
+    }
+    const double v = ldexp((double)q, unit);
+    return (is_f32 && v >= 340282366920938463463374607431768211456.0) ? ldexp(1.0, 2000) : v;
+}
+
+// Decimal digits in s[0, end) with an optional point, times 10^exp10, as the nearest double or float. Exact for up to
+// 800 significant digits; no halfway case has more.
+__device__ __noinline__ double decimal_exact(const char* s, uint32_t end, int exp10, bool is_f32) {
+    uint32_t big[232];
+    int n = 0;                 // limbs in use
+    bool sticky = false;       // something was cut off
+    auto mul_add = [&](uint32_t f, uint32_t c) {
+        uint64_t carry = c;
+        for (int i = 0; i < n; i++) { carry += (uint64_t)big[i] * f; big[i] = (uint32_t)carry; carry >>= 32; }
+        if (carry) big[n++] = (uint32_t)carry;
+    };
+    int digits = 0;
+    uint32_t part = 0, scale = 1;
+    bool frac = false;
+    for (uint32_t i = 0; i < end; i++) {
+        const char c = s[i];
+        if (c == '.') { frac = true; continue; }
+        if (c < '0' || c > '9') break;
+        if (digits == 0 && c == '0') { if (frac) exp10--; continue; }
+        if (digits < 800) {
+            digits++;
+            part = part * 10u + (uint32_t)(c - '0');
+            scale *= 10u;
+            if (scale == 1000000000u) { mul_add(scale, part); part = 0; scale = 1; }
+            if (frac) exp10--;
+        } else {
+            if (c != '0') sticky = true;
+            if (!frac) exp10++;
+        }
+    }
+    if (scale != 1u) mul_add(scale, part);
+    if (digits == 0 || digits + exp10 < -400) return 0.0;
+    if (digits + exp10 > 320) return ldexp(1.0, 2000);
+    int e2 = 0;
+    if (exp10 >= 0) {
+        for (; exp10 >= 9; exp10 -= 9) mul_add(1000000000u, 0);
+        uint32_t f = 1;
+        while (exp10-- > 0) f *= 10u;
+        mul_add(f, 0);
+    } else {
+        // Shift left first, so that the quotient has at least 64 bits.
+        int d = -exp10;
+        const int limbs = (64 + (d * 3322) / 1000 + 1 + 31) / 32 + 1;
+        for (int i = n - 1; i >= 0; i--) big[i + limbs] = big[i];
+        for (int i = 0; i < limbs; i++) big[i] = 0;
+        n += limbs;
+        e2 = -32 * limbs;
+        while (d > 0) {
+            uint32_t f = 1;
+            for (int k = 0; k < 9 && d > 0; k++, d--) f *= 10u;
+            uint64_t rem = 0;
+            for (int i = n - 1; i >= 0; i--) { rem = (rem << 32) | big[i]; big[i] = (uint32_t)(rem / f); rem %= f; }
+            if (rem) sticky = true;
+            while (n > 0 && big[n - 1] == 0) n--;
+        }
+    }
+    // The top 64 bits
+    uint64_t m = 0;
+    const int lz = __clz((int)big[n - 1]);
+    for (int k = 0; k < 3; k++) {
+        const uint64_t w = (n - 1 - k >= 0) ? big[n - 1 - k] : 0u;
+        const int at = 32 + lz - 32 * k;                  // where bit 0 of this limb goes
+        if (at >= 0) m |= w << at;
+        else { m |= w >> -at; if (w & ((1ULL << -at) - 1ULL)) sticky = true; }
+    }
+    for (int i = n - 4; i >= 0; i--) if (big[i]) { sticky = true; break; }
+    if (sticky) m |= 1ULL;
+    return round_binary(m, e2 + 32 * (n - 2) - lz, is_f32);
+}
+
+// Cold float literal parser (keeps k_lex_emit_chunks register-lean!). The value of a constant with the suffix f is
+// already rounded to float.
 __device__ __noinline__ void parse_float_token(
     const char* s, uint32_t len, bool is_hex, uint64_t& out_val, uint16_t& out_flags)
 {
@@ -257,77 +355,57 @@ __device__ __noinline__ void parse_float_token(
     uint32_t end = len;
     if (end > 0 && (s[end-1] == 'f' || s[end-1] == 'F')) { fl |= TF_FLOAT32; end--; }
     else if (end > 0 && (s[end-1] == 'l' || s[end-1] == 'L')) { fl |= TF_LDOUBLE; end--; }
+    const bool is_f32 = (fl & TF_FLOAT32) != 0;
+
+    auto exponent = [&](uint32_t i) -> int {
+        int sign = 1, e = 0;
+        if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
+        for (; i < end && is_digit_ch((unsigned char)s[i]); i++) if (e < 1000000) e = e * 10 + (s[i] - '0');
+        return sign * e;
+    };
 
     double dv = 0.0;
+    uint64_t mant = 0;
+    int exp = 0;
+    bool frac = false;
     if (is_hex) {
+        bool sticky = false;
         uint32_t i = 2;
-        double mant = 0.0;
-        while (i < end && is_xdigit_ch((unsigned char)s[i])) {
-            char c = s[i++];
-            int d = (c >= '0' && c <= '9') ? (c - '0') :
-                    (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
-            mant = mant * 16.0 + d;
+        for (; i < end; i++) {
+            const char c = s[i];
+            if (c == '.') { frac = true; continue; }
+            if (!is_xdigit_ch((unsigned char)c)) break;
+            const int d = (c >= '0' && c <= '9') ? (c - '0') : (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
+            if ((mant >> 60) == 0) { mant = (mant << 4) | (uint64_t)d; if (frac) exp -= 4; }
+            else { if (d) sticky = true; if (!frac) exp += 4; }
         }
-        if (i < end && s[i] == '.') {
-            i++;
-            double frac = 1.0 / 16.0;
-            while (i < end && is_xdigit_ch((unsigned char)s[i])) {
-                char c = s[i++];
-                int d = (c >= '0' && c <= '9') ? (c - '0') :
-                        (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
-                mant += d * frac;
-                frac /= 16.0;
-            }
-        }
-        int exp2 = 0;
-        if (i < end && (s[i] == 'p' || s[i] == 'P')) {
-            i++;
-            int sign = 1;
-            if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
-            while (i < end && is_digit_ch((unsigned char)s[i])) exp2 = exp2 * 10 + (s[i++] - '0');
-            exp2 *= sign;
-        }
-        dv = ldexp(mant, exp2);
+        if (i < end && (s[i] == 'p' || s[i] == 'P')) exp += exponent(i + 1);
+        dv = round_binary(mant | (sticky ? 1ULL : 0ULL), exp, is_f32);
     } else {
+        int digits = 0;
         uint32_t i = 0;
-        double mant = 0.0;
-        int exp10 = 0;
-        int sig_digits = 0;
-        while (i < end && is_digit_ch((unsigned char)s[i])) {
-            if (sig_digits < 19) {
-                mant = mant * 10.0 + (s[i] - '0');
-                if (mant > 0.0) sig_digits++;
-            } else {
-                exp10++;
-            }
-            i++;
+        for (; i < end; i++) {
+            const char c = s[i];
+            if (c == '.') { frac = true; continue; }
+            if (!is_digit_ch((unsigned char)c)) break;
+            if (digits || c != '0') digits++;
+            if (digits <= 15) { mant = mant * 10ULL + (uint64_t)(c - '0'); if (frac) exp--; }
         }
-        if (i < end && s[i] == '.') {
-            i++;
-            while (i < end && is_digit_ch((unsigned char)s[i])) {
-                if (sig_digits < 19) {
-                    mant = mant * 10.0 + (s[i] - '0');
-                    if (mant > 0.0) sig_digits++;
-                    exp10--;
-                }
-                i++;
-            }
-        }
-        if (i < end && (s[i] == 'e' || s[i] == 'E')) {
-            i++;
-            int sign = 1;
-            if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
-            int e = 0;
-            while (i < end && is_digit_ch((unsigned char)s[i])) {
-                if (e < 10000) e = e * 10 + (s[i] - '0');
-                i++;
-            }
-            exp10 += sign * e;
-        }
-        if (exp10 != 0 && mant != 0.0) {
-            dv = mant * pow(10.0, (double)exp10);
+        const int e = (i < end && (s[i] == 'e' || s[i] == 'E')) ? exponent(i + 1) : 0;
+        const int x = exp + e;
+        // Exact operands need only one rounding.
+        if (digits == 0) {
+            dv = 0.0;
+        } else if (!is_f32 && digits <= 15 && x >= -22 && x <= 22) {
+            double p10 = 1.0;
+            for (int k = x < 0 ? -x : x; k > 0; k--) p10 *= 10.0;
+            dv = x < 0 ? (double)mant / p10 : (double)mant * p10;
+        } else if (is_f32 && digits <= 7 && x >= -10 && x <= 10) {
+            float p10 = 1.0f;
+            for (int k = x < 0 ? -x : x; k > 0; k--) p10 *= 10.0f;
+            dv = (double)(x < 0 ? (float)mant / p10 : (float)mant * p10);
         } else {
-            dv = mant;
+            dv = decimal_exact(s, i, e, is_f32);
         }
     }
     uint64_t bits = 0;
@@ -905,6 +983,7 @@ __global__ void k_lex_emit_chunks(
     }
 }
 
+#if !defined(GPUCC_NO_FP64)  // the only lexer kernel that computes with doubles
 // Pass 3: 48-warp/SM parallel classifier (skips 57% non-ident/int/char BEFORE reading d_off/d_len,
 // 1-cycle single-digit int fast path, 1-cycle first-char keyword bitmask + conditional d_kind write!)
 __global__ void k_lex_classify_tokens(
@@ -966,6 +1045,17 @@ __global__ void k_lex_classify_tokens(
     }
 }
 
+#endif
+
+#if !defined(GPUCC_DEVICE_ONLY) && GPUCC_PART != 1  // host side: buffers and launches
+// LEX_DEV(stage) is true if another device, such as an OpenCL GPU, has done that stage.
+#if defined(GPUCC_LEX_OFFLOAD)
+#include "lex_offload.h"
+#define LEX_DEV(stage) lex_offload::stage
+#else
+#define LEX_DEV(stage) false
+#endif
+
 struct LexDevBuf {
     void*  ptr = nullptr;
     size_t cap = 0;
@@ -1008,7 +1098,7 @@ struct GpuLexCache {
     }
 };
 static GpuLexCache g_lex_cache;
-inline void lex_release_cache() { g_lex_cache.release_all(); }
+inline void lex_release_cache() { g_lex_cache.release_all(); (void)LEX_DEV(release()); }
 
 // Host wrapper for Data-Parallel GPU Lexer (returns timing in ms)
 inline void run_gpu_data_parallel_lexer(
@@ -1040,11 +1130,14 @@ inline void run_gpu_data_parallel_lexer(
     uint32_t grid  = (num_chunks + 255) / 256;
     uint32_t bgrid = (num_chunks + LEX_BLOCK - 1) / LEX_BLOCK;
 
+    (void)LEX_DEV(open());
     CUDA_CHECK(cudaEventRecord(L.e0));
     // Stage 2a: Bank-conflict-free 4B-unpack 32B DFA Monoid Prefix Scan -> 48-warp safe-starts!
-    k_dfa_chunk_reduce<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_trans, num_chunks);
+    if (!LEX_DEV(reduce(ts.d_src, n, d_chunk_trans, num_chunks)))
+        k_dfa_chunk_reduce<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_trans, num_chunks);
     CUDA_CHECK(cub::DeviceScan::ExclusiveScan(d_temp, temp_bytes_dfa, d_chunk_trans, d_chunk_prefix, compose_op, DFA_IDENTITY, num_chunks));
-    k_lex_find_starts<<<grid, 256>>>(ts.d_src, n, d_chunk_prefix, d_chunk_starts, num_chunks);
+    if (!LEX_DEV(starts(d_chunk_prefix, d_chunk_starts)))
+        k_lex_find_starts<<<grid, 256>>>(ts.d_src, n, d_chunk_prefix, d_chunk_starts, num_chunks);
     CUDA_CHECK(cudaEventRecord(L.e1));
 
     bool tr_lex = (getenv("GPUCC_TRACE") != nullptr);
@@ -1052,7 +1145,8 @@ inline void run_gpu_data_parallel_lexer(
     if (tr_lex) { cudaEventCreate(&el_c); cudaEventCreate(&el_s); cudaEventCreate(&el_e); }
 
     // Stage 2b: Parallel Chunk Count -> Prefix Sum -> SMEM-Coalesced Emit -> Early-Exit 48-Warp Classifier
-    k_lex_count_chunks<<<grid, 256>>>(ts.d_src, n, d_chunk_starts, d_chunk_counts, num_chunks);
+    if (!LEX_DEV(count(d_chunk_counts)))
+        k_lex_count_chunks<<<grid, 256>>>(ts.d_src, n, d_chunk_starts, d_chunk_counts, num_chunks);
     if (tr_lex) cudaEventRecord(el_c);
     CUDA_CHECK(cudaMemset(d_chunk_counts + num_chunks, 0, sizeof(uint32_t)));
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(d_temp, temp_bytes_sum, d_chunk_counts, d_chunk_offsets, num_chunks + 1));
@@ -1084,8 +1178,9 @@ inline void run_gpu_data_parallel_lexer(
     }
 
     if (total_tokens > 0) {
-        k_lex_emit_chunks<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_starts, d_chunk_offsets, num_chunks,
-                                                ts.d_kind, ts.d_off, ts.d_len, ts.d_flags);
+        if (!LEX_DEV(emit(d_chunk_offsets, total_tokens, ts.d_kind, ts.d_off, ts.d_len, ts.d_flags)))
+            k_lex_emit_chunks<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_starts, d_chunk_offsets, num_chunks,
+                                                    ts.d_kind, ts.d_off, ts.d_len, ts.d_flags);
         if (tr_lex) cudaEventRecord(el_e);
         uint32_t tgrid = (total_tokens + 255) / 256;
         k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens);
@@ -1112,3 +1207,4 @@ inline void run_gpu_data_parallel_lexer(
     out_dfa_ms = ms1;
     out_tok_ms = ms2;
 }
+#endif

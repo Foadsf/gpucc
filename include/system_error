@@ -1,0 +1,33 @@
+#ifndef _GPUCC_SYSTEM_ERROR
+#define _GPUCC_SYSTEM_ERROR
+#include <cerrno>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+// Only the errors of the operating system: there is one category.
+namespace std {
+inline namespace __gpucc {
+class error_code {
+    int v;
+public:
+    error_code() noexcept : v(0) {}
+    explicit error_code(int e) noexcept : v(e) {}
+    int value() const noexcept { return v; }
+    void clear() noexcept { v = 0; }
+    void assign(int e) noexcept { v = e; }
+    string message() const { return strerror(v); }
+    explicit operator bool() const noexcept { return v != 0; }
+    bool operator==(const error_code& o) const noexcept { return v == o.v; }
+    bool operator!=(const error_code& o) const noexcept { return v != o.v; }
+};
+class system_error : public runtime_error {
+    error_code c;
+public:
+    system_error(error_code e, const string& what) : runtime_error((what + ": " + e.message()).c_str()), c(e) {}
+    virtual ~system_error() noexcept {}
+    const error_code& code() const noexcept { return c; }
+};
+}
+}
+#endif

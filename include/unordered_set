@@ -1,0 +1,31 @@
+#ifndef _GPUCC_UNORDERED_SET
+#define _GPUCC_UNORDERED_SET
+#include <bits/table.h>
+
+namespace std {
+inline namespace __gpucc {
+template <class K, class Hash = hash<K>, class Same = equal_to<K>> class unordered_set : public __table<K, K, __key_itself, Hash, Same, false, true> {
+    typedef __table<K, K, __key_itself, Hash, Same, false, true> base;
+public:
+    typedef typename base::iterator iterator;
+    unordered_set() {}
+    unordered_set(initializer_list<K> l) { insert(l.begin(), l.end()); }
+    template <class I> unordered_set(I b, I e) { insert(b, e); }
+    pair<iterator, bool> insert(const K& v) { return this->__with_key(v, v); }
+    pair<iterator, bool> insert(K&& v) { return this->__with_key(v, std::move(v)); }
+    template <class I> void insert(I b, I e) { for (; b != e; ++b) this->__emplace(*b); }
+    void insert(initializer_list<K> l) { insert(l.begin(), l.end()); }
+    template <class... A> pair<iterator, bool> emplace(A&&... a) { return this->__emplace(std::forward<A>(a)...); }
+};
+template <class K, class Hash = hash<K>, class Same = equal_to<K>> class unordered_multiset : public __table<K, K, __key_itself, Hash, Same, true, true> {
+    typedef __table<K, K, __key_itself, Hash, Same, true, true> base;
+public:
+    typedef typename base::iterator iterator;
+    unordered_multiset() {}
+    unordered_multiset(initializer_list<K> l) { for (const K* p = l.begin(); p != l.end(); ++p) insert(*p); }
+    iterator insert(const K& v) { return this->__with_key(v, v).first; }
+    iterator insert(K&& v) { return this->__with_key(v, std::move(v)).first; }
+};
+}
+}
+#endif

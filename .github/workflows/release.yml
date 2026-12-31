@@ -1,0 +1,295 @@
+name: build
+
+# One self-contained executable per system and processor. All are cross-built on Linux with zig, tested on the
+# system they are made for, and must produce the same object files. A tag v* publishes them.
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mac: { description: 'Also run the macOS executables on real Macs (can wait for hours)', type: boolean, default: false }
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  MUSL: musl-1.2.5
+  MUSL_SHA256: a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
+
+jobs:
+  executable:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64,          target: x86_64-linux-musl,         extra: '-DGPUCC_STATIC', link: '-static -Wl,-z,stack-size=8388608' }
+          - { name: linux-aarch64,         target: aarch64-linux-musl,        extra: '-DGPUCC_STATIC', link: '-static -Wl,-z,stack-size=8388608' }
+          - { name: linux-riscv64,         target: riscv64-linux-musl,        extra: '-DGPUCC_STATIC', link: '-static -Wl,-z,stack-size=8388608' }
+          - { name: linux-ppc64le,         target: powerpc64le-linux-musl,    extra: '-DGPUCC_STATIC', link: '-static -Wl,-z,stack-size=8388608' }
+          - { name: linux-x86_64-opencl,   target: x86_64-linux-gnu.2.28 }
+          - { name: linux-aarch64-opencl,  target: aarch64-linux-gnu.2.28 }
+          - { name: windows-x86_64,        target: x86_64-windows-gnu,        exe: .exe, link: '-Wl,--stack,16777216' }
+          - { name: windows-aarch64,       target: aarch64-windows-gnu,       exe: .exe, link: '-Wl,--stack,16777216' }
+          - { name: macos-x86_64,          target: x86_64-macos.11.0,        kind: unsigned, link: '-Wl,-headerpad_max_install_names' }
+          - { name: macos-aarch64,         target: aarch64-macos.11.0,       kind: unsigned, link: '-Wl,-headerpad_max_install_names' }
+          - { name: freebsd-x86_64,        target: x86_64-freebsd.14.0 }
+    steps:
+      - uses: actions/checkout@v7
+      - run: pip install --user --break-system-packages ziglang==0.15.1
+      - name: C library headers for the target of gpucc
+        run: |
+          curl -sSfL "https://musl.libc.org/releases/$MUSL.tar.gz" -o "$RUNNER_TEMP/musl.tar.gz"
+          echo "$MUSL_SHA256  $RUNNER_TEMP/musl.tar.gz" | sha256sum -c
+          tar xf "$RUNNER_TEMP/musl.tar.gz" -C "$RUNNER_TEMP"
+          make -s -C "$RUNNER_TEMP/$MUSL" install-headers ARCH=x86_64 prefix="$RUNNER_TEMP/libc"
+      - name: Build
+        run: |
+          make -j4 -f portable/Makefile HOSTCC=cc MUSL="$RUNNER_TEMP/libc/include" EXE=${{ matrix.exe }} \
+            CC="python3 -m ziglang cc -target ${{ matrix.target }}" CXX="python3 -m ziglang c++ -target ${{ matrix.target }}" \
+            EXTRA="${{ matrix.extra }}" LDFLAGS="-pthread -s ${{ matrix.link }}"
+          mkdir dist && cp build-portable/gpucc${{ matrix.exe }} dist/gpucc-${{ matrix.name }}${{ matrix.exe }}
+          file dist/*; ls -l dist
+      - uses: actions/upload-artifact@v7
+        with: { name: "${{ matrix.kind || 'bin' }}-${{ matrix.name }}", path: dist/* }
+
+  linux:
+    needs: executable
+    if: ${{ !cancelled() }}
+    name: test linux-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86_64,         os: ubuntu-24.04,     image: 'alpine:3.21',     platform: linux/amd64 }
+          - { name: aarch64,        os: ubuntu-24.04-arm, image: 'alpine:3.21',     platform: linux/arm64 }
+          - { name: x86_64-opencl,  os: ubuntu-24.04,     image: 'debian:10-slim',  platform: linux/amd64 }
+          - { name: aarch64-opencl, os: ubuntu-24.04-arm, image: 'debian:10-slim',  platform: linux/arm64 }
+          - { name: riscv64,        os: ubuntu-24.04,     image: 'alpine:3.21',     platform: linux/riscv64 }
+          - { name: ppc64le,        os: ubuntu-24.04,     image: 'alpine:3.21',     platform: linux/ppc64le }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: 'bin-linux-${{ matrix.name }}', path: dist }
+      - if: matrix.name == 'riscv64' || matrix.name == 'ppc64le'
+        uses: docker/setup-qemu-action@v4
+      - name: Test with nothing else installed
+        run: |
+          chmod +x dist/*
+          docker run --rm --platform ${{ matrix.platform }} -v "$PWD:/w" -w /w ${{ matrix.image }} sh scripts/smoke.sh dist/gpucc-linux-${{ matrix.name }} out
+      - uses: actions/upload-artifact@v7
+        with: { name: 'out-linux-${{ matrix.name }}', path: out }
+
+  windows:
+    needs: executable
+    if: ${{ !cancelled() }}
+    name: test windows-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86_64,  os: windows-2025 }
+          - { name: aarch64, os: windows-11-arm }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: 'bin-windows-${{ matrix.name }}', path: dist }
+      - shell: bash
+        run: sh scripts/smoke.sh dist/gpucc-windows-${{ matrix.name }}.exe out
+      - uses: actions/upload-artifact@v7
+        with: { name: 'out-windows-${{ matrix.name }}', path: out }
+
+  freebsd:
+    needs: executable
+    if: ${{ !cancelled() }}
+    name: test freebsd-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: bin-freebsd-x86_64, path: dist }
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.4'
+          usesh: true
+          run: chmod +x dist/* && sh scripts/smoke.sh dist/gpucc-freebsd-x86_64 out
+      - uses: actions/upload-artifact@v7
+        with: { name: out-freebsd-x86_64, path: out }
+
+  same-output:
+    needs: [linux, windows, freebsd]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { pattern: out-*, path: outputs }
+      - run: |
+          sudo apt-get install -qy musl-tools > /dev/null
+          sh scripts/compare.sh outputs/out-linux-x86_64 $(ls -d outputs/* | grep -v 'linux-x86_64$')
+
+  # No Mac: signed and merged with open tools as in github.com/Foadsf/floss-macos-gui-mwe, checked by scripts/macho.py.
+  # Darling then runs the x86-64 code on Linux. Nothing here can run the AArch64 code.
+  macos:
+    needs: [executable, linux]
+    if: ${{ !cancelled() }}
+    name: sign and test macos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ID: io.github.foadsf.gpucc
+      SIGNER: https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
+      SIGNER_SHA256: dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
+      DARLING: https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip
+      DARLING_SHA256: 27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { pattern: unsigned-macos-*, path: dist, merge-multiple: true }
+      - uses: actions/download-artifact@v8
+        with: { name: out-linux-x86_64, path: linux }
+      - name: Sign, merge into one universal file, and check
+        run: |
+          curl -sSfL "$SIGNER" -o "$RUNNER_TEMP/rcodesign.tgz"
+          echo "$SIGNER_SHA256  $RUNNER_TEMP/rcodesign.tgz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/rcodesign" && tar xzf "$RUNNER_TEMP/rcodesign.tgz" -C "$RUNNER_TEMP/rcodesign" --strip-components=1
+          chmod +x dist/*
+          python3 scripts/macho.py align dist/*
+          for f in dist/*; do "$RUNNER_TEMP/rcodesign/rcodesign" sign --binary-identifier "$ID" "$f"; done
+          lipo=$(ls /usr/bin/llvm-lipo* | sort -V | tail -1)
+          "$lipo" -create -output dist/gpucc-macos-universal dist/gpucc-macos-x86_64 dist/gpucc-macos-aarch64
+          python3 scripts/macho.py check --identifier "$ID" dist/*
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with: { name: bin-macos, path: dist/* }
+      - name: Install Darling
+        run: |
+          curl -sSfL "$DARLING" -o "$RUNNER_TEMP/darling.zip"
+          echo "$DARLING_SHA256  $RUNNER_TEMP/darling.zip" | sha256sum -c
+          unzip -qo "$RUNNER_TEMP/darling.zip" -d "$RUNNER_TEMP/darling"
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -qy $(find "$RUNNER_TEMP/darling" -name 'darling*noble*.deb') > /dev/null
+      - name: Run
+        run: |
+          darling shell true > /dev/null 2>&1 < /dev/null || true   # sets up its files
+          for f in x86_64 universal; do
+            check() { timeout -k 5 400 darling shell sh -c "cd '/Volumes/SystemRoot$PWD' && sh $1 scripts/smoke.sh dist/gpucc-macos-$f out-$f" > $f.log 2>&1 < /dev/null; }
+            r=0; check || r=$?
+            cat $f.log; echo "$f: exit code $r"
+            [ $r = 0 ] || { check -x || true; tail -n 30 $f.log; exit 1; }   # Darling ends the shell too when a program crashes
+          done
+          sudo apt-get install -qy musl-tools > /dev/null
+          sh scripts/compare.sh linux out-x86_64 out-universal
+
+  real-mac:
+    needs: macos
+    if: ${{ inputs.mac }}
+    name: test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-15, macos-15-intel] }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: bin-macos, path: dist }
+      - uses: actions/download-artifact@v8
+        with: { name: out-linux-x86_64, path: linux }
+      - run: |
+          chmod +x dist/* && codesign --verify --strict --verbose=2 dist/*
+          sh scripts/smoke.sh dist/gpucc-macos-universal out
+          sh scripts/compare.sh linux out
+
+  native:
+    name: tests with gcc and glibc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: make -j4 -f portable/Makefile
+      - run: make -f portable/Makefile test
+      - run: make -f portable/Makefile selfhost
+      - name: gpucc builds gpucc, and the result makes the same object files
+        run: make -j4 -f portable/Makefile self
+      - name: gpucc compiles all of gpucc, in three stages, and the result passes the tests
+        run: |
+          make -f portable/Makefile bootstrap
+          sh scripts/test.sh build-portable/boot/gpucc test-boot
+      - name: C++ objects link with those of clang++
+        run: CXX=clang++ sh scripts/test.sh build-portable/gpucc test-clang
+      - name: Same object files with the lexer on an OpenCL device (Mesa's, on the processor)
+        run: |
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -qy mesa-opencl-icd ocl-icd-libopencl1 > /dev/null
+          RUSTICL_ENABLE=llvmpipe make -f portable/Makefile opencl-test
+      - name: Random programs, compared with gcc
+        run: |
+          python3 scripts/fuzz_openmp.py build-portable/gpucc 1 50 fuzz
+          python3 scripts/fuzz_locals.py build-portable/gpucc 1 50 fuzz
+          python3 scripts/fuzz_syntax.py build-portable/gpucc 1 40 fuzz
+          python3 scripts/fuzz_arrays.py build-portable/gpucc 1 40 fuzz
+          python3 scripts/fuzz_cxx.py build-portable/gpucc 1 40 fuzz
+          python3 scripts/fuzz_classes.py build-portable/gpucc 1 40 fuzz
+          python3 scripts/fuzz_exceptions.py build-portable/gpucc 1 40 fuzz
+
+  hpc:
+    name: OpenMP, MPI, OpenCL, Vulkan and OpenGL programs
+    needs: executable
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: bin-linux-x86_64, path: dist }
+      - name: Interfaces and the devices that Mesa and PoCL make of the processor
+        run: |
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -qy openmpi-bin libopenmpi-dev opencl-c-headers ocl-icd-opencl-dev pocl-opencl-icd \
+            spirv-tools mesa-opencl-icd libvulkan-dev mesa-vulkan-drivers libegl-dev libegl-mesa0 libgl-dev libgl1-mesa-dri > /dev/null
+      - run: chmod +x dist/* && sh scripts/test.sh dist/gpucc-linux-x86_64
+      - run: sh scripts/hpc.sh dist/gpucc-linux-x86_64 need
+      - name: Built-in functions and random kernels as SPIR-V, compared with the drivers' own compilers
+        env: { RUSTICL_ENABLE: llvmpipe, EGL_PLATFORM: surfaceless }
+        run: |
+          dist/gpucc-linux-x86_64 tests/hpc/kernels.c -o kernels -lOpenCL -lvulkan -lEGL -lm
+          python3 scripts/fuzz_kernels.py dist/gpucc-linux-x86_64 ./kernels builtins fuzz-kernels
+          python3 scripts/fuzz_kernels.py dist/gpucc-linux-x86_64 ./kernels 1 12 fuzz-kernels
+
+  publish:
+    needs: [executable, linux, windows, macos, freebsd, same-output, native, hpc]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { pattern: bin-*, path: dist, merge-multiple: true }
+      - name: Licences of what is inside the executables
+        run: |
+          pip install --user --break-system-packages ziglang==0.15.1
+          lib=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "lib"))')
+          for f in LICENSE "$lib/libc/musl/COPYRIGHT" "$lib/libcxx/LICENSE.TXT" "$lib/libc/mingw/COPYING"; do
+            printf '\n======== %s\n\n' "${f#"$lib/"}"; cat "$f"
+          done > dist/THIRD-PARTY-LICENSES.txt
+      - run: cd dist && sha256sum * | tee /tmp/SHA256SUMS && mv /tmp/SHA256SUMS .
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "gpucc $GITHUB_REF_NAME" --notes-file docs/release-notes.md --verify-tag

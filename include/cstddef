@@ -1,0 +1,11 @@
+#ifndef _GPUCC_CSTDDEF
+#define _GPUCC_CSTDDEF
+
+#include <stddef.h>
+
+namespace std {
+using ::size_t; using ::ptrdiff_t; using ::max_align_t;
+typedef decltype(nullptr) nullptr_t;   // the stddef.h of a C library does not have it
+}
+
+#endif

@@ -1,0 +1,25 @@
+#ifndef _GPUCC_INITIALIZER_LIST
+#define _GPUCC_INITIALIZER_LIST
+#include <stddef.h>
+
+namespace std {
+// The compiler makes these from {...}: a pointer to a hidden array and its length, as in the C++ library.
+template <class T> class initializer_list {
+    const T* p;
+    size_t   n;
+public:
+    using value_type = T;
+    using reference = const T&;
+    using const_reference = const T&;
+    using size_type = size_t;
+    using iterator = const T*;
+    using const_iterator = const T*;
+    constexpr initializer_list() noexcept : p(nullptr), n(0) {}
+    constexpr size_t size() const noexcept { return n; }
+    constexpr const T* begin() const noexcept { return p; }
+    constexpr const T* end() const noexcept { return p + n; }
+};
+template <class T> constexpr const T* begin(initializer_list<T> l) noexcept { return l.begin(); }
+template <class T> constexpr const T* end(initializer_list<T> l) noexcept { return l.end(); }
+}
+#endif

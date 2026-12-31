@@ -1,11 +1,10 @@
 #pragma once
 #include "common.cuh"
+#if GPUCC_PART != 1  // see common.cuh
 #include <vector>
 #include <string>
 #include <functional>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/uio.h>
+#include "host_os.hpp"
 
 // Modular compilation unit API so each GPU architecture builds independently in ~15s!
 
@@ -14,6 +13,7 @@ struct OutputSink {
     std::vector<std::string> rel_names; // basenames for openat() and GNU ar member names
     int dir_fd = -1;                    // >= 0 when writing into --outdir via openat()
     std::string archive_path;           // non-empty when --emit-archive <file.a> is used
+    bool unwind = false;                // the objects get .eh_frame, see host_eh.hpp
 };
 
 // Fast Zero-Copy GNU `ar` archive writer via writev() (1 sequential pass, ZERO 100MB buffer copy!)
@@ -24,7 +24,7 @@ inline bool write_gnu_ar_archive(
     const std::vector<size_t>& sizes,
     bool append = false)
 {
-    int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
+    int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC);
     int fd = ::open(path.c_str(), flags, 0644);
     if (fd < 0) {
         fprintf(stderr, "gpucc: failed to open archive %s\n", path.c_str());
@@ -158,7 +158,13 @@ void gpu_run_frontend(
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     CompileProfile& prof,
-    const int8_t* d_tu_pch_id = nullptr);
+    const int8_t* d_tu_pch_id = nullptr,
+    uint32_t compile_flags = 0);
+
+// arch_cxx.cu: replaces preprocessed C++ by C
+void gpu_run_cxx(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, uint32_t compile_flags);
+// SPIR-V for OpenCL from the C text of SYCL kernels. After an error, which is reported, there are no modules.
+void gpu_run_kernels(const std::vector<std::string>& text, uint32_t compile_flags, std::vector<std::vector<uint8_t>>& modules);
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,
@@ -191,6 +197,14 @@ void gpu_run_backend_arch_b(
     CompileProfile& prof,
     CompiledObjResult& out);
 
+// arch_spirv.cu: modules for OpenCL, Vulkan or OpenGL, see SpvTarget
+void gpu_run_backend_spirv(
+    const TokenStreamSoA& ts,
+    TuDesc* d_tus, uint32_t num_tus,
+    CompileProfile& prof,
+    CompiledObjResult& out,
+    uint32_t compile_flags, uint32_t target);
+
 // arch_d.cu (Decoupled Multi-Kernel GPU IR Pipeline: Parse->3AC IR, GPU Opt+RegAlloc, Parallel x86 Lowering, Parallel ELF)
 void gpu_build_multi_pch(
     const GpuVfs& vfs,
@@ -209,3 +223,4 @@ void gpu_run_backend_arch_d(
     uint32_t compile_flags = 0,
     const GpuPchContext* pch = nullptr,
     const int8_t* d_tu_pch_id = nullptr);
+#endif

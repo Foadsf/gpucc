@@ -131,6 +131,14 @@ static int connect_daemon_sock(const char *sock_path) {
         close(fd);
         return -1;
     }
+    /* A socket in /tmp could belong to anyone. */
+    struct ucred peer;
+    socklen_t peer_len = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != getuid()) {
+        fprintf(stderr, "gpucc-client: %s belongs to another user\n", sock_path);
+        close(fd);
+        return -1;
+    }
     return fd;
 }
 

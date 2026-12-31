@@ -259,12 +259,22 @@ __device__ __forceinline__ void elf_copy_warp(
 // ============================================================
 // Stage 1: Block-Parallel Per-TU ELF64 Layout (<<<num_tus, 256>>>)
 // ============================================================
+// A declaration that nothing uses does not belong in the symbol table: linkers warn about some names, and look for
+// all of them in libraries. SYM_IN_RELOC in is_referenced says that a relocation names the symbol.
+static constexpr uint32_t SYM_IN_RELOC = 16u;
+static __device__ __forceinline__ bool elf_sym_kept(const SymRec& s) {
+    uint8_t kind = __ldg(&s.kind);
+    if ((kind != SYM_VAR && kind != SYM_FUNC) || __ldg(&s.linkage) == LINK_LOCAL) return false;
+    return s.section != SEC_UNDEF || s.is_alias || (s.is_referenced & SYM_IN_RELOC) != 0u;
+}
+
 static __global__ void k_elf_layout_tus(
     const TuDesc* __restrict__ d_tus,
     uint32_t num_tus,
     TuEnv* __restrict__ d_envs,
     FuncJob* __restrict__ d_jobs,
     uint32_t num_jobs,
+    const RelocRec* __restrict__ d_reloc_arena,
     const char* __restrict__ d_src,
     ElfOutputDesc* __restrict__ d_out,
     uint32_t* __restrict__ d_tu_elf_sizes)
@@ -319,9 +329,23 @@ static __global__ void k_elf_layout_tus(
     }
     __syncthreads();
 
-    // 1. Assign 16-byte aligned code offsets & exact reloc offsets for all functions!
+    // 0. Mark the symbols that relocations name.
     uint32_t fc = td.func_count;
     uint32_t fs_base = td.func_start;
+    auto mark = [&](const RelocRec& rr) {
+        if (rr.target_kind != REL_SYM || rr.target_id >= env.num_syms) return;
+        SymRec& s = env.syms[rr.target_id];
+        if (!(s.is_referenced & SYM_IN_RELOC)) atomicOr((uint32_t*)&s.is_referenced, SYM_IN_RELOC);
+    };
+    for (uint32_t j = tid; j < fc; j += 256u) {
+        const FuncJob& fj = d_jobs[fs_base + j];
+        if (fj.func_flags & (16u | 64u)) continue;
+        for (uint32_t k = 0u; k < fj.reloc_count; k++) mark(d_reloc_arena[fj.reloc_off + k]);
+    }
+    for (uint32_t k = tid; k < tu_used(env.num_data_relocs, env.max_data_relocs); k += 256u) mark(env.data_relocs[k]);
+    __syncthreads();
+
+    // 1. Assign 16-byte aligned code offsets & exact reloc offsets for all functions!
     for (uint32_t base = 0u; base < fc; base += 256u) {
         uint32_t j = base + tid;
         uint32_t sym_id = 0u;
@@ -443,7 +467,7 @@ static __global__ void k_elf_layout_tus(
             if (al > s_csec_align[cidx]) s_csec_align[cidx] = al;
             uint32_t sz = (s_csec_size[cidx] + al - 1u) & ~(al - 1u);
             it.sec_off = sz;
-            if (it.sym_id < env.num_syms) {
+            if (it.sym_id < tu_used(env.num_syms, env.max_syms)) {
                 env.syms[it.sym_id].val = (int64_t)sz;
             }
             s_csec_size[cidx] = sz + it.size;
@@ -452,7 +476,7 @@ static __global__ void k_elf_layout_tus(
     __syncthreads();
 
     // 3. Count .rela.data vs custom section data relocs & map custom data reloc offsets!
-    uint32_t ndr = env.num_data_relocs;
+    uint32_t ndr = tu_used(env.num_data_relocs, env.max_data_relocs);
     if (nc == 0u) {
         if (tid == 0u) s_drelocs = ndr;
     } else if (ndr > 0u) {
@@ -488,7 +512,7 @@ static __global__ void k_elf_layout_tus(
     }
 
     // 4 & 5 FUSED: Parallel alias resolution + ELF symbol & strtab counting in ONE pass!
-    uint32_t nsyms = env.num_syms;
+    uint32_t nsyms = tu_used(env.num_syms, env.max_syms);
     uint32_t my_loc = 0u, my_glb = 0u, my_str = 0u;
     uint32_t my_alias = 0u;
     for (uint32_t i = tid; i < nsyms; i += 256u) {
@@ -518,9 +542,8 @@ static __global__ void k_elf_layout_tus(
                 s.section    = SEC_UNDEF;
             }
         }
-        uint8_t kind = __ldg(&s.kind);
         uint8_t link = __ldg(&s.linkage);
-        if ((kind != SYM_VAR && kind != SYM_FUNC) || link == LINK_LOCAL) continue;
+        if (!elf_sym_kept(s)) continue;
         if (link == LINK_STATIC) my_loc++; else my_glb++;
         uint32_t alen = __ldg(&s.asm_name_len);
         uint32_t nlen = (alen > 0u) ? alen : __ldg(&s.name_len);
@@ -768,13 +791,15 @@ static __global__ void k_elf_emit_tus(
         // Emit Section Headers
         Elf64_Shdr_Dev* sh = (Elf64_Shdr_Dev*)(out + s_shdr_off);
         sh[1] = {1,  1, 6, 0, s_text_off,   text_sz,         0, 0, 16, 0};
-        sh[2] = {7,  1, 2, 0, s_rodata_off, env.rodata_size, 0, 0, 16, 0};
-        sh[3] = {15, 1, 3, 0, s_data_off,   env.data_size,   0, 0, 16, 0};
-        sh[4] = {21, 8, 3, 0, s_data_off + env.data_size, env.bss_size, 0, 0, 16, 0};
+        const uint32_t data_align = env.data_align > 16u ? env.data_align : 16u;
+        sh[2] = {7,  1, 2, 0, s_rodata_off, env.rodata_size, 0, 0, data_align, 0};
+        sh[3] = {15, 1, 3, 0, s_data_off,   env.data_size,   0, 0, data_align, 0};
+        sh[4] = {21, 8, 3, 0, s_data_off + env.data_size, env.bss_size, 0, 0, data_align, 0};
         for (uint32_t c = 0u; c < nc; c++) {
             const CustomSecRec& cs = env.custom_secs[c];
             uint32_t shtype  = cs.is_nobits ? 8u : 1u;
             uint64_t shflags = cs.is_exec ? 6ULL : (cs.is_write ? 3ULL : 2ULL);
+            if (cs.is_tls) shflags |= 0x400ULL; // SHF_TLS
             uint64_t shalign = cs.align ? (uint64_t)cs.align : 1ULL;
             sh[5u + c] = {s_csec_shname[c], shtype, shflags, 0, s_csec_off[c], cs.size, 0, 0, shalign, 0};
         }
@@ -805,7 +830,7 @@ static __global__ void k_elf_emit_tus(
     // 2. 256-Thread Parallel .symtab + .strtab + sym_map Construction (100% BIT-EXACT!)
     Elf64_Sym_Dev* esyms = (Elf64_Sym_Dev*)(out + s_symtab_off);
     char* strtab = (char*)(out + s_strtab_off);
-    uint32_t nsyms = env.num_syms;
+    uint32_t nsyms = tu_used(env.num_syms, env.max_syms);
     uint32_t loc_cur = 5u + nc;
     uint32_t glb_cur = eo.sym_local_cnt;
     uint32_t str_cur = 1u;
@@ -821,7 +846,7 @@ static __global__ void k_elf_emit_tus(
             const SymRec& s = env.syms[i];
             kind = __ldg(&s.kind);
             uint8_t link = __ldg(&s.linkage);
-            if ((kind == SYM_VAR || kind == SYM_FUNC) && link != LINK_LOCAL) {
+            if (elf_sym_kept(s)) {
                 keep = true;
                 is_local = (link == LINK_STATIC);
                 uint32_t alen = __ldg(&s.asm_name_len);
@@ -865,13 +890,14 @@ static __global__ void k_elf_emit_tus(
                 uint8_t sec     = __ldg(&s.section);
                 uint8_t bind = is_local ? 0u : (is_weak ? 2u : 1u);
                 uint8_t stt  = is_def ? ((kind == SYM_FUNC) ? 2u : 1u) : 0u;
+                if (__ldg(&s.is_tls)) stt = 6u; // STT_TLS
                 uint16_t shndx = ELF_SHN_UNDEF;
                 if (is_def) {
                     if (sec >= 1u && sec <= 4u) shndx = sec;
                     else if (sec >= SEC_FIRST_CUSTOM && (uint32_t)(sec - SEC_FIRST_CUSTOM) < nc) shndx = sec;
                 }
                 uint64_t st_val = is_def ? (uint64_t)s.val : 0ULL;
-                uint64_t st_sz  = (is_def && kind == SYM_VAR && s.type_id < env.num_types)
+                uint64_t st_sz  = (is_def && kind == SYM_VAR && s.type_id < tu_used(env.num_types, env.max_types))
                                   ? (uint64_t)__ldg(&env.types[s.type_id].size) : 0ULL;
 
                 elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt), 0u, shndx, st_val, st_sz);
@@ -920,7 +946,7 @@ static __global__ void k_elf_emit_tus(
     }
 
     // 4. 256-Thread Parallel .rela.data & Custom Data Section Relocations
-    uint32_t ndr = env.num_data_relocs;
+    uint32_t ndr = tu_used(env.num_data_relocs, env.max_data_relocs);
     Elf64_Rela_Dev* rdata = (Elf64_Rela_Dev*)(out + s_relad_off);
     if (nc == 0u) {
         // Direct O(1) index parallel path (100% of zlib/SQLite/FFmpeg!)

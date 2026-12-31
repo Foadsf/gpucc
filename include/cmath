@@ -1,0 +1,118 @@
+#ifndef _GPUCC_CMATH
+#define _GPUCC_CMATH
+
+#include <math.h>
+#include <cstdlib>
+#include <type_traits>
+#undef isnan
+#undef isinf
+#undef isfinite
+#undef signbit
+
+namespace std {
+inline bool isnan(double x) { return x != x; }
+inline bool isinf(double x) { return x == __builtin_inf() || x == -__builtin_inf(); }
+inline bool isfinite(double x) { return x - x == 0; }
+inline bool signbit(double x) { union { double d; unsigned long u; } v; v.d = x; return v.u >> 63; }
+using ::acos;
+inline float acos(float x) { return ::acosf(x); }
+using ::asin;
+inline float asin(float x) { return ::asinf(x); }
+using ::atan;
+inline float atan(float x) { return ::atanf(x); }
+using ::atan2;
+inline float atan2(float x, float y) { return ::atan2f(x, y); }
+using ::ceil;
+inline float ceil(float x) { return ::ceilf(x); }
+using ::cos;
+inline float cos(float x) { return ::cosf(x); }
+using ::cosh;
+inline float cosh(float x) { return ::coshf(x); }
+using ::exp;
+inline float exp(float x) { return ::expf(x); }
+using ::exp2;
+inline float exp2(float x) { return ::exp2f(x); }
+using ::fabs;
+inline float fabs(float x) { return ::fabsf(x); }
+using ::floor;
+inline float floor(float x) { return ::floorf(x); }
+using ::fma;
+inline float fma(float x, float y, float z) { return ::fmaf(x, y, z); }
+using ::fmax;
+inline float fmax(float x, float y) { return ::fmaxf(x, y); }
+using ::fmin;
+inline float fmin(float x, float y) { return ::fminf(x, y); }
+using ::fmod;
+inline float fmod(float x, float y) { return ::fmodf(x, y); }
+using ::frexp;
+using ::cbrt;
+inline float cbrt(float x) { return ::cbrtf(x); }
+using ::expm1;
+inline float expm1(float x) { return ::expm1f(x); }
+using ::log1p;
+inline float log1p(float x) { return ::log1pf(x); }
+using ::asinh;
+inline float asinh(float x) { return ::asinhf(x); }
+using ::acosh;
+inline float acosh(float x) { return ::acoshf(x); }
+using ::atanh;
+inline float atanh(float x) { return ::atanhf(x); }
+using ::erf;
+inline float erf(float x) { return ::erff(x); }
+using ::erfc;
+inline float erfc(float x) { return ::erfcf(x); }
+using ::rint;
+inline float rint(float x) { return ::rintf(x); }
+using ::nearbyint;
+inline float nearbyint(float x) { return ::nearbyintf(x); }
+using ::tgamma;
+inline float tgamma(float x) { return ::tgammaf(x); }
+using ::lgamma;
+inline float lgamma(float x) { return ::lgammaf(x); }
+using ::fdim;
+inline float fdim(float x, float y) { return ::fdimf(x, y); }
+using ::remainder;
+inline float remainder(float x, float y) { return ::remainderf(x, y); }
+using ::nextafter;
+inline float nextafter(float x, float y) { return ::nextafterf(x, y); }
+using ::copysign;
+inline float copysign(float x, float y) { return ::copysignf(x, y); }
+using ::hypot;
+inline float hypot(float x, float y) { return ::hypotf(x, y); }
+using ::ldexp;
+using ::log;
+inline float log(float x) { return ::logf(x); }
+using ::log10;
+inline float log10(float x) { return ::log10f(x); }
+using ::log2;
+inline float log2(float x) { return ::log2f(x); }
+using ::modf;
+using ::pow;
+inline float pow(float x, float y) { return ::powf(x, y); }
+using ::round;
+inline float round(float x) { return ::roundf(x); }
+using ::sin;
+inline float sin(float x) { return ::sinf(x); }
+using ::sinh;
+inline float sinh(float x) { return ::sinhf(x); }
+using ::sqrt;
+inline float sqrt(float x) { return ::sqrtf(x); }
+using ::tan;
+inline float tan(float x) { return ::tanf(x); }
+using ::tanh;
+inline float tanh(float x) { return ::tanhf(x); }
+using ::trunc;
+inline float trunc(float x) { return ::truncf(x); }
+inline double abs(double x) { return ::fabs(x); }
+inline float abs(float x) { return ::fabsf(x); }
+// Whole numbers become double, and so do two different types
+#define _GPUCC_MATH(f) template <class T, class = typename enable_if<is_integral<T>::value>::type> inline double f(T x) { return ::f((double)x); }
+_GPUCC_MATH(acos) _GPUCC_MATH(asin) _GPUCC_MATH(atan) _GPUCC_MATH(ceil) _GPUCC_MATH(cos) _GPUCC_MATH(cosh) _GPUCC_MATH(exp) _GPUCC_MATH(exp2) _GPUCC_MATH(fabs) _GPUCC_MATH(floor) _GPUCC_MATH(log) _GPUCC_MATH(log10) _GPUCC_MATH(log2) _GPUCC_MATH(round) _GPUCC_MATH(sin) _GPUCC_MATH(sinh) _GPUCC_MATH(sqrt) _GPUCC_MATH(tan) _GPUCC_MATH(tanh) _GPUCC_MATH(trunc)
+#undef _GPUCC_MATH
+#define _GPUCC_MATH(f) template <class T, class U, class = typename enable_if<is_arithmetic<T>::value && is_arithmetic<U>::value && !(is_same<T, U>::value && is_floating_point<T>::value)>::type> \
+    inline double f(T x, U y) { return ::f((double)x, (double)y); }
+_GPUCC_MATH(atan2) _GPUCC_MATH(fmax) _GPUCC_MATH(fmin) _GPUCC_MATH(fmod) _GPUCC_MATH(hypot) _GPUCC_MATH(pow)
+#undef _GPUCC_MATH
+}
+
+#endif

@@ -1,0 +1,6 @@
+#ifndef _GPUCC_CASSERT
+#define _GPUCC_CASSERT
+
+#include <assert.h>
+
+#endif

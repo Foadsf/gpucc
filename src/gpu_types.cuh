@@ -27,7 +27,8 @@ enum TypeKind : uint8_t {
     TY_ENUM,
     TY_VA_LIST, // __builtin_va_list (24-byte SysV struct[1] array!)
     TY_I128,    // __int128 (16-byte SysV SYSV_INT+SYSV_INT)
-    TY_U128     // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_U128,    // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_VEC      // float4 and so on in OpenCL C: array_len times base
 };
 
 // Builtin fixed type IDs (always present at indices 0..17 of every TU's type pool!)
@@ -53,14 +54,34 @@ enum BuiltinTypeId : uint32_t {
     TID_FIRST_CUSTOM = 18
 };
 
+static constexpr uint8_t AS_ATOMIC = 3;
+// address_space(1), (2) and (3) in OpenCL C
+static constexpr uint8_t AS_GLOBAL = 4, AS_CONSTANT = 5, AS_LOCAL = 6;
+
+// The vector types of OpenCL C have fixed numbers behind the other types of every file: 2, 3, 4, 8 and 16 components for
+// each type from TID_I8 to TID_F64.
+__device__ __forceinline__ uint32_t tu_vec_tid(uint32_t lane, uint32_t n) {
+    return TID_FIRST_CUSTOM + (lane - TID_I8) * 5u + (n < 5 ? n - 2u : n == 8 ? 3u : 4u);
+}
+__device__ __forceinline__ bool tu_vec_length(int64_t n) { return n == 2 || n == 3 || n == 4 || n == 8 || n == 16; }
+
+// Arrays whose size is only known when the program runs. The parser cannot generate code, so it only notes where the
+// length is written. The code generator turns that into VLA_SIZED: the size in bytes is in a hidden local variable.
+enum VlaKind : uint8_t {
+    VLA_NONE = 0,
+    VLA_EXPR,   // array_len is the first token of the length
+    VLA_SIZED,  // array_len is the number of the variable with the size
+    VLA_CONST   // array_len is the length, but the size of an element is variable
+};
+
 struct TypeRec {
     uint8_t  kind;
     uint8_t  is_unsigned;
     uint8_t  is_variadic;    // for TY_FUNC
     uint8_t  is_complete;    // for TY_STRUCT / TY_UNION / TY_ARRAY
     uint8_t  is_packed;      // __attribute__((packed))
-    uint8_t  is_vla : 4;     // C99 VLA
-    uint8_t  addr_space : 4; // 0=normal, 1=__seg_gs, 2=__seg_fs
+    uint8_t  is_vla : 4;     // array of variable length: a VlaKind; its size is 0
+    uint8_t  addr_space : 4; // 0=normal, 1=__seg_gs, 2=__seg_fs, AS_ATOMIC=_Atomic
     uint16_t align;
     uint32_t size;
     uint32_t base;           // pointee / element / return type
@@ -125,7 +146,7 @@ struct CustomSecRec {
     uint8_t  is_exec;    // SHF_ALLOC | SHF_EXECINSTR
     uint8_t  is_write;   // SHF_WRITE (0 => read-only SHF_ALLOC)
     uint8_t  is_nobits;  // SHT_NOBITS (.bss*)
-    uint8_t  pad;
+    uint8_t  is_tls;     // SHF_TLS (.tdata)
     uint32_t align;      // max alignment of items in this section
     uint32_t size;       // computed in k_elf_layout_tus
     uint32_t reloc_cnt;  // computed in k_elf_layout_tus
@@ -154,6 +175,7 @@ struct SymRec {
     uint8_t  is_weak;       // __attribute__((weak)) -> STB_WEAK
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
+    uint8_t  is_tls;        // __thread: every thread has its own
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
     uint32_t asm_name_off;  // optional __asm__("...") override in d_src (0 if none)
@@ -189,6 +211,16 @@ struct DeclHotCache {
     uint8_t  ce_vct[64];
 };
 
+// File-scope asm statements per file
+#if defined(GPUCC_PORTABLE)
+constexpr uint32_t MAX_TOP_ASMS = 4096u;
+#else
+constexpr uint32_t MAX_TOP_ASMS = 512u;
+#endif
+
+// Counters keep counting when a table is full, so that the error can be reported. Loops over a table must use this.
+__host__ __device__ __forceinline__ uint32_t tu_used(uint32_t num, uint32_t max) { return num < max ? num : max; }
+
 struct TuEnv {
     TypeRec*      types;
     uint32_t      num_types;
@@ -218,6 +250,7 @@ struct TuEnv {
     uint32_t      data_cap;
 
     uint32_t      bss_size;
+    uint32_t      data_align;       // largest alignment in .rodata, .data and .bss, if above 16
 
     RelocRec*     data_relocs;
     uint32_t      num_data_relocs;
@@ -245,8 +278,8 @@ struct TuEnv {
     char*           asm_text;
     uint32_t        asm_text_used;
     uint32_t        asm_text_cap;
-    uint32_t        top_asm_offs[64];
-    uint32_t        top_asm_lens[64];
+    uint32_t        top_asm_offs[MAX_TOP_ASMS];
+    uint32_t        top_asm_lens[MAX_TOP_ASMS];
     uint32_t        num_top_asms;
     uint32_t        has_real_asm;
     DeclHotCache*   hot_cache;      // optional SMEM hot-cache active only during k_arch_d_decl_pass!
@@ -255,6 +288,7 @@ struct TuEnv {
     uint8_t         pack_align;     // active #pragma pack(N) alignment cap (0 = natural)
     uint8_t         pack_sp;        // #pragma pack(push/pop) stack depth
     uint8_t         pack_stk[8];
+    uint32_t        decl_full;      // 1: a struct has too many members, 2: a function too many parameters, 4: an array is too large, 8: too deep, 16: too much asm outside functions, 32: any at all in A to C, 64: too many functions, 128: variable length where C allows none, 256: value for a missing member
 };
 
 // ============================================================
@@ -288,6 +322,14 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     env.types[TID_VOID].ptr_tid = TID_VOIDPTR;
     env.types[TID_I8].ptr_tid   = TID_CHARPTR;
     env.num_types = TID_FIRST_CUSTOM;
+    if (!(env.compile_flags & CF_OPENCL)) return;
+    for (uint32_t lane = TID_I8; lane <= TID_F64; lane++)
+        for (uint32_t n = 2; n <= 16; n = n < 4 ? n + 1 : n * 2) {
+            const uint32_t size = env.types[lane].size * (n == 3 ? 4 : n);
+            set(tu_vec_tid(lane, n), TY_VEC, 0, size, (uint16_t)size, lane);
+            env.types[tu_vec_tid(lane, n)].array_len = n;
+            env.num_types++;
+        }
 }
 
 __device__ __forceinline__ uint32_t tu_alloc_type(TuEnv& env, TypeRec tr) {
@@ -332,15 +374,48 @@ __device__ __forceinline__ uint32_t tu_make_addr_space(TuEnv& env, uint32_t tid,
     return tu_alloc_type(env, tr);
 }
 
+// The type of the value of an _Atomic object
+static __device__ __noinline__ uint32_t tu_plain_type(TuEnv& env, uint32_t tid) {
+    if (tid >= env.max_types || env.types[tid].addr_space != AS_ATOMIC) return tid;
+    switch (env.types[tid].kind) {
+        case TY_BOOL: return TID_BOOL; case TY_I8:  return TID_I8;  case TY_U8:  return TID_U8;
+        case TY_I16:  return TID_I16;  case TY_U16: return TID_U16; case TY_I32: return TID_I32; case TY_U32: return TID_U32;
+        case TY_I64:  return TID_I64;  case TY_U64: return TID_U64; case TY_F32: return TID_F32; case TY_F64: return TID_F64;
+        case TY_F80:  return TID_F80;  case TY_PTR: return tu_make_ptr(env, env.types[tid].base);
+        default:      return tid;
+    }
+}
+
 __device__ __forceinline__ uint32_t tu_make_array(TuEnv& env, uint32_t elem, uint32_t len, bool complete) {
     const TypeRec& et = env.types[elem];
     TypeRec t{};
     t.kind = TY_ARRAY; t.is_complete = complete ? 1 : 0;
     t.align = et.align ? et.align : 1;
     t.size  = complete ? (et.size * len) : 0;
+    // Sizes have 32 bits. Lengths just below 2^32 are negative ones, which mark failed compile-time checks.
+    if (complete && (uint64_t)et.size * len > 0x7FFFFFFFull && len < 0xFFFF0000u) { env.decl_full |= 4u; t.size = 0; }
     t.base  = elem;
     t.array_len = len;
     return tu_alloc_type(env, t);
+}
+
+static __device__ __noinline__ uint32_t tu_make_vla(TuEnv& env, uint32_t elem, uint8_t kind, uint32_t value) {
+    TypeRec t{};
+    t.kind = TY_ARRAY; t.is_complete = 1; t.is_vla = kind;
+    t.align = env.types[elem].align ? env.types[elem].align : 1;
+    t.base = elem; t.array_len = value;
+    return tu_alloc_type(env, t);
+}
+
+// Does the type contain an array whose size has not been calculated yet?
+static __device__ __noinline__ bool tu_has_unsized(const TuEnv& env, uint32_t tid) {
+    for (int i = 0; i < 64 && tid < env.max_types; i++) {
+        const TypeRec& t = env.types[tid];
+        if (t.kind != TY_PTR && t.kind != TY_ARRAY) return false;
+        if (t.is_vla == VLA_EXPR || t.is_vla == VLA_CONST) return true;
+        tid = t.base;
+    }
+    return false;
 }
 
 __device__ __forceinline__ bool ty_is_int(const TypeRec& t) {
@@ -687,41 +762,63 @@ __device__ inline int32_t tu_add_sym(
     return (int32_t)idx;
 }
 
+// Do n bytes at `off` fit below `cap`? Unlike off + n <= cap this cannot wrap around.
+__device__ __forceinline__ bool span_fits(uint32_t off, uint32_t n, uint32_t cap) {
+    return n <= cap && off <= cap - n;
+}
+// Offset of an array element. One that is out of reach becomes FAR_OFF, which no span_fits accepts, even with
+// the offset of a member added.
+static constexpr uint32_t FAR_OFF = 0x80000000u;
+__device__ __forceinline__ uint32_t elem_off(uint32_t base, uint32_t idx, uint32_t esz) {
+    uint64_t o = (uint64_t)base + (uint64_t)idx * esz;
+    return o < FAR_OFF ? (uint32_t)o : FAR_OFF;
+}
+
 // Allocate aligned bytes in TU's .rodata / .data / .bss (aligns BOTH start offset AND size!)
+// If they do not fit, *size_ptr ends up above cap, which report_errors() turns into a message.
 __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded) {
     if (align == 0) align = 1u;
+    if (bytes > cap || align > cap) {
+        if (single_threaded) *size_ptr = cap + 1u; else atomicMax(size_ptr, cap + 1u);
+        return 0;
+    }
     uint32_t padded = (bytes + align - 1u) & ~(align - 1u);
     if (padded == 0) padded = align;
     if (single_threaded) {
         uint32_t off = (*size_ptr + align - 1u) & ~(align - 1u);
-        if (off + padded > cap) return 0;
+        if (!span_fits(off, padded, cap)) { *size_ptr = cap + 1u; return 0; }
         *size_ptr = off + padded;
         return off;
     }
     if (align <= 1u) {
         uint32_t off = atomicAdd(size_ptr, padded);
-        return (off + padded <= cap) ? off : 0;
+        return span_fits(off, padded, cap) ? off : 0;
     }
     uint32_t old = *size_ptr;
     while (true) {
         uint32_t off = (old + align - 1u) & ~(align - 1u);
         uint32_t nxt = off + padded;
-        if (nxt > cap) return 0;
+        if (!span_fits(off, padded, cap)) { atomicMax(size_ptr, cap + 1u); return 0; }
         uint32_t prev = atomicCAS(size_ptr, old, nxt);
         if (prev == old) return off;
         old = prev;
     }
 }
 
+__device__ __forceinline__ void tu_note_align(TuEnv& env, uint32_t align) { if (align > 16u && align > env.data_align) atomicMax(&env.data_align, align); }
+
 __device__ inline uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0);
 }
 
 __device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0);
 }
 
 __device__ inline uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0);
 }
 
@@ -756,7 +853,8 @@ __device__ inline uint8_t tu_get_or_add_custom_sec(
 
     uint64_t h = fnv1a_hash(nm, name_len);
     // Determine write flag: writable unless exec or const-without-.data-prefix
-    bool force_write = (name_len >= 5 && dev_streq_cstr(nm, 5, ".data")) ||
+    bool force_write = (name_len == 6 && dev_streq_cstr(nm, 6, ".tdata")) ||
+                       (name_len >= 5 && dev_streq_cstr(nm, 5, ".data")) ||
                        (name_len >= 4 && dev_streq_cstr(nm, 4, ".bss")) ||
                        (name_len >= 10 && dev_streq_cstr(nm, 10, ".init.data")) ||
                        (name_len >= 11 && dev_streq_cstr(nm, 11, ".init.setup")) ||
@@ -785,7 +883,7 @@ __device__ inline uint8_t tu_get_or_add_custom_sec(
     cs.is_exec   = is_exec ? 1 : 0;
     cs.is_write  = want_write ? 1 : 0;
     cs.is_nobits = force_nobits ? 1 : 0;
-    cs.pad       = 0;
+    cs.is_tls    = (name_len == 6 && dev_streq_cstr(nm, 6, ".tdata")) ? 1 : 0;
     cs.align     = align ? align : 1;
     cs.size      = 0;
     cs.reloc_cnt = 0;

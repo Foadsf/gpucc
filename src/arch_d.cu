@@ -1,4 +1,7 @@
 #include "compiler_api.hpp"
+#if GPUCC_PART != 1
+#include "host_diag.hpp"
+#endif
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
 #include "gpu_decl_pass.cuh"
@@ -7,12 +10,18 @@
 #include "gpu_ir.cuh"
 #include "gpu_parse_lean.cuh"
 #include "gpu_elf.cuh"
+#include "gpu_syntax.cuh"
+#if GPUCC_PART != 1
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
+#include "host_eh.hpp"
 #include <cub/cub.cuh>
 #include <chrono>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <unordered_set>
+#endif
 
 // Note: mark internal kernels uniquely to avoid ODR collisions with arch_abc.cu!
 // Fused Raw-Job Compaction + Per-TU Exact-Range `d_sym_map` Init + BFS Root Seeding!
@@ -210,9 +219,11 @@ __global__ void k_clone_pch_envs(
     const uint4* ths = (const uint4*)src.tag_hash;
     for (uint32_t i = tid; i < h4; i += bsz) { shd[i] = shs[i]; thd[i] = ths[i]; }
 
-    uint32_t rsz = (src.rodata_size <= dst.rodata_cap) ? src.rodata_size : dst.rodata_cap;
+    uint32_t rsz = (src.rodata_size < src.rodata_cap) ? src.rodata_size : src.rodata_cap;
+    if (rsz > dst.rodata_cap) rsz = dst.rodata_cap;
     for (uint32_t i = tid; i < rsz; i += bsz) dst.rodata[i] = src.rodata[i];
-    uint32_t dsz = (src.data_size <= dst.data_cap) ? src.data_size : dst.data_cap;
+    uint32_t dsz = (src.data_size < src.data_cap) ? src.data_size : src.data_cap;
+    if (dsz > dst.data_cap) dsz = dst.data_cap;
     for (uint32_t i = tid; i < dsz; i += bsz) dst.data[i] = src.data[i];
     block_zero_bytes(dst.data, (size_t)dsz, (size_t)dst.data_cap, tid, bsz);
     uint32_t ndr = (src.num_data_relocs <= dst.max_data_relocs) ? src.num_data_relocs : dst.max_data_relocs;
@@ -241,16 +252,18 @@ __global__ void k_clone_pch_envs(
         dst.num_fields      = nf;
         dst.num_params      = np;
         dst.num_syms        = ns;
-        dst.rodata_size     = rsz;
-        dst.data_size       = dsz;
+        // What did not fit in the shared header stays an error.
+        dst.rodata_size     = src.rodata_size > rsz ? dst.rodata_cap + 1u : rsz;
+        dst.data_size       = src.data_size > dsz ? dst.data_cap + 1u : dsz;
         dst.bss_size        = src.bss_size;
+        dst.data_align      = src.data_align;
         dst.num_data_relocs = ndr;
         dst.synth_used      = ssz;
         dst.num_custom_secs = ncs;
         dst.num_cdata_items = ncd;
         dst.asm_text_used   = asz;
         dst.num_top_asms    = src.num_top_asms;
-        for (uint32_t i = 0; i < src.num_top_asms && i < 64u; i++) {
+        for (uint32_t i = 0; i < src.num_top_asms && i < MAX_TOP_ASMS; i++) {
             dst.top_asm_offs[i] = src.top_asm_offs[i];
             dst.top_asm_lens[i] = src.top_asm_lens[i];
         }
@@ -3043,6 +3056,9 @@ __global__ void k_par_plan_splits(
         return;
     }
 
+    // A parallel region is a function inside the function. Such code is not split.
+    for (uint32_t p = bs; p < be; p++) if (__ldg(kinds + p) == TK_PARALLEL) return;
+
     uint8_t  mode = PAR_NONE;
     uint32_t split_lb = bs, split_rb = be;
     uint32_t seq_s = 0, seq_e = 0;
@@ -3457,7 +3473,7 @@ __global__ void k_par_stitch(
                 if (fi < PAR_MAX_FUNCS) d_fallback_jids[fi] = jid;
             }
         } else {
-            bool all_ok = true;
+            bool all_ok = (d_jobs[jid].error_code == 0); // the full compilation reports the error
             uint32_t cur_pos = pd.hole_ir_pos;
             int32_t max_fr = pd.skel_frame_used;
             int32_t def_pos = -1;
@@ -3642,9 +3658,11 @@ __global__ void k_par_stitch(
             return UINT32_MAX;
         };
 
+        bool lost_goto = false;
         for (uint32_t g = 0; g < pd.skel_num_gotos; g++) {
             uint32_t tgt = find_lbl(pd.skel_gotos[g]);
-            if (tgt != UINT32_MAX) dst[shift_skel(pd.skel_gotos[g].jmp_disp_at)].imm = tgt;
+            if (tgt == UINT32_MAX) lost_goto = true;
+            else dst[shift_skel(pd.skel_gotos[g].jmp_disp_at)].imm = tgt;
         }
         for (uint32_t c = 0; c < pd.num_chunks; c++) {
             if (s_chunk_drop[c]) continue;
@@ -3652,12 +3670,13 @@ __global__ void k_par_stitch(
             uint32_t cbase = s_chunk_base[c];
             for (uint32_t g = 0; g < cr.num_gotos; g++) {
                 uint32_t tgt = find_lbl(cr.gotos[g]);
-                if (tgt != UINT32_MAX) dst[cbase + cr.gotos[g].jmp_disp_at].imm = tgt;
+                if (tgt == UINT32_MAX) lost_goto = true;
+                else dst[cbase + cr.gotos[g].jmp_disp_at].imm = tgt;
             }
         }
 
         d_meta[jid] = {s_final_ir_off, s_final_len, 0, 0};
-        d_jobs[jid].error_code = 0;
+        d_jobs[jid].error_code = lost_goto ? (int32_t)FE_NO_LABEL : 0;
     }
 }
 
@@ -4045,7 +4064,7 @@ __global__ void k_par_local_static_init(
                     atomicOr(&s_fallback, 1u);
                 } else {
                     uint32_t idx = (uint32_t)s_idx[i];
-                    if (idx < it.arr_len && it.doff + (idx + 1u) * esz <= env.data_cap) {
+                    if (idx < it.arr_len && span_fits(elem_off(it.doff, idx, esz), esz, env.data_cap)) {
                         uint8_t* dst = env.data + it.doff + idx * esz;
                         for (uint32_t b = 0; b < esz; b++) dst[b] = (uint8_t)((uv >> (b * 8u)) & 0xFFu);
                     }
@@ -4107,7 +4126,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     if (par_phase == 0u && wid >= n_par_funcs) return;
     // SMEM-resident hot parser state (~5.0 KB/block -> 50 KB at 10 blks/SM inside 64 KB SMEM carveout -> occ=10 + 64 KB L1D!)
     // Eliminates 32-lane interleaved local-memory L1D thrashing for FuncCompilerT, local_hash[256], sym_cache[32], and field_cache[16]!
-    __shared__ alignas(16) uint8_t s_fc_raw[2][sizeof(FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>)];
+    alignas(16) __shared__ uint8_t s_fc_raw[2][sizeof(FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>)];
     __shared__ int16_t         s_local_hash[2][256];
     __shared__ SymCacheEntry   s_sym_cache[2][32];
     __shared__ FieldCacheEntry s_field_cache[2][16];
@@ -4284,7 +4303,11 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     // Phase 1: FUSED Skeletons + Solo-SM Heavy Funcs + Dynamic Chunks + Bulk across ALL 82 SMs AT t=0!
     // Eliminates the entire serial `skel` barrier (~7-10ms/wave)!
     uint32_t smid = 0u;
+#if defined(GPUCC_PORTABLE)
+    smid = gpurt::tls.worker;
+#else
     asm("mov.u32 %0, %%smid;" : "=r"(smid));
+#endif
     smid &= 127u;
 
     uint32_t* d_sm_owner = d_sm_heavy ? (d_sm_heavy + 132) : nullptr;
@@ -4338,7 +4361,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
                 for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) any_m |= *((volatile uint32_t*)&d_par_sched[2u + w]);
                 if (!any_m) break;
             }
-            __nanosleep(4096u);
+            gpu_pause(4096u);
             continue;
         }
         // 1. Drain remaining skeletons immediately across all active SMs!
@@ -4392,7 +4415,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
                 if (!any_m) break;
                 continue; // grab remaining chunk right away!
             }
-            __nanosleep(2048u);
+            gpu_pause(2048u);
             continue;
         }
 
@@ -4445,7 +4468,8 @@ __global__ void k_post_ir_seed(
         return;
     }
     uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
-    for (uint32_t k = tid; k < env.num_data_relocs; k += blockDim.x) {
+    const uint32_t ndr = tu_used(env.num_data_relocs, env.max_data_relocs);
+    for (uint32_t k = tid; k < ndr; k += blockDim.x) {
         const RelocRec& rr = env.data_relocs[k];
         if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
             atomicOr((uint32_t*)&env.syms[rr.target_id].is_referenced, 4u);
@@ -4653,9 +4677,10 @@ __global__ void k_mini_gas_count(
 
     if (tid == 0u) {
         uint32_t top_b = 0u;
-        for (uint32_t k = 0; k < env.num_top_asms && k < 64u; k++) top_b += env.top_asm_lens[k];
-        s_tot[5] = top_b;
-        s_tot[4] = top_b;
+        for (uint32_t k = 0; k < env.num_top_asms && k < MAX_TOP_ASMS; k++) top_b += env.top_asm_lens[k];
+        // Added, not stored: another warp may have added its own bytes already.
+        atomicAdd(&s_tot[5], top_b);
+        atomicAdd(&s_tot[4], top_b);
     }
 
     const TuDesc& td = d_tus[tu];
@@ -4761,7 +4786,7 @@ __global__ void k_mini_gas_pack(
         s_pos[3] = d_offs[tu].n_str_bytes;
         uint32_t mpos = d_offs[tu].n_asm_bytes;
         // Pack file-scope top_asms (e.g. .static_call.text) at start of this TU's asm slice!
-        for (uint32_t k = 0; k < env.num_top_asms && k < 64u; k++) {
+        for (uint32_t k = 0; k < env.num_top_asms && k < MAX_TOP_ASMS; k++) {
             uint32_t aoff = env.top_asm_offs[k];
             uint32_t alen = env.top_asm_lens[k];
             if (aoff + alen <= env.asm_text_cap) {
@@ -4918,6 +4943,10 @@ struct DevBuf {
     }
 };
 
+#if GPUCC_PART == 1
+// The other half starts these
+extern const void* const gpucc_arch_d_templates[] = {(const void*)k_arch_d_parse_to_ir<false, false>, (const void*)k_arch_d_parse_to_ir<true, true>};
+#else
 struct ArchDPool {
     DevBuf types, fields, params, syms, shash, thash;
     DevBuf rodata, data, drelocs, synth, envs;
@@ -4989,6 +5018,46 @@ static ArchDPool g_arch_d_pool;
 
 void gpu_arch_d_release_pool() {
     g_arch_d_pool.release_all();
+}
+
+// The first syntax error of each file, SYNTAX_OK if there is none.
+static std::vector<uint64_t> check_syntax(const TokenStreamSoA& ts, const TuDesc* d_tus, const TuEnv* d_envs, uint32_t num_tus) {
+    const uint32_t max_funcs = ts.total_tokens / 4u + 1u; // f(){} has five tokens
+    const uint32_t workers = std::max(num_tus, (uint32_t)gpu_dev_info().sm_count * 4u);
+    SyntaxScratch* d_scratch = nullptr;
+    SyntaxFunction* d_funcs = nullptr;
+    unsigned long long* d_first = nullptr;
+    uint32_t* d_count = nullptr; // [0]: functions, [1]: the next one
+    CUDA_CHECK(cudaMalloc(&d_scratch, sizeof(SyntaxScratch) * workers));
+    CUDA_CHECK(cudaMalloc(&d_funcs, sizeof(SyntaxFunction) * max_funcs));
+    CUDA_CHECK(cudaMalloc(&d_first, sizeof(unsigned long long) * num_tus));
+    CUDA_CHECK(cudaMalloc(&d_count, sizeof(uint32_t) * 2));
+    CUDA_CHECK(cudaMemset(d_first, 0xFF, sizeof(unsigned long long) * num_tus));
+    CUDA_CHECK(cudaMemset(d_count, 0, sizeof(uint32_t) * 2));
+    k_syntax_characters<<<num_tus, 256>>>(ts, d_tus, d_first);
+    k_syntax_declarations<<<num_tus, 1>>>(ts, d_tus, d_envs, d_scratch, d_funcs, max_funcs, d_count, d_first);
+    uint32_t num_funcs = 0;
+    CUDA_CHECK(cudaMemcpy(&num_funcs, d_count, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    num_funcs = std::min(num_funcs, max_funcs);
+    if (num_funcs > 0)
+        k_syntax_functions<<<std::min(workers, num_funcs), 1>>>(ts, d_tus, d_envs, d_scratch, d_funcs, num_funcs, d_count + 1, d_first);
+    std::vector<uint64_t> first(num_tus);
+    CUDA_CHECK(cudaMemcpy(first.data(), d_first, sizeof(uint64_t) * num_tus, cudaMemcpyDeviceToHost));
+    cudaFree(d_scratch); cudaFree(d_funcs); cudaFree(d_first); cudaFree(d_count);
+    return first;
+}
+
+// "expected ';' before 'x'" for a result of check_syntax()
+static std::string syntax_message(const TokenStreamSoA& ts, uint64_t error) {
+    const uint32_t tok = (uint32_t)(error >> 16);
+    uint8_t kind = TK_EOF;
+    uint32_t off = 0, len = 0;
+    CUDA_CHECK(cudaMemcpy(&kind, ts.d_kind + tok, 1, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&off, ts.d_off + tok, sizeof(off), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&len, ts.d_len + tok, sizeof(len), cudaMemcpyDeviceToHost));
+    std::string text(std::min(len, 60u), '\0');
+    if (!text.empty()) CUDA_CHECK(cudaMemcpy(&text[0], ts.d_src + off, text.size(), cudaMemcpyDeviceToHost));
+    return host_diag::syntax_text((uint8_t)error, (uint8_t)(error >> 8), kind == TK_EOF ? std::string() : text);
 }
 
 void gpu_build_multi_pch(
@@ -5167,6 +5236,19 @@ void gpu_build_multi_pch(
         fflush(stderr);
         cudaEventDestroy(pe0); cudaEventDestroy(pe1); cudaEventDestroy(pe2); cudaEventDestroy(pe3);
     }
+    // Headers in front of many files are only seen here.
+    const std::vector<uint64_t> bad = check_syntax(out_pch.pch_ts, d_ptus, (const TuEnv*)out_pch.d_pch_envs, K);
+    for (uint64_t e : bad) {
+        if (e == SYNTAX_OK) continue;
+        uint32_t off = 0;
+        CUDA_CHECK(cudaMemcpy(&off, out_pch.pch_ts.d_off + (uint32_t)(e >> 16), sizeof(off), cudaMemcpyDeviceToHost));
+        const uint32_t from = off > 400u ? off - 400u : 0u;
+        std::string around(std::min(800u, out_pch.pch_ts.src_size - from), '\0');
+        CUDA_CHECK(cudaMemcpy(&around[0], out_pch.pch_ts.d_src + from, around.size(), cudaMemcpyDeviceToHost));
+        host_diag::error("a header that several files include", syntax_message(out_pch.pch_ts, e));
+        host_diag::show_line(around.data(), around.size(), off - from);
+    }
+
     k_tag_pch_env_offsets<<<K, 256>>>(
         (TuEnv*)out_pch.d_pch_envs, (FuncJob*)out_pch.d_pch_raw_jobs, out_pch.d_pch_fcnt, K, P_JOBS);
 
@@ -5209,6 +5291,147 @@ void gpu_release_multi_pch(GpuPchContext& p) {
     p.num_pchs = 0;
 }
 
+#endif
+// First brace without a partner in each file.
+__global__ void k_find_open_brace(
+    const uint8_t* __restrict__ d_kind, const uint32_t* __restrict__ d_match, const TuDesc* __restrict__ d_tus,
+    uint32_t* __restrict__ d_first)
+{
+    const TuDesc& tu = d_tus[blockIdx.x];
+    for (uint32_t i = threadIdx.x; i < tu.tok_count; i += blockDim.x) {
+        uint32_t t = tu.tok_start + i;
+        if ((d_kind[t] == TK_LBRACE || d_kind[t] == TK_RBRACE) && d_match[t] == UINT32_MAX) {
+            atomicMin(d_first + blockIdx.x, t);
+            break;
+        }
+    }
+}
+#if GPUCC_PART != 1
+
+// Reports what the parser could not compile, with the source line where it is known. Returns false after an error.
+// The other code generators call it too.
+bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const TuDesc* d_tus,
+                   const TuEnv* d_envs, uint32_t num_tus, const std::vector<FuncJob>& jobs)
+{
+    std::vector<TuDesc>  tus(num_tus);
+    std::vector<TuEnv>   envs(num_tus);
+    std::vector<uint32_t> brace(num_tus, UINT32_MAX);
+    CUDA_CHECK(cudaMemcpy(tus.data(), d_tus, sizeof(TuDesc) * num_tus, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(envs.data(), d_envs, sizeof(TuEnv) * num_tus, cudaMemcpyDeviceToHost));
+    uint32_t* d_brace = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_brace, sizeof(uint32_t) * num_tus));
+    CUDA_CHECK(cudaMemset(d_brace, 0xFF, sizeof(uint32_t) * num_tus));
+    k_find_open_brace<<<num_tus, 256>>>(ts.d_kind, ts.d_match, d_tus, d_brace);
+    CUDA_CHECK(cudaMemcpy(brace.data(), d_brace, sizeof(uint32_t) * num_tus, cudaMemcpyDeviceToHost));
+    cudaFree(d_brace);
+
+    const std::vector<uint64_t> syntax = check_syntax(ts, d_tus, d_envs, num_tus);
+    uint32_t before = host_diag::count();
+    std::vector<std::string> pp(num_tus), original(num_tus);
+    auto load = [&](uint32_t t) {
+        if (!pp[t].empty() || tus[t].pp_len == 0) return;
+        pp[t].resize(tus[t].pp_len);
+        CUDA_CHECK(cudaMemcpy(&pp[t][0], ts.d_src + tus[t].pp_off, tus[t].pp_len, cudaMemcpyDeviceToHost));
+        std::ifstream in(host_diag::files()[t], std::ios::binary);
+        original[t].assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    // Reports at a token of the file, or for the file as a whole if `tok` is UINT32_MAX.
+    auto report = [&](uint32_t t, uint32_t tok, const std::string& func, const std::string& msg) {
+        std::string where = host_diag::files()[t];
+        load(t);
+        size_t at = SIZE_MAX;
+        if (tok != UINT32_MAX) {
+            uint32_t off = 0;
+            CUDA_CHECK(cudaMemcpy(&off, ts.d_off + tok, sizeof(off), cudaMemcpyDeviceToHost));
+            at = (size_t)off - tus[t].pp_off;
+            if (at < pp[t].size()) {
+                size_t b = pp[t].rfind('\n', at), e = pp[t].find('\n', at);
+                b = (at == 0 || b == std::string::npos) ? 0 : b + 1;
+                if (e == std::string::npos) e = pp[t].size();
+                if (b <= e) {
+                    size_t from = func.empty() ? 0 : original[t].find(func + "(");
+                    size_t line = host_diag::find_line(original[t], std::string_view(pp[t]).substr(b, e - b),
+                                                       from == std::string::npos ? 0 : from);
+                    if (line) where += ":" + std::to_string(line);
+                }
+            }
+        }
+        host_diag::error(where, (func.empty() ? "" : "in function '" + func + "': ") + msg);
+        if (at != SIZE_MAX) host_diag::show_line(pp[t].data(), pp[t].size(), at);
+    };
+
+    auto name_of = [&](const FuncJob& j) {
+        SymRec sym{};
+        CUDA_CHECK(cudaMemcpy(&sym, envs[j.tu_id].syms + j.sym_id, sizeof(sym), cudaMemcpyDeviceToHost));
+        std::string name(sym.name_len, '\0');
+        const char* names = (sym.name_off & 0x80000000u) ? envs[j.tu_id].synth_names
+                          : (sym.name_off & 0x40000000u) ? pch_ts.d_src : ts.d_src;
+        if (names && !name.empty()) CUDA_CHECK(cudaMemcpy(&name[0], names + (sym.name_off & 0x3FFFFFFFu), name.size(), cudaMemcpyDeviceToHost));
+        return name;
+    };
+
+    for (uint32_t t = 0; t < num_tus; t++) {
+        if (brace[t] != UINT32_MAX) report(t, brace[t], "", "brace without a partner");
+        else if (syntax[t] != SYNTAX_OK) {
+            const uint32_t tok = (uint32_t)(syntax[t] >> 16);
+            std::string func;
+            for (const FuncJob& j : jobs)
+                if (j.tu_id == t && !(j.func_flags & 256u) && tok >= j.body_start && tok <= j.body_end) { func = name_of(j); break; }
+            report(t, tok, func, syntax_message(ts, syntax[t]));
+        }
+        const TuEnv& e = envs[t];
+        auto full = [&](const char* what, uint32_t used, uint32_t cap) {
+            if (used > cap) report(t, UINT32_MAX, "", std::string("too many ") + what + " (the limit is " + std::to_string(cap) + ")");
+        };
+        if (e.decl_full & 1u) report(t, UINT32_MAX, "", "a struct has too many members");
+        if (e.decl_full & 2u) report(t, UINT32_MAX, "", "a function has too many parameters");
+        if (e.decl_full & 4u) report(t, UINT32_MAX, "", "an array is larger than 2 GB");
+        if (e.decl_full & 8u) report(t, UINT32_MAX, "", "a type or an initializer is nested too deeply");
+        if (e.decl_full & 16u) report(t, UINT32_MAX, "", "too many asm statements outside functions");
+        if (e.decl_full & 32u) report(t, UINT32_MAX, "", "this code generator cannot compile asm statements outside functions; use --arch=D");
+        if (e.decl_full & 64u) report(t, UINT32_MAX, "", "too many functions");
+        if (e.decl_full & 128u) report(t, UINT32_MAX, "", "an array outside of functions, or a member of a struct, has a length that is not constant");
+        if (e.decl_full & 512u) report(t, UINT32_MAX, "", "the initial value of a static variable is not constant");
+        if (e.decl_full & 256u) report(t, UINT32_MAX, "", "an initializer names a member that the type does not have");
+        if (e.bss_size > 0x7FFFFFFFu) report(t, UINT32_MAX, "", "more than 2 GB of uninitialized data");
+        full("types", e.num_types, e.max_types);
+        full("struct members", e.num_fields, e.max_fields);
+        full("parameters", e.num_params, e.max_params);
+        full("declarations", e.num_syms, e.max_syms);
+        full("bytes of constants", e.rodata_size, e.rodata_cap);
+        full("bytes of initialized data", e.data_size, e.data_cap);
+        full("addresses in initialized data", e.num_data_relocs, e.max_data_relocs);
+        full("bytes of static names", e.synth_used, e.synth_cap);
+        full("sections", e.num_custom_secs, e.max_custom_secs);
+        full("objects in named sections", e.num_cdata_items, e.max_cdata_items);
+        full("bytes of asm", e.asm_text_used, e.asm_text_cap);
+    }
+    for (const FuncJob& j : jobs) {
+        if (j.error_code == 0) continue;
+        if (host_diag::count() - before >= 20) break;
+        if (syntax[j.tu_id] != SYNTAX_OK) continue; // a consequence, most of the time
+        const std::string name = name_of(j);
+        if (j.error_code < 0) {
+            report(j.tu_id, UINT32_MAX, name, "the function is too large");
+            continue;
+        }
+        uint32_t at = (uint32_t)j.error_code >> 8;
+        bool in_pch = (j.func_flags & 256u) != 0;
+        std::string msg = host_diag::text((uint32_t)j.error_code & 0xFFu);
+        uint32_t tok = (at && !in_pch) ? j.body_start + at - 1u : UINT32_MAX;
+        if (tok != UINT32_MAX && func_error_names((uint32_t)j.error_code & 0xFFu)) {
+            uint32_t off = 0, len = 0;
+            CUDA_CHECK(cudaMemcpy(&off, ts.d_off + tok, sizeof(off), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(&len, ts.d_len + tok, sizeof(len), cudaMemcpyDeviceToHost));
+            std::string id(std::min(len, 200u), '\0');
+            if (!id.empty()) CUDA_CHECK(cudaMemcpy(&id[0], ts.d_src + off, id.size(), cudaMemcpyDeviceToHost));
+            msg += " '" + id + "'";
+        }
+        report(j.tu_id, tok, name, msg);
+    }
+    return host_diag::count() == before;
+}
+
 void gpu_run_backend_arch_d(
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
@@ -5229,16 +5452,27 @@ void gpu_run_backend_arch_d(
     bool heavy_tu = (avg_tok > 120000) || (use_pch && pch->max_pch_syms > 6000) || (num_tus <= 8 && ts.total_tokens > 200000);
     bool single_giant = (num_tus <= 8 && ts.total_tokens > 200000);
     bool wide_heavy = heavy_tu && (num_tus >= 200);
-    const uint32_t MAX_TYPES_TU   = single_giant ? 65536 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192));
-    const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384));
-    const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384));
-    const uint32_t MAX_SYMS_TU    = single_giant ? 65536 : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192));
-    const uint32_t MAX_RODATA_TU  = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024));
-    const uint32_t MAX_DATA_TU    = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024));
-    const uint32_t MAX_DRELOC_TU  = single_giant ? 65536 : (heavy_tu ? 16384 : 4096);
-    const uint32_t MAX_SYNTH_TU   = single_giant ? (1024 * 1024) : (64 * 1024);
+    // The main memory of a computer is larger than that of a GPU, and nothing is reserved for files that do not exist.
+#if defined(GPUCC_PORTABLE)
+    const uint32_t BIG = num_tus <= 8 ? 8 : (num_tus <= 64 ? 4 : 1);
+#else
+    const uint32_t BIG = 1;
+#endif
+    const bool roomy = num_tus <= 8;  // a small program can include large headers, such as Vulkan's
+    const uint32_t MAX_TYPES_TU   = roomy ? 65536 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192));
+    const uint32_t MAX_FIELDS_TU  = roomy ? 131072 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384));
+    const uint32_t MAX_PARAMS_TU  = roomy ? 131072 : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384));
+    const uint32_t MAX_SYMS_TU    = roomy ? 65536 : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192));
+    const uint32_t MAX_RODATA_TU  = BIG * (single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024)));
+    const uint32_t MAX_DATA_TU    = BIG * (single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024)));
+    const uint32_t MAX_DRELOC_TU  = BIG * (single_giant ? 65536 : (heavy_tu ? 16384 : 4096));
+    const uint32_t MAX_SYNTH_TU   = roomy ? (1024 * 1024) : (64 * 1024);
+#if defined(GPUCC_PORTABLE)
+    const uint32_t MAX_ASM_TXT_TU = 1024 * 1024;
+#else
     const uint32_t MAX_ASM_TXT_TU = (compile_flags & CF_KERNEL_MODEL) ? (wide_heavy ? (256 * 1024) : (512 * 1024)) : (16 * 1024);
-    const uint32_t MAX_JOBS_TU    = wide_heavy ? 20480 : (heavy_tu ? 28672 : 4096);
+#endif
+    const uint32_t MAX_JOBS_TU    = wide_heavy ? 20480 : (heavy_tu || roomy ? 28672 : 4096);
 
     TypeRec*      d_all_types   = P.types.ensure<TypeRec>((size_t)num_tus * MAX_TYPES_TU);
     FieldRec*     d_all_fields  = P.fields.ensure<FieldRec>((size_t)num_tus * MAX_FIELDS_TU);
@@ -5585,7 +5819,7 @@ void gpu_run_backend_arch_d(
 
         // Monotonic flat-queue BFS (zero per-iter cudaMemset, zero-stack 128-thread/func block!)
         // Simultaneously claims ONLY live/called DeferredFuncDecls into d_live_def_idx[]!
-        for (int iter = 0; iter < 32 && q_head < q_tail; iter++) {
+        while (q_head < q_tail) {   // ends: every function enters the queue once at most
             uint32_t front_cnt = q_tail - q_head;
             bfs_iters++;
             k_reach_expand_block<<<front_cnt, 128>>>(
@@ -5964,7 +6198,7 @@ void gpu_run_backend_arch_d(
             CUDA_CHECK(cudaMemcpy(h_ptoks, d_skel_order, sizeof(uint32_t) * n_par_funcs, cudaMemcpyDeviceToHost));
             for (uint32_t i = 0; i < n_par_funcs; i++) pord[i] = i;
             if (n_par_funcs > 1u) {
-                std::sort(pord, pord + n_par_funcs, [&](uint32_t a, uint32_t b) { return h_ptoks[a] > h_ptoks[b]; });
+                std::sort(pord, pord + n_par_funcs, [&](uint32_t a, uint32_t b) { return h_ptoks[a] != h_ptoks[b] ? h_ptoks[a] > h_ptoks[b] : a < b; });
             }
             CUDA_CHECK(cudaMemcpy(d_skel_order, pord, sizeof(uint32_t) * n_par_funcs, cudaMemcpyHostToDevice));
         }
@@ -5976,7 +6210,7 @@ void gpu_run_backend_arch_d(
             CUDA_CHECK(cudaMemcpy(h_stoks, d_solo_toks, sizeof(uint32_t) * n_solo_total, cudaMemcpyDeviceToHost));
             uint32_t ord[SOLO_MAX_ITEMS];
             for (uint32_t i = 0; i < n_solo_total; i++) ord[i] = i;
-            std::sort(ord, ord + n_solo_total, [&](uint32_t a, uint32_t b) { return h_stoks[a] > h_stoks[b]; });
+            std::sort(ord, ord + n_solo_total, [&](uint32_t a, uint32_t b) { return h_stoks[a] != h_stoks[b] ? h_stoks[a] > h_stoks[b] : a < b; });
             uint32_t sorted_ids[SOLO_MAX_ITEMS];
             for (uint32_t i = 0; i < n_solo_total; i++) sorted_ids[i] = h_sids[ord[i]];
             CUDA_CHECK(cudaMemcpy(d_solo_ids, sorted_ids, sizeof(uint32_t) * n_solo_total, cudaMemcpyHostToDevice));
@@ -6107,7 +6341,7 @@ void gpu_run_backend_arch_d(
         // 6. Warp-Parallel Global Post-IR Dead `static inline` Pruning across ALL 82 SMs!
         k_post_ir_seed<<<num_tus, 128>>>(ts.d_src, d_tus, d_envs, d_jobs, num_tus);
         uint32_t mark_blocks = (total_funcs + 255u) / 256u;
-        for (int iter = 0; iter < 64; iter++) {
+        for (uint32_t iter = 0; iter <= total_funcs; iter++) {   // each round but the last marks a function
             k_post_ir_scan<<<warp_blocks, 128>>>(
                 ts.d_src, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, d_ir_arena, d_meta,
                 enable_icf ? d_icf_canon : nullptr, enable_icf ? d_icf_ok : nullptr, total_funcs);
@@ -6187,6 +6421,12 @@ void gpu_run_backend_arch_d(
                     h_lean_stats[15], h_lean_stats[16], h_lean_stats[17]);
         }
         fflush(stderr);
+    }
+
+    {
+        std::vector<FuncJob> h_jobs(total_funcs);
+        if (total_funcs) CUDA_CHECK(cudaMemcpy(h_jobs.data(), d_jobs, sizeof(FuncJob) * total_funcs, cudaMemcpyDeviceToHost));
+        if (!report_errors(ts, pch_ts, d_tus, d_envs, num_tus, h_jobs)) return;
     }
 
     // ========================================================
@@ -6353,6 +6593,7 @@ void gpu_run_backend_arch_d(
             inp.src_slice.resize(td.pp_len + 16);
             if (td.pp_len > 0) CUDA_CHECK(cudaMemcpy(inp.src_slice.data(), ts.d_src + td.pp_off, td.pp_len, cudaMemcpyDeviceToHost));
             inp.bss_size = e.bss_size;
+            inp.data_align = e.data_align > 16u ? e.data_align : 16u;
 
             uint32_t nsyms = (e.num_syms <= e.max_syms) ? e.num_syms : e.max_syms;
             inp.syms.resize(nsyms);
@@ -6378,7 +6619,7 @@ void gpu_run_backend_arch_d(
             uint32_t asz = (e.asm_text_used <= e.asm_text_cap) ? e.asm_text_used : e.asm_text_cap;
             inp.asm_text.resize(asz);
             if (asz > 0) CUDA_CHECK(cudaMemcpy(inp.asm_text.data(), e.asm_text, asz, cudaMemcpyDeviceToHost));
-            for (uint32_t k = 0; k < e.num_top_asms && k < 64; k++) inp.top_asms.push_back({e.top_asm_offs[k], e.top_asm_lens[k]});
+            for (uint32_t k = 0; k < e.num_top_asms && k < MAX_TOP_ASMS; k++) inp.top_asms.push_back({e.top_asm_offs[k], e.top_asm_lens[k]});
 
             inp.jobs.resize(td.func_count);
             inp.metas.resize(td.func_count);
@@ -6419,7 +6660,7 @@ void gpu_run_backend_arch_d(
     }
     CUDA_CHECK(cudaEventRecord(P.ev0));
     if (tr) CUDA_CHECK(cudaEventRecord(ee_0));
-    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, total_funcs, ts.d_src, d_elf_out, d_elf_szs);
+    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, total_funcs, d_reloc_arena, ts.d_src, d_elf_out, d_elf_szs);
     if (tr) CUDA_CHECK(cudaEventRecord(ee_1));
     size_t tb_e = 0;
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, tb_e, d_elf_szs, d_elf_offs, num_tus + 1));
@@ -6529,6 +6770,11 @@ void gpu_run_backend_arch_d(
             }
 
             auto emit_tu_bytes = [&](uint32_t t, const uint8_t* data, size_t sz, std::vector<uint8_t>* owned_move = nullptr) -> bool {
+                std::vector<uint8_t> with_tables;
+                if (sink.unwind) {
+                    if (!host_eh::rewrite(data, sz, with_tables)) return false;
+                    data = with_tables.data(); sz = with_tables.size(); owned_move = &with_tables;
+                }
                 if (to_archive) {
                     if (owned_move) {
                         arch_owned[t] = std::move(*owned_move);
@@ -6541,8 +6787,8 @@ void gpu_run_backend_arch_d(
                     return true;
                 }
                 int fd = (sink.dir_fd >= 0 && t < sink.rel_names.size())
-                             ? ::openat(sink.dir_fd, sink.rel_names[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)
-                             : ::open(sink.paths[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                             ? ::openat(sink.dir_fd, sink.rel_names[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)
+                             : ::open(sink.paths[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
                 if (fd < 0) return false;
                 size_t done = 0;
                 while (done < sz) {
@@ -6566,7 +6812,7 @@ void gpu_run_backend_arch_d(
                 const auto& sb = st->mini_pack.tus[b];
                 uint64_t wa = (sa.top_asm_len > 0 ? 1000000ULL + (uint64_t)sa.top_asm_len : 0ULL) + (uint64_t)sa.func_cnt * 16ULL;
                 uint64_t wb = (sb.top_asm_len > 0 ? 1000000ULL + (uint64_t)sb.top_asm_len : 0ULL) + (uint64_t)sb.func_cnt * 16ULL;
-                return wa > wb;
+                return wa != wb ? wa > wb : a < b;
             });
 
             std::vector<uint32_t> pure_tus;
@@ -6756,3 +7002,4 @@ void gpu_run_backend_arch_d(
     }
     prof.total_code_bytes = code_sum;
 }
+#endif  // GPUCC_PART

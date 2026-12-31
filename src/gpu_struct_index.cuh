@@ -127,7 +127,7 @@ __global__ void k_idx_fused_emit(
         typename BlockScanI::TempStorage si;
         typename BlockScanU::TempStorage su;
     } s_tmp;
-    __shared__ int32_t  s_depth[IDX_TILE];
+    alignas(16) __shared__ int32_t s_depth[IDX_TILE];   // read as int4 below
     __shared__ uint32_t s_tu0;
     __shared__ uint32_t s_has_eof;
     __shared__ int32_t  s_blk_d0;
@@ -266,6 +266,7 @@ __global__ void k_link_matched_braces(
     }
 }
 
+#if GPUCC_PART != 1  // host side, see common.cuh
 struct IdxDevBuf {
     void*  ptr = nullptr;
     size_t cap = 0;
@@ -417,3 +418,4 @@ inline void run_gpu_structural_indexer(
     CUDA_CHECK(cudaEventElapsedTime(&ms, I.e0, I.e1));
     out_ms = ms;
 }
+#endif

@@ -1,5 +1,8 @@
 # Architecture
 
+> Sections 1 to 3 are about the original CUDA version. How the same kernels run on a CPU is in
+> [portable/README.md](../portable/README.md#how-it-works).
+
 `gpucc` splits compilation into a **shared GPU-resident frontend** (`src/frontend.cu`) and a **GPU backend** (default: Architecture D in `src/arch_d.cu`).
 
 ---
@@ -50,7 +53,28 @@ During development we implemented four GPU backend architectures to study parall
 
 ---
 
-## 4. Source Layout
+## 4. C++ (`src/arch_cxx.cu`)
+
+C++ files take one more step between the preprocessor and the lexer: a kernel, one block per file, reads the preprocessed
+C++ and writes GNU C with the same meaning. All code generators then work unchanged, and line markers keep messages at the
+right place.
+
+* **One structure, `cxx::Compiler`,** holds everything: tokens, scopes, types, classes, templates, a typed syntax tree and
+  the output. It lives in one piece of memory per file; when that is too small, the file runs again with four times as much.
+* **Templates** are kept as positions in the tokens and read again for each set of arguments, with the names bound to them.
+  A body is read when something uses the function.
+* **Constants** (`constexpr`, array lengths, template arguments) are computed by an interpreter for the syntax tree, with a
+  limit on its steps.
+* **Output:** classes become structures with explicit padding, member functions get `this` as a parameter, references
+  become pointers, destructors are called on every way out of a block. Functions that other files may use get their Itanium
+  ABI names. Inline and template functions are `static inline`, plus a weak function with the ABI name where the address is
+  taken.
+
+**Building gpucc with itself.** `GPUCC_PART` divides each `.cu` file: with 1, only the kernels remain, for gpucc; with 2, only
+the host code, for the system's compiler. `chevron --host` turns kernel definitions into declarations for the second part.
+`scripts/bootstrap.sh` needs no division: gpucc compiles every file whole, three stages are compared.
+
+## 5. Source Layout
 
 ```text
 src/
@@ -67,12 +91,20 @@ src/
 ├── gpu_decl_pass.cuh       # Declaration pass, initializers & dead-function BFS
 ├── gpu_func_codegen.cuh    # C99/GNU-C parser, inline asm & IR builder
 ├── gpu_parse_lean.cuh      # Opt-in lean bulk parser variant
+├── gpu_syntax.cuh          # Syntax check of whole files, with messages
 ├── gpu_ir.cuh              # 16-byte IrOp IR, peephole optimizer & regalloc
 ├── gpu_x86_enc.cuh         # x86-64 / SSE2 / kernel-model machine-code encoder
 ├── gpu_elf.cuh             # Parallel GPU ELF64 .o emitter
+├── arch_cxx.cu             # C++ to C, with gpu_cxx.cuh and gpu_cxx_{decl,expr,stmt,eval,emit,virtual,throw,kernel}.cuh; host_cxx.hpp starts it
+├── arch_spirv.cu           # OpenCL C to SPIR-V, with gpu_spirv.cuh, gpu_spirv_builtins.cuh and gpu_spirv_sycl.cuh
+├── gpu_stack.cuh           # Stack for kernels that recurse, on small NVIDIA cards
 ├── arch_d.cu               # Default Architecture D backend
 ├── arch_abc.cu             # Experimental Architectures A, B, and C backends
 ├── host_mini_x86_asm.hpp   # In-process AT&T x86-64 assembler for inline-asm slices
 ├── host_asm_emit.hpp       # Mini-GAS formatter & fallback driver
+├── host_eh.hpp             # Tables for exceptions (.eh_frame, .gcc_except_table)
+├── host_diag.hpp           # Error messages with the line of the source
+├── host_omp.hpp            # OpenMP: rewrites C with #pragma omp into calls of libgomp
+├── host_os.hpp             # Files, processes and pipes on Linux, Windows, macOS and FreeBSD
 └── host_elf_merge.hpp      # In-memory ELF64 relocatable object merger
 ```

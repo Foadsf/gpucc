@@ -1,0 +1,144 @@
+#ifndef _GPUCC_VECTOR
+#define _GPUCC_VECTOR
+#include <cstddef>
+#include <cstring>
+#include <initializer_list>
+#include <iterator>
+#include <new>
+#include <stdexcept>
+#include <utility>
+
+// A small std::vector of gpucc's own, as in <string>.
+namespace std {
+inline namespace __gpucc {
+template <class T> class vector {
+    T*     p;
+    size_t n, cap;
+    void grow(size_t to) {
+        if (to <= cap) return;
+        const size_t c = to < 2 * cap ? 2 * cap : to;
+        T* q = (T*)::operator new(c * sizeof(T));
+        if constexpr (is_trivially_copyable<T>::value) { if (n) memcpy((void*)q, (const void*)p, n * sizeof(T)); }
+        else for (size_t i = 0; i < n; i++) { new ((void*)(q + i)) T(std::move(p[i])); p[i].~T(); }
+        ::operator delete((void*)p);
+        p = q; cap = c;
+    }
+    // Room for k more at `at`; the caller makes the objects there.
+    T* open(size_t at, size_t k) {
+        if (n + k > cap) {
+            const size_t c = n + k < 2 * cap ? 2 * cap : n + k;
+            T* q = (T*)::operator new(c * sizeof(T));
+            carry(q, p, at);
+            carry(q + at + k, p + at, n - at);
+            ::operator delete((void*)p);
+            p = q; cap = c;
+        } else carry(p + at + k, p + at, n - at);
+        n += k;
+        return p + at;
+    }
+    // Moves k objects to memory that may overlap with their own
+    static void carry(T* to, T* from, size_t k) {
+        if constexpr (is_trivially_copyable<T>::value) { if (k) memmove((void*)to, (const void*)from, k * sizeof(T)); }
+        else if (to < from) for (size_t i = 0; i < k; i++) { new ((void*)(to + i)) T(std::move(from[i])); from[i].~T(); }
+        else for (size_t i = k; i-- > 0;) { new ((void*)(to + i)) T(std::move(from[i])); from[i].~T(); }
+    }
+    template <class I> using __iter = typename enable_if<!is_integral<I>::value>::type;
+public:
+    using value_type = T;
+    using difference_type = ptrdiff_t;
+    using reverse_iterator = std::reverse_iterator<T*>;
+    using const_reverse_iterator = std::reverse_iterator<const T*>;
+    using size_type = size_t;
+    using reference = T&;
+    using const_reference = const T&;
+    using iterator = T*;
+    using const_iterator = const T*;
+    vector() : p(nullptr), n(0), cap(0) {}
+    explicit vector(size_t k) : p(nullptr), n(0), cap(0) { resize(k); }
+    vector(size_t k, const T& v) : p(nullptr), n(0), cap(0) { resize(k, v); }
+    template <class I, class = __iter<I>> vector(I first, I last) : p(nullptr), n(0), cap(0) { assign(first, last); }
+    vector(initializer_list<T> l) : p(nullptr), n(0), cap(0) { assign(l.begin(), l.end()); }
+    vector(const vector& o) : p(nullptr), n(0), cap(0) { assign(o.p, o.p + o.n); }
+    vector(vector&& o) noexcept : p(o.p), n(o.n), cap(o.cap) { o.p = nullptr; o.n = o.cap = 0; }
+    ~vector() { clear(); ::operator delete((void*)p); }
+    vector& operator=(const vector& o) { if (this != &o) assign(o.p, o.p + o.n); return *this; }
+    vector& operator=(vector&& o) noexcept { if (this != &o) { vector t(std::move(o)); swap(t); } return *this; }
+    vector& operator=(initializer_list<T> l) { assign(l.begin(), l.end()); return *this; }
+    void swap(vector& o) noexcept { std::swap(p, o.p); std::swap(n, o.n); std::swap(cap, o.cap); }
+    template <class I, class = __iter<I>> void assign(I first, I last) {
+        clear();
+        if constexpr (is_pointer<I>::value) {
+            const size_t k = (size_t)(last - first);
+            grow(k);
+            if constexpr (is_trivially_copyable<T>::value && is_same<typename remove_cv<typename remove_pointer<I>::type>::type, T>::value) { if (k) memcpy((void*)p, (const void*)first, k * sizeof(T)); n = k; return; }
+        }
+        for (; first != last; ++first) emplace_back(*first);
+    }
+    void assign(initializer_list<T> l) { assign(l.begin(), l.end()); }
+    void assign(size_t k, const T& v) { const T x(v); clear(); resize(k, x); }
+    void clear() { while (n) p[--n].~T(); }
+    void reserve(size_t k) { grow(k); }
+    void resize(size_t k) { while (n > k) p[--n].~T(); grow(k); while (n < k) new ((void*)(p + n++)) T(); }
+    void resize(size_t k, const T& v) { while (n > k) p[--n].~T(); if (k > cap) { const T x(v); grow(k); while (n < k) new ((void*)(p + n++)) T(x); } while (n < k) new ((void*)(p + n++)) T(v); }
+    void push_back(const T& v) { if (n == cap) { T x(v); grow(n + 1); new ((void*)(p + n)) T(std::move(x)); } else new ((void*)(p + n)) T(v); n++; }
+    void push_back(T&& v) { if (n == cap) { T x(std::move(v)); grow(n + 1); new ((void*)(p + n)) T(std::move(x)); } else new ((void*)(p + n)) T(std::move(v)); n++; }
+    template <class... A> T& emplace_back(A&&... a) {
+        if (n == cap) { T x(std::forward<A>(a)...); grow(n + 1); new ((void*)(p + n)) T(std::move(x)); } else new ((void*)(p + n)) T(std::forward<A>(a)...);
+        n++;
+        return p[n - 1];
+    }
+    void pop_back() { p[--n].~T(); }
+    T* insert(const T* at, const T& v) { T x(v); return new ((void*)open((size_t)(at - p), 1)) T(std::move(x)); }
+    T* insert(const T* at, T&& v) { T x(std::move(v)); return new ((void*)open((size_t)(at - p), 1)) T(std::move(x)); }
+    T* insert(const T* at, size_t k, const T& v) { const T x(v); T* q = open((size_t)(at - p), k); for (size_t i = 0; i < k; i++) new ((void*)(q + i)) T(x); return q; }
+    template <class I, class = __iter<I>> T* insert(const T* at, I b, I e) {
+        const size_t k = (size_t)distance(b, e);
+        T* q = open((size_t)(at - p), k);
+        if constexpr (is_pointer<I>::value && is_trivially_copyable<T>::value && is_same<typename remove_cv<typename remove_pointer<I>::type>::type, T>::value) { if (k) memcpy((void*)q, (const void*)b, k * sizeof(T)); }
+        else for (T* r = q; b != e; ++b, ++r) new ((void*)r) T(*b);
+        return q;
+    }
+    T* insert(const T* at, initializer_list<T> l) { return insert(at, l.begin(), l.end()); }
+    template <class... A> T* emplace(const T* at, A&&... a) { T x(std::forward<A>(a)...); return new ((void*)open((size_t)(at - p), 1)) T(std::move(x)); }
+    T* erase(const T* at) { return erase(at, at + 1); }
+    T* erase(const T* b, const T* e) {
+        T *q = p + (b - p), *r = p + (e - p);
+        if (q == r) return q;
+        T* to = q;
+        for (; r != p + n; ++r, ++to) *to = std::move(*r);
+        while (p + n != to) p[--n].~T();
+        return q;
+    }
+    void shrink_to_fit() {}
+    T* data() { return p; }
+    const T* data() const { return p; }
+    size_t size() const { return n; }
+    size_t capacity() const { return cap; }
+    bool empty() const { return n == 0; }
+    T& operator[](size_t i) { return p[i]; }
+    const T& operator[](size_t i) const { return p[i]; }
+    T& at(size_t i) { if (i >= n) throw out_of_range("vector::at"); return p[i]; }
+    const T& at(size_t i) const { if (i >= n) throw out_of_range("vector::at"); return p[i]; }
+    T& front() { return p[0]; }
+    const T& front() const { return p[0]; }
+    T& back() { return p[n - 1]; }
+    const T& back() const { return p[n - 1]; }
+    T* begin() { return p; }
+    T* end() { return p + n; }
+    const T* begin() const { return p; }
+    const T* end() const { return p + n; }
+    const T* cbegin() const { return p; }
+    const T* cend() const { return p + n; }
+    reverse_iterator rbegin() { return reverse_iterator(p + n); }
+    reverse_iterator rend() { return reverse_iterator(p); }
+    const_reverse_iterator rbegin() const { return const_reverse_iterator(p + n); }
+    const_reverse_iterator rend() const { return const_reverse_iterator(p); }
+};
+template <class T> bool operator==(const vector<T>& a, const vector<T>& b) { if (a.size() != b.size()) return false; for (size_t i = 0; i < a.size(); i++) if (!(a[i] == b[i])) return false; return true; }
+template <class T> bool operator!=(const vector<T>& a, const vector<T>& b) { return !(a == b); }
+template <class T> bool operator<(const vector<T>& a, const vector<T>& b) { for (size_t i = 0; i < a.size() && i < b.size(); i++) { if (a[i] < b[i]) return true; if (b[i] < a[i]) return false; } return a.size() < b.size(); }
+template <class T> void swap(vector<T>& a, vector<T>& b) noexcept { a.swap(b); }
+template <class I> vector(I, I) -> vector<typename iterator_traits<I>::value_type>;
+}
+}
+#endif

@@ -1,8 +1,13 @@
 #pragma once
 #include "common.cuh"
+#if GPUCC_PART != 1
+#include "host_diag.hpp"
+#endif
 #include <cub/cub.cuh>
+#if GPUCC_PART != 1
 #include <vector>
 #include <algorithm>
+#endif
 
 // ============================================================
 // GPU-Resident C99 Preprocessor v2 (High-Throughput Architecture)
@@ -25,6 +30,22 @@
 //   - 16KB __shared__ per-TU Bloom filter (95-99.6% non-macro reject in 2 SMEM cycles!)
 //   - Fast paths: CHK_TMPL_BLOB, CHK_RAW_COPY_SAFE, VMD_EMPTY, VMD_SIMPLE_LIT
 //   - Single-pass staging buffer with exact rare-overflow retry + uint4 gather
+
+// Which lanes of the whole warp have the same value? Cards before Volta (sm_70) have no instruction for it.
+static __device__ __forceinline__ uint32_t warp_match_any(uint32_t value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    uint32_t same = 0u;
+    for (uint32_t left = 0xFFFFFFFFu; left != 0u;) {
+        const bool equal = __shfl_sync(0xFFFFFFFFu, value, __ffs(left) - 1) == value;
+        const uint32_t lanes = __ballot_sync(0xFFFFFFFFu, equal);
+        if (equal) same = lanes;
+        left &= ~lanes;
+    }
+    return same;
+#else
+    return __match_any_sync(0xFFFFFFFFu, value);
+#endif
+}
 
 static constexpr uint32_t PP_MAX_PARAMS     = 64;
 static constexpr uint32_t PP_MAX_HIDESET    = 16;
@@ -58,7 +79,8 @@ enum DirKind : uint8_t {
     DIR_PRAGMA_ONCE  = 13,
     DIR_ELIF_0       = 14,
     DIR_ELIF_1       = 15,
-    DIR_PRAGMA_PACK  = 16
+    DIR_PRAGMA_PACK  = 16,
+    DIR_ERROR        = 17
 };
 
 enum GapFlags : uint8_t {
@@ -276,13 +298,28 @@ struct PpDepLog {
 };
 
 __device__ __forceinline__ uint32_t ld_acquire_u32(const uint32_t* p) {
+#if defined(GPUCC_PORTABLE)
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    const uint32_t v = *(const volatile uint32_t*)p;
+    __threadfence();
+    return v;
+#else
     uint32_t v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
+#endif
 }
 
 __device__ __forceinline__ void st_release_u32(uint32_t* p, uint32_t v) {
+#if defined(GPUCC_PORTABLE)
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    __threadfence();
+    *(volatile uint32_t*)p = v;
+#else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v));
+#endif
 }
 
 struct PpTuState {
@@ -294,7 +331,7 @@ struct PpTuState {
     uint32_t*   bloom;       // [PP_BLOOM_WORDS] = 16 KB per TU
     uint32_t*   pragma_once;
     uint32_t    epoch;
-    int32_t     err_code;
+    int32_t     err_code;    // 0, -11: macro table full, > 0: index + 1 of an #error or of an #include without a file
 };
 
 // ftlc-style Per-Header Pass-1 Macro-Batch Replay Log (16B uint4 actions, persists across waves!)
@@ -5703,7 +5740,7 @@ __global__ void k_vfs_dir_count(
     uint8_t* __restrict__ chunk_st_out,
     uint32_t num_chunks)
 {
-    __shared__ uint32_t s_buf[4096]; // 16 KB = 64 * 256 bytes
+    alignas(16) __shared__ uint32_t s_buf[4096]; // 16 KB = 64 * 256 bytes
     uint32_t block_byte0 = (blockIdx.x * 64u) * VFS_DFA_CHUNK;
     uint32_t rem = (block_byte0 < n) ? (n - block_byte0) : 0u;
     if (rem > 16384u) rem = 16384u;
@@ -6143,6 +6180,8 @@ __global__ void k_vfs_predecode_dirs(
         if (cln - k >= 4 && dev_streq_cstr(cl + k, 4, "once")) d.kind = DIR_PRAGMA_ONCE;
         else if (cln - k >= 4 && dev_streq_cstr(cl + k, 4, "pack") &&
                  (cln - k == 4 || !is_ident_cont_ch((unsigned char)cl[k + 4]))) d.kind = DIR_PRAGMA_PACK;
+    } else if (kw_l == 5 && dev_streq_cstr(data + kw_s, 5, "error")) {
+        d.kind = DIR_ERROR;
     }
 }
 
@@ -6840,7 +6879,7 @@ __global__ void k_vfs_link_if_and_guards(
 
     for (uint32_t i = ds; i < de; i++) {
         uint8_t k = d_dirs[i].kind;
-        if (k < DIR_IFDEF || k == DIR_PRAGMA_ONCE || k == DIR_PRAGMA_PACK) continue; // Skip #define/#undef/#include/#pragma (~80% of dirs!)
+        if (k < DIR_IFDEF || k == DIR_PRAGMA_ONCE || k == DIR_PRAGMA_PACK || k == DIR_ERROR) continue; // Skip #define/#undef/#include/#pragma (~80% of dirs!)
         d_dirs[i].alt_dir_idx   = de;
         d_dirs[i].endif_dir_idx = de;
         if (k == DIR_IF || k == DIR_IF_0 || k == DIR_IF_1 || k == DIR_IFDEF || k == DIR_IFNDEF) {
@@ -7502,6 +7541,9 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 if (d_file_pure_guard[target]) st.pragma_once[word] |= bit; // promote pure guard to 1-bit!
                 if (rec_ok && inc_sp - 1 == rec_sp) rec_child_inc = true;
                 push_file(target);
+            } else {
+                if (st.err_code == 0) st.err_code = (int32_t)cur_did + 1;
+                rec_ok = false; // never replay a header that has an error
             }
             if (d_p1_prof) t_inc += clock64() - ti0;
             continue;
@@ -7510,6 +7552,11 @@ __device__ __noinline__ void run_pp_skeleton_one(
             uint32_t word = (uint32_t)fr.file_id >> 5;
             uint32_t bit  = 1u << ((uint32_t)fr.file_id & 31);
             st.pragma_once[word] |= bit;
+            continue;
+        }
+        if (dk == DIR_ERROR) {
+            if (st.err_code == 0) st.err_code = (int32_t)cur_did + 1;
+            rec_ok = false;
             continue;
         }
         if (dk == DIR_PRAGMA_PACK) {
@@ -8759,8 +8806,8 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
     uint32_t* __restrict__ d_num_fb,
     uint32_t* __restrict__ d_fb_diag = nullptr)
 {
-    __shared__ alignas(16) uint16_t s_hash_head[8192];
-    __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS];
+    alignas(16) __shared__ uint16_t s_hash_head[8192];
+    alignas(16) __shared__ uint32_t s_bloom[PP_BLOOM_WORDS];
     __shared__ uint32_t             s_once[256];
     __shared__ int64_t              s_if_vals[16];
     __shared__ PpIncFrame           inc_stk[PP_MAX_INC_DEPTH];
@@ -9035,7 +9082,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         }
                     }
                     uint32_t bkey   = active ? b : (0x80000000u | lane);
-                    uint32_t same_b = __match_any_sync(0xFFFFFFFFu, bkey);
+                    uint32_t same_b = warp_match_any(bkey);
                     uint32_t lt_m   = (1u << lane) - 1u;
                     bool dup_b      = active && ((same_b & lt_m) != 0u);
                     uint32_t bad_m  = __ballot_sync(0xFFFFFFFFu, (!active) || bad_def || dup_b);
@@ -9139,7 +9186,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         }
                         // Intra-batch hash-bucket collision check via Ampere __match_any_sync!
                         uint32_t bkey   = is_def ? b : (0x80000000u | lane);
-                        uint32_t same_b = __match_any_sync(0xFFFFFFFFu, bkey);
+                        uint32_t same_b = warp_match_any(bkey);
                         uint32_t lt_m   = (1u << lane) - 1u;
                         bool dup_b      = is_def && ((same_b & lt_m) != 0u);
                         uint32_t bad_m  = __ballot_sync(0xFFFFFFFFu, (lane >= run) || bad_def || dup_b);
@@ -9457,6 +9504,9 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 }
                             }
                             push_file_scalar(target, pre_p1_hit);
+                        } else {
+                            if (lst.err_code == 0) lst.err_code = (int32_t)cur_did + 1;
+                            rec_ok = false; // never replay a header that has an error
                         }
                         if (d_p1_prof) t_inc += clock64() - ti0;
                         continue;
@@ -9464,6 +9514,11 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     if (dk == DIR_PRAGMA_ONCE) {
                         uint32_t word = (uint32_t)fr.file_id >> 5;
                         lst.pragma_once[word] |= (1u << ((uint32_t)fr.file_id & 31));
+                        continue;
+                    }
+                    if (dk == DIR_ERROR) {
+                        if (lst.err_code == 0) lst.err_code = (int32_t)cur_did + 1;
+                        rec_ok = false;
                         continue;
                     }
                     if (dk == DIR_PRAGMA_PACK) {
@@ -9675,8 +9730,8 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
     PpIfFbCache iffb = {},
     const uint32_t* __restrict__ d_tu_list = nullptr)
 {
-    __shared__ alignas(16) uint16_t s_hash_head[8192];
-    __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS];
+    alignas(16) __shared__ uint16_t s_hash_head[8192];
+    alignas(16) __shared__ uint32_t s_bloom[PP_BLOOM_WORDS];
     __shared__ uint32_t             s_once[256];
     __shared__ int64_t              s_if_vals[16];
     __shared__ PpIncFrame           inc_stk[PP_MAX_INC_DEPTH];
@@ -10989,7 +11044,7 @@ __global__ void k_pp_fast_resolve(
     uint32_t* __restrict__ d_num_misses,
     uint32_t* __restrict__ d_hc_stats)
 {
-    __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS]; // 16 KB SMEM per-TU Bloom filter!
+    alignas(16) __shared__ uint32_t s_bloom[PP_BLOOM_WORDS]; // 16 KB SMEM per-TU Bloom filter!
     __shared__ uint32_t s_tile_idx;
     uint32_t loaded_tu = UINT32_MAX;
 
@@ -11432,6 +11487,7 @@ __global__ void k_pp_fill_tu_offsets(
 // ============================================================
 // Persistent VFS Pass-0 Cache + Wave Scratch Pool (Run Pass 0 ONCE!)
 // ============================================================
+#if GPUCC_PART != 1  // host side, see common.cuh
 struct PpDevBuf {
     void*  ptr = nullptr;
     size_t cap = 0;
@@ -11448,6 +11504,8 @@ struct PpDevBuf {
     }
     void release() { if (ptr) { cudaFree(ptr); ptr = nullptr; cap = 0; } }
 };
+
+#endif
 
 // Two-stage miss deduplication + TRUE super-heavy-first LPT bucketing (top ~1% stragglers launch at t=0.00ms!)
 __global__ void k_pp_dedup_misses(
@@ -11551,6 +11609,7 @@ __global__ void k_pp_recheck_dups(
     d_rem_cids[atomicAdd(d_rem_cnt, 1u)] = cid;
 }
 
+#if GPUCC_PART != 1  // host side, see common.cuh
 struct GpuPpCache {
     const char* cached_vfs_data = nullptr;
     uint32_t    cached_num_files = 0;
@@ -12072,6 +12131,48 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
 // ============================================================
 // Main Entry Point: run_gpu_preprocessor
 // ============================================================
+// Prints the first #error, missing include file or macro table overflow of each file.
+inline void pp_report_errors(const GpuVfs& vfs, const PpTuState* d_states, const TuDesc* d_tus, uint32_t num_tus,
+                             const VfsDirEntry* d_dirs, uint32_t total_dirs) {
+    std::vector<PpTuState> states(num_tus);
+    CUDA_CHECK(cudaMemcpy(states.data(), d_states, sizeof(PpTuState) * num_tus, cudaMemcpyDeviceToHost));
+    std::vector<VfsFileEntry> files;
+    std::string paths;
+    for (uint32_t t = 0; t < num_tus; t++) {
+        int32_t code = states[t].err_code;
+        if (code == 0) continue;
+        if (files.empty()) {
+            files.resize(vfs.num_files);
+            paths.resize(vfs.paths_size);
+            CUDA_CHECK(cudaMemcpy(files.data(), vfs.d_files, sizeof(VfsFileEntry) * vfs.num_files, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(&paths[0], vfs.d_paths, vfs.paths_size, cudaMemcpyDeviceToHost));
+        }
+        if (code < 0 || (uint32_t)code > total_dirs) {
+            TuDesc td{};
+            CUDA_CHECK(cudaMemcpy(&td, d_tus + t, sizeof(td), cudaMemcpyDeviceToHost));
+            const VfsFileEntry& f = files[td.vfs_file_id];
+            host_diag::error(paths.substr(f.path_off, f.path_len), "too many macros");
+            continue;
+        }
+        VfsDirEntry dir{};
+        CUDA_CHECK(cudaMemcpy(&dir, d_dirs + (code - 1), sizeof(dir), cudaMemcpyDeviceToHost));
+        for (const VfsFileEntry& f : files) {
+            if (dir.global_start < f.data_off || dir.global_start >= f.data_off + f.data_len) continue;
+            std::string text(f.data_len, '\0');
+            CUDA_CHECK(cudaMemcpy(&text[0], vfs.d_data + f.data_off, f.data_len, cudaMemcpyDeviceToHost));
+            size_t at = dir.global_start - f.data_off;
+            size_t end = text.find('\n', at);
+            if (end == std::string::npos) end = text.size();
+            size_t line = 1 + (size_t)std::count(text.begin(), text.begin() + (ptrdiff_t)at, '\n');
+            size_t hash = text.find('#', at);
+            std::string what = (hash < end) ? text.substr(hash, end - hash) : "";
+            host_diag::error(paths.substr(f.path_off, f.path_len) + ":" + std::to_string(line),
+                             dir.kind == DIR_ERROR ? what : "file not found: " + what);
+            break;
+        }
+    }
+}
+
 inline void run_gpu_preprocessor(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
@@ -12224,6 +12325,7 @@ inline void run_gpu_preprocessor(
             d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
             d_p1_prof, p1h, once_words, iffb, d_fb_tus);
     }
+    pp_report_errors(vfs, d_states, d_tus, num_tus, (const VfsDirEntry*)C.dirs.ptr, C.total_dirs);
     if (save_as_pchs && num_tus > 0) {
         // Persist post-skeleton PCH macro & pragma_once states in VRAM for all subsequent waves!
         uint16_t*   dp_hash   = C.pch_hash.ensure<uint16_t>((size_t)num_tus * hash_cap_per_tu);
@@ -12655,3 +12757,4 @@ inline void run_gpu_pp_refresh_pch_states(
     CUDA_CHECK(cudaEventElapsedTime(&ms, C.e0, C.e1));
     out_ms = ms;
 }
+#endif

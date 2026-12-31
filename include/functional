@@ -1,0 +1,89 @@
+#ifndef _GPUCC_FUNCTIONAL
+#define _GPUCC_FUNCTIONAL
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <new>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
+namespace std {
+template <class T = void> struct less { constexpr bool operator()(const T& a, const T& b) const { return a < b; } };
+template <class T = void> struct greater { constexpr bool operator()(const T& a, const T& b) const { return b < a; } };
+template <class T = void> struct less_equal { constexpr bool operator()(const T& a, const T& b) const { return !(b < a); } };
+template <class T = void> struct greater_equal { constexpr bool operator()(const T& a, const T& b) const { return !(a < b); } };
+template <class T = void> struct equal_to { constexpr bool operator()(const T& a, const T& b) const { return a == b; } };
+template <class T = void> struct not_equal_to { constexpr bool operator()(const T& a, const T& b) const { return a != b; } };
+template <class T = void> struct plus { constexpr T operator()(const T& a, const T& b) const { return a + b; } };
+template <class T = void> struct minus { constexpr T operator()(const T& a, const T& b) const { return a - b; } };
+template <class T = void> struct multiplies { constexpr T operator()(const T& a, const T& b) const { return a * b; } };
+template <> struct less<void> { template <class A, class B> constexpr bool operator()(const A& a, const B& b) const { return a < b; } };
+template <> struct greater<void> { template <class A, class B> constexpr bool operator()(const A& a, const B& b) const { return b < a; } };
+template <> struct equal_to<void> { template <class A, class B> constexpr bool operator()(const A& a, const B& b) const { return a == b; } };
+template <> struct plus<void> { template <class A, class B> constexpr auto operator()(const A& a, const B& b) const { return a + b; } };
+
+inline size_t __hash_bytes(const char* p, size_t n) {
+    uint64_t h = 0x9e3779b97f4a7c15u ^ n, w;
+    for (; n >= 8; n -= 8, p += 8) { memcpy(&w, p, 8); h = (h ^ w) * 0xff51afd7ed558ccdu; h ^= h >> 32; }
+    w = 0;
+    for (size_t i = 0; i < n; i++) w |= (uint64_t)(unsigned char)p[i] << (8 * i);
+    h = (h ^ w) * 0xc4ceb9fe1a85ec53u;
+    return h ^ h >> 29;
+}
+template <class T> struct hash { size_t operator()(const T& v) const noexcept { static_assert(is_integral<T>::value || is_enum<T>::value, "std::hash is not known for this type"); return (size_t)v; } };
+template <class T> struct hash<T*> { size_t operator()(T* p) const noexcept { return (size_t)p; } };
+template <> struct hash<string> { size_t operator()(const string& s) const noexcept { return __hash_bytes(s.data(), s.size()); } };
+template <> struct hash<string_view> { size_t operator()(string_view s) const noexcept { return __hash_bytes(s.data(), s.size()); } };
+template <> struct hash<double> { size_t operator()(double d) const noexcept { uint64_t v; d += 0.0; memcpy(&v, &d, 8); return v; } };
+template <> struct hash<float> { size_t operator()(float d) const noexcept { uint32_t v; d += 0.0f; memcpy(&v, &d, 4); return v; } };
+
+template <class T> class reference_wrapper {
+    T* p;
+public:
+    typedef T type;
+    reference_wrapper(T& v) noexcept : p(&v) {}
+    operator T&() const noexcept { return *p; }
+    T& get() const noexcept { return *p; }
+};
+template <class T> reference_wrapper<T> ref(T& v) noexcept { return reference_wrapper<T>(v); }
+template <class T> reference_wrapper<const T> cref(const T& v) noexcept { return reference_wrapper<const T>(v); }
+
+class bad_function_call : public exception {
+public:
+    virtual ~bad_function_call() noexcept {}
+    virtual const char* what() const noexcept { return "bad_function_call"; }
+};
+
+inline namespace __gpucc {
+template <class S> class function;
+template <class R, class... A> class function<R(A...)> {
+    void* f;
+    R (*run)(void*, A...);
+    void* (*manage)(void*, bool);       // true: a copy of it; false: its end
+    template <class F> static R run_it(void* f, A... a) { return (*(F*)f)(std::forward<A>(a)...); }
+    template <class F> static void* manage_it(void* f, bool copy) { if (copy) return new F(*(const F*)f); delete (F*)f; return nullptr; }
+public:
+    typedef R result_type;
+    function() noexcept : f(nullptr), run(nullptr), manage(nullptr) {}
+    function(nullptr_t) noexcept : f(nullptr), run(nullptr), manage(nullptr) {}
+    function(const function& o) : f(o.f ? o.manage(o.f, true) : nullptr), run(o.run), manage(o.manage) {}
+    function(function&& o) noexcept : f(o.f), run(o.run), manage(o.manage) { o.f = nullptr; }
+    template <class F, class = typename enable_if<!is_same<typename decay<F>::type, function>::value && is_invocable<F&, A...>::value>::type> function(F&& g)
+        : f(new typename decay<F>::type(std::forward<F>(g))), run(&function::template run_it<typename decay<F>::type>), manage(&function::template manage_it<typename decay<F>::type>) {}
+    ~function() { if (f) manage(f, false); }
+    function& operator=(const function& o) { function t(o); swap(t); return *this; }
+    function& operator=(function&& o) noexcept { function t(std::move(o)); swap(t); return *this; }
+    function& operator=(nullptr_t) noexcept { function t; swap(t); return *this; }
+    template <class F, class = typename enable_if<!is_same<typename decay<F>::type, function>::value && is_invocable<F&, A...>::value>::type> function& operator=(F&& g) { function t(std::forward<F>(g)); swap(t); return *this; }
+    void swap(function& o) noexcept { std::swap(f, o.f); std::swap(run, o.run); std::swap(manage, o.manage); }
+    explicit operator bool() const noexcept { return f != nullptr; }
+    R operator()(A... a) const { if (!f) throw bad_function_call(); return run(f, std::forward<A>(a)...); }
+};
+template <class S> bool operator==(const function<S>& f, nullptr_t) noexcept { return !f; }
+template <class S> bool operator!=(const function<S>& f, nullptr_t) noexcept { return (bool)f; }
+}
+}
+#endif

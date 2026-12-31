@@ -1,0 +1,21 @@
+#ifndef _GPUCC_CONDITION_VARIABLE
+#define _GPUCC_CONDITION_VARIABLE
+#include <mutex>
+
+namespace std {
+inline namespace __gpucc {
+class condition_variable {
+    pthread_cond_t c;
+public:
+    condition_variable() { pthread_cond_init(&c, nullptr); }
+    ~condition_variable() { pthread_cond_destroy(&c); }
+    condition_variable(const condition_variable&) = delete;
+    condition_variable& operator=(const condition_variable&) = delete;
+    void notify_one() noexcept { pthread_cond_signal(&c); }
+    void notify_all() noexcept { pthread_cond_broadcast(&c); }
+    void wait(unique_lock<mutex>& l) { pthread_cond_wait(&c, l.mutex()->native_handle()); }
+    template <class F> void wait(unique_lock<mutex>& l, F ready) { while (!ready()) wait(l); }
+};
+}
+}
+#endif

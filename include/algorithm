@@ -1,0 +1,144 @@
+#ifndef _GPUCC_ALGORITHM
+#define _GPUCC_ALGORITHM
+
+#include <cstddef>
+#include <cstring>
+#include <initializer_list>
+#include <iterator>
+#include <new>
+#include <utility>
+
+namespace std {
+template <class T> constexpr const T& min(const T& a, const T& b) { return b < a ? b : a; }
+template <class T> constexpr const T& max(const T& a, const T& b) { return a < b ? b : a; }
+template <class T, class F> constexpr const T& min(const T& a, const T& b, F less) { return less(b, a) ? b : a; }
+template <class T, class F> constexpr const T& max(const T& a, const T& b, F less) { return less(a, b) ? b : a; }
+template <class T> constexpr const T& clamp(const T& v, const T& lo, const T& hi) { return v < lo ? lo : hi < v ? hi : v; }
+
+template <class I, class T> I find(I b, I e, const T& v) { while (b != e && !(*b == v)) ++b; return b; }
+template <class I, class F> I find_if(I b, I e, F f) { while (b != e && !f(*b)) ++b; return b; }
+template <class I, class T> ptrdiff_t count(I b, I e, const T& v) { ptrdiff_t n = 0; for (; b != e; ++b) if (*b == v) n++; return n; }
+template <class I, class F> ptrdiff_t count_if(I b, I e, F f) { ptrdiff_t n = 0; for (; b != e; ++b) if (f(*b)) n++; return n; }
+template <class I, class F> bool any_of(I b, I e, F f) { for (; b != e; ++b) if (f(*b)) return true; return false; }
+template <class I, class F> bool all_of(I b, I e, F f) { for (; b != e; ++b) if (!f(*b)) return false; return true; }
+template <class I, class F> bool none_of(I b, I e, F f) { return !any_of(b, e, f); }
+template <class I, class F> F for_each(I b, I e, F f) { for (; b != e; ++b) f(*b); return f; }
+template <class I, class T> void fill(I b, I e, const T& v) { for (; b != e; ++b) *b = v; }
+template <class I, class N, class T> I fill_n(I b, N n, const T& v) { for (; n > 0; --n, ++b) *b = v; return b; }
+template <class I, class O> O copy(I b, I e, O to) { for (; b != e; ++b, ++to) *to = *b; return to; }
+template <class I, class J> bool equal(I b, I e, J c) { for (; b != e; ++b, ++c) if (!(*b == *c)) return false; return true; }
+template <class I> void reverse(I b, I e) { while (b != e && b != --e) { swap(*b, *e); ++b; } }
+template <class I, class T> I lower_bound(I b, I e, const T& v) {
+    auto n = e - b;
+    while (n > 0) { auto half = n / 2; if (*(b + half) < v) { b = b + half + 1; n -= half + 1; } else n = half; }
+    return b;
+}
+template <class I, class T, class F> I lower_bound(I b, I e, const T& v, F less) {
+    auto n = e - b;
+    while (n > 0) { auto half = n / 2; if (less(*(b + half), v)) { b = b + half + 1; n -= half + 1; } else n = half; }
+    return b;
+}
+template <class I, class T, class F> I upper_bound(I b, I e, const T& v, F less) {
+    auto n = e - b;
+    while (n > 0) { auto half = n / 2; if (!less(v, *(b + half))) { b = b + half + 1; n -= half + 1; } else n = half; }
+    return b;
+}
+template <class I, class T> I upper_bound(I b, I e, const T& v) {
+    auto n = e - b;
+    while (n > 0) { auto half = n / 2; if (!(v < *(b + half))) { b = b + half + 1; n -= half + 1; } else n = half; }
+    return b;
+}
+// Heap sort: never slow and without extra memory
+template <class I, class F> void sort(I b, I e, F less) {
+    const ptrdiff_t n = e - b;
+    auto sink = [&](ptrdiff_t i, ptrdiff_t end) {
+        for (;;) {
+            ptrdiff_t c = 2 * i + 1;
+            if (c >= end) return;
+            if (c + 1 < end && less(b[c], b[c + 1])) c++;
+            if (!less(b[i], b[c])) return;
+            swap(b[i], b[c]);
+            i = c;
+        }
+    };
+    for (ptrdiff_t i = n / 2; i-- > 0;) sink(i, n);
+    for (ptrdiff_t i = n; i-- > 1;) { swap(b[0], b[i]); sink(0, i); }
+}
+template <class I> void sort(I b, I e) { sort(b, e, [](const auto& x, const auto& y) { return x < y; }); }
+
+template <class I, class T> bool binary_search(I b, I e, const T& v) { b = lower_bound(b, e, v); return b != e && !(v < *b); }
+template <class T> T min(initializer_list<T> l) { const T* m = l.begin(); for (const T* p = m; p != l.end(); ++p) if (*p < *m) m = p; return *m; }
+template <class T> T max(initializer_list<T> l) { const T* m = l.begin(); for (const T* p = m; p != l.end(); ++p) if (*m < *p) m = p; return *m; }
+template <class I> I min_element(I b, I e) { I m = b; for (; b != e; ++b) if (*b < *m) m = b; return m; }
+template <class I> I max_element(I b, I e) { I m = b; for (; b != e; ++b) if (*m < *b) m = b; return m; }
+template <class I, class F> I min_element(I b, I e, F less) { I m = b; for (; b != e; ++b) if (less(*b, *m)) m = b; return m; }
+template <class I, class F> I max_element(I b, I e, F less) { I m = b; for (; b != e; ++b) if (less(*m, *b)) m = b; return m; }
+template <class I, class F> I find_if_not(I b, I e, F f) { while (b != e && f(*b)) ++b; return b; }
+template <class I, class J> I search(I b, I e, J c, J d) { for (;; ++b) { I i = b; for (J j = c;; ++i, ++j) { if (j == d) return b; if (i == e) return e; if (!(*i == *j)) break; } } }
+template <class I, class O, class F> O transform(I b, I e, O to, F f) { for (; b != e; ++b, ++to) *to = f(*b); return to; }
+template <class I, class J, class O, class F> O transform(I b, I e, J c, O to, F f) { for (; b != e; ++b, ++c, ++to) *to = f(*b, *c); return to; }
+template <class I, class O, class F> O copy_if(I b, I e, O to, F f) { for (; b != e; ++b) if (f(*b)) { *to = *b; ++to; } return to; }
+template <class I, class N, class O> O copy_n(I b, N n, O to) { for (; n > 0; --n, ++b, ++to) *to = *b; return to; }
+template <class I, class O> O copy_backward(I b, I e, O to) { while (b != e) *--to = *--e; return to; }
+template <class I, class O> O move(I b, I e, O to) { for (; b != e; ++b, ++to) *to = std::move(*b); return to; }
+template <class I, class T> void replace(I b, I e, const T& from, const T& to) { for (; b != e; ++b) if (*b == from) *b = to; }
+template <class I, class F> I remove_if(I b, I e, F f) { while (b != e && !f(*b)) ++b; if (b == e) return b; I to = b; while (++b != e) if (!f(*b)) { *to = std::move(*b); ++to; } return to; }
+template <class I, class T> I remove(I b, I e, const T& v) { return remove_if(b, e, [&](const auto& x) { return x == v; }); }
+template <class I, class F> I unique(I b, I e, F same) { if (b == e) return b; I to = b; while (++b != e) if (!same(*to, *b)) { ++to; if (to != b) *to = std::move(*b); } return ++to; }
+template <class I> I unique(I b, I e) { return unique(b, e, [](const auto& x, const auto& y) { return x == y; }); }
+template <class I> I rotate(I b, I mid, I e) { reverse(b, mid); reverse(mid, e); reverse(b, e); return b + (e - mid); }
+template <class I> bool is_sorted(I b, I e) { if (b != e) for (I n = b; ++n != e; ++b) if (*n < *b) return false; return true; }
+template <class I, class J> bool lexicographical_compare(I b, I e, J c, J d) { for (; b != e && c != d; ++b, ++c) { if (*b < *c) return true; if (*c < *b) return false; } return b == e && c != d; }
+
+template <class I, class F> void push_heap(I b, I e, F less) {
+    for (ptrdiff_t i = e - b - 1; i > 0;) { const ptrdiff_t up = (i - 1) / 2; if (!less(b[up], b[i])) return; swap(b[up], b[i]); i = up; }
+}
+template <class I, class F> void __sink(I b, ptrdiff_t i, ptrdiff_t n, F& less) {
+    for (;;) { ptrdiff_t c = 2 * i + 1; if (c >= n) return; if (c + 1 < n && less(b[c], b[c + 1])) c++; if (!less(b[i], b[c])) return; swap(b[i], b[c]); i = c; }
+}
+template <class I, class F> void pop_heap(I b, I e, F less) { const ptrdiff_t n = e - b - 1; if (n > 0) { swap(b[0], b[n]); __sink(b, 0, n, less); } }
+template <class I, class F> void make_heap(I b, I e, F less) { const ptrdiff_t n = e - b; for (ptrdiff_t i = n / 2; i-- > 0;) __sink(b, i, n, less); }
+// The smallest ones go to [b, mid) in order.
+template <class I, class F> void partial_sort(I b, I mid, I e, F less) {
+    const ptrdiff_t n = mid - b;
+    if (n <= 0) return;
+    make_heap(b, mid, less);
+    for (I i = mid; i != e; ++i) if (less(*i, *b)) { swap(*i, *b); __sink(b, 0, n, less); }
+    sort(b, mid, less);
+}
+template <class I> void partial_sort(I b, I mid, I e) { partial_sort(b, mid, e, [](const auto& x, const auto& y) { return x < y; }); }
+template <class I, class F> void nth_element(I b, I nth, I e, F less) { if (nth != e) partial_sort(b, nth + 1, e, less); }
+
+// Merge sort: insertion for short runs, then the shorter way back and forth between the objects and a buffer
+template <class T> struct __buffer { T* p; size_t n; explicit __buffer(size_t k) : p((T*)::operator new(k * sizeof(T))), n(0) {} ~__buffer() { clear(); ::operator delete((void*)p); } void add(T&& v) { new ((void*)(p + n)) T(std::move(v)); n++; } void clear() { while (n) p[--n].~T(); } };
+template <class I, class F, class T> void __merge_sort(I b, ptrdiff_t n, F& less, __buffer<T>& buf) {
+    if (n <= 12) {
+        for (ptrdiff_t i = 1; i < n; i++) {
+            if (!less(b[i], b[i - 1])) continue;
+            T x(std::move(b[i]));
+            ptrdiff_t j = i;
+            do { b[j] = std::move(b[j - 1]); j--; } while (j > 0 && less(x, b[j - 1]));
+            b[j] = std::move(x);
+        }
+        return;
+    }
+    const ptrdiff_t half = n / 2;
+    __merge_sort(b, half, less, buf);
+    __merge_sort(b + half, n - half, less, buf);
+    if (!less(b[half], b[half - 1])) return;
+    for (ptrdiff_t i = 0; i < half; i++) buf.add(std::move(b[i]));
+    ptrdiff_t i = 0, j = half, to = 0;
+    while (i < half && j < n) { if (less(b[j], buf.p[i])) b[to++] = std::move(b[j++]); else b[to++] = std::move(buf.p[i++]); }
+    while (i < half) b[to++] = std::move(buf.p[i++]);
+    buf.clear();
+}
+template <class I, class F> void stable_sort(I b, I e, F less) {
+    const ptrdiff_t n = e - b;
+    if (n < 2) return;
+    __buffer<typename iterator_traits<I>::value_type> buf((size_t)n / 2 + 1);
+    __merge_sort(b, n, less, buf);
+}
+template <class I> void stable_sort(I b, I e) { stable_sort(b, e, [](const auto& x, const auto& y) { return x < y; }); }
+}
+
+#endif

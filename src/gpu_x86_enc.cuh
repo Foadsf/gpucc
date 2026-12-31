@@ -40,6 +40,7 @@ enum ElfRelocType : uint8_t {
     R_X86_64_PLT32     = 4,
     R_X86_64_GOTPCREL  = 9,
     R_X86_64_32        = 10,
+    R_X86_64_GOTTPOFF  = 22,
     R_X86_64_32S       = 11,
     R_X86_64_REX_GOTPCRELX = 42
 };
@@ -49,7 +50,8 @@ enum RelocTargetKind : uint8_t {
     REL_SYM    = 0, // sym_id is TU symbol index
     REL_RODATA = 1, // sym_id is byte offset inside TU's .rodata
     REL_DATA   = 2, // sym_id is byte offset inside TU's .data
-    REL_BSS    = 3  // sym_id is byte offset inside TU's .bss
+    REL_BSS    = 3, // sym_id is byte offset inside TU's .bss
+    REL_MARK   = 4  // no symbol
 };
 
 struct RelocRec {
@@ -63,6 +65,7 @@ struct RelocRec {
 };
 
 struct X64Asm {
+    static constexpr bool TEXT_ASM = false; // asm statements only as machine code, see try_encode_simple_asm()
     uint8_t*  buf;
     uint32_t  pos;
     uint32_t  cap;
@@ -94,6 +97,7 @@ struct X64Asm {
         emit32((uint32_t)(v & 0xFFFFFFFFULL));
         emit32((uint32_t)(v >> 32));
     }
+    __device__ __forceinline__ uint32_t read32(uint32_t at) const { uint32_t v = 0; if (at + 4 <= cap) memcpy(&v, buf + at, 4); return v; }
     __device__ __forceinline__ void patch32(uint32_t at, uint32_t v) {
         if (at + 4 <= cap) {
             buf[at]     = (uint8_t)(v & 0xFF);
@@ -249,10 +253,13 @@ struct X64Asm {
         emit32(0);
     }
     // RIP-relative GOT load (PIE-safe address of external symbol!)
-    __device__ __forceinline__ void mov_rip_got(uint8_t dst, uint32_t sym_id) {
+    __device__ __forceinline__ void mov_rip_got(uint8_t dst, uint32_t sym_id, bool tls = false) {
         rex(true, dst, 0, 0); emit8(0x8B); modrm(0, dst, 5);
-        add_reloc(pos, sym_id, -4, R_X86_64_GOTPCREL, REL_SYM);
+        add_reloc(pos, sym_id, -4, tls ? R_X86_64_GOTTPOFF : R_X86_64_GOTPCREL, REL_SYM);
         emit32(0);
+        if (!tls) return;
+        // The offset of a thread's variable from the thread pointer, which is at fs:0
+        emit8(0x64); rex(true, dst, 0, 0); emit8(0x03); modrm(0, dst, 4); emit8(0x25); emit32(0); // add dst, fs:[0]
     }
     // -mcmodel=kernel absolute sign-extended 32-bit symbol address: `movq $sym, %dst` (R_X86_64_32S)
     __device__ __forceinline__ void mov_sym_32s(uint8_t dst, uint32_t sym_id) {
@@ -359,6 +366,23 @@ struct X64Asm {
     __device__ __forceinline__ uint32_t jmp_rel32(int32_t disp = 0) {
         emit8(0xE9); uint32_t at = pos; emit32((uint32_t)disp); return at;
     }
+    // Locked instructions of `size` bytes on [RCX]: 0 = xchg RDX, 1 = xadd RDX, 2 = cmpxchg RDX (compares with RAX), 3 = mfence.
+    __device__ __forceinline__ void locked(uint8_t kind, uint8_t size) {
+        if (kind == 3) { emit8(0x0F); emit8(0xAE); emit8(0xF0); return; }
+        if (kind != 0) emit8(0xF0);
+        if (size == 2) emit8(0x66);
+        if (size == 8) emit8(0x48);
+        const uint8_t wide = size == 1 ? 0 : 1;
+        if (kind == 0) emit8(0x86 + wide);
+        else { emit8(0x0F); emit8((kind == 1 ? 0xC0 : 0xB0) + wide); }
+        emit8(0x11); // [rcx], rdx
+    }
+    // lea reg, [rip + label], for a register below 8. Returns the position for patch_branch.
+    __device__ __forceinline__ uint32_t lea_label(uint8_t reg) {
+        rex(true, 0, 0, 0); emit8(0x8D); modrm(0, reg, 5);
+        uint32_t at = pos; emit32(0);
+        return at;
+    }
     __device__ __forceinline__ uint32_t jcc_rel32(uint8_t cc, int32_t disp = 0) {
         emit8(0x0F); emit8(0x80 + cc); uint32_t at = pos; emit32((uint32_t)disp); return at;
     }
@@ -366,6 +390,9 @@ struct X64Asm {
         int32_t rel = (int32_t)target_pos - (int32_t)(disp_at + 4);
         patch32(disp_at, (uint32_t)rel);
     }
+    // For exceptions, see host_eh.hpp: a place in the code with a number, and rsp back to the end of the frame
+    __device__ __forceinline__ void eh_mark(uint32_t n) { add_reloc(pos, 0, (int32_t)n, R_X86_64_NONE, REL_MARK); }
+    __device__ __forceinline__ uint32_t eh_land() { emit8(0x48); emit8(0x8D); emit8(0xA5); emit32(0); return pos - 4; }   // lea rsp, [rbp + patched]
     __device__ __forceinline__ void call_sym(uint32_t sym_id) {
         emit8(0xE8);
         add_reloc(pos, sym_id, -4, R_X86_64_PLT32, REL_SYM);

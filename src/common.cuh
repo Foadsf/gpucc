@@ -1,4 +1,9 @@
 #pragma once
+// GPUCC_PART: 1 compiles only the kernels of a unit, 2 only the rest, so that two compilers can share the work. gpucc
+// compiles its own kernels this way, see scripts/self.sh.
+#if !defined(GPUCC_PART)
+#define GPUCC_PART 0
+#endif
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -13,6 +18,8 @@
         exit(1); \
     } \
 } while (0)
+
+constexpr size_t GPU_STACK = 49152;   // bytes for each thread
 
 struct GpuDevInfo {
     int    sm_count;
@@ -46,6 +53,32 @@ inline void gpu_prefer_max_l1(KernelT kernel) {
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+// These bounds are tuned for new cards. Here the functions that a kernel calls may need more registers than they leave.
+#undef __launch_bounds__
+#define __launch_bounds__(...)
+// Reads through the texture cache, which does not see what the running kernel has written. gpucc uses it for such data too.
+template <typename T> __device__ __forceinline__ T gpu_load(const T* p) { return *p; }
+#define __ldg gpu_load
+// In a function that calls itself, ptxas for sm_35 takes it for granted that all threads of a warp do the same. It lets one
+// of them add for all, and the others read the result before it is there: several get the same number. It is right in a
+// function that does not call itself. See scripts/kepler.py, and tests/kepler.cu for the proof.
+template <typename T> struct GpuSame { using type = T; };
+template <typename T> __device__ __noinline__ T gpu_atomic_add(T* p, typename GpuSame<T>::type v) { return atomicAdd(p, v); }
+template <typename T> __device__ __noinline__ T gpu_atomic_sub(T* p, typename GpuSame<T>::type v) { return atomicSub(p, v); }
+#define atomicAdd gpu_atomic_add
+#define atomicSub gpu_atomic_sub
+#endif
+
+// Lets other threads of the card work. Cards before Volta (sm_70) have no instruction for it.
+static __device__ __forceinline__ void gpu_pause(uint32_t ns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    for (const uint32_t start = (uint32_t)clock(); (uint32_t)clock() - start < ns;) {}
+#else
+    __nanosleep(ns);
+#endif
+}
+
 // ============================================================
 // Architecture Selection
 // ============================================================
@@ -62,6 +95,10 @@ enum CompileFlags : uint32_t {
     CF_KERNEL_MODEL  = 1u << 0, // -mcmodel=kernel / -fno-PIE: direct RIP-rel PC32 (no GOTPCREL)
     CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
+    CF_OPENCL        = 1u << 3, // OpenCL C: vectors and address spaces
+    CF_CXX           = 1u << 4, // C++, translated to C before the lexer
+    CF_NO_EXCEPTIONS = 1u << 5, // -fno-exceptions
+    CF_SYCL          = 1u << 6, // the C text of a SYCL kernel, whose pointers do not say their address space
 };
 
 // ============================================================
@@ -240,6 +277,8 @@ enum TokKind : uint8_t {
     TK_BUILTIN_CHOOSE_EXPR, // __builtin_choose_expr
     TK_BUILTIN_TYPES_COMPAT,// __builtin_types_compatible_p
     TK_BUILTIN_TRAP,        // __builtin_trap
+    TK_PARALLEL,            // __gpucc_parallel and __gpucc_task, see gen_outlined
+    TK_ATOMIC_OP,           // __gpucc_atomic, see gen_atomic_op
     TK_BUILTIN_PREFETCH,    // __builtin_prefetch
     TK_BUILTIN_EXTRACT_RET, // __builtin_extract_return_addr
     TK_BUILTIN_FFS,         // __builtin_ffs
@@ -410,6 +449,44 @@ struct TokenStreamSoA {
     uint32_t  total_tokens;
     uint32_t  cap_tokens;
 };
+
+// What gpu_syntax.cuh finds.
+enum SyntaxError : uint8_t {
+    SE_NONE = 0,
+    SE_EXPECTED,   // `want` is the token that is missing
+    SE_EXPRESSION, // no expression here
+    SE_NAME,       // no name here
+    SE_DECLARATION,// neither a declaration nor a function
+    SE_TYPE,       // a declaration without a type
+    SE_NO_TYPE,    // the name here is not a type
+    SE_TYPES,      // types that do not go together
+    SE_STORAGE,    // more than one storage class
+    SE_UNDECLARED,
+    SE_PLACE,      // case, default or continue in the wrong place
+    SE_NUMBER,
+    SE_STRAY,      // a character that C does not have
+    SE_DEEP,
+    SE_OLD_NAME,   // {name: value}, the form of GNU C before C99
+    SE_NAMES       // more local names than the table holds
+};
+
+// Why a function could not be compiled. FuncJob::error_code holds one of these in its low 8 bits and
+// the token's distance from the start of the body plus one in the rest (0: position unknown).
+enum FuncError : uint8_t {
+    FE_NONE = 0,
+    FE_UNDECLARED, FE_NO_MEMBER, FE_SEMI, FE_SYNTAX, FE_NO_LABEL, FE_STRAY_JUMP,
+    FE_MANY_LOCALS, FE_MANY_JUMPS, FE_MANY_LABELS, FE_MANY_CASES, FE_MANY_ARGS, FE_DEEP, FE_ASM, FE_MANY_FIELDS, FE_ASSIGN,
+    FE_PARALLEL, FE_ATOMIC, FE_TASK_VLA, FE_ARRAY_INIT, FE_ASM_TEXT, FE_VLA, FE_VLA_JUMP, FE_INIT_TYPE, FE_INCOMPLETE, FE_ALIGN,
+    // SPIR-V
+    FE_SPV_LARGE, FE_SPV_TYPE, FE_SPV_VECTOR, FE_SPV_POINTER, FE_SPV_SPACE, FE_SPV_OPERANDS, FE_SPV_ARGS, FE_SPV_BODY, FE_SPV_BUILTIN,
+    FE_SPV_CONSTANT, FE_SPV_CASE, FE_SPV_GOTO, FE_SPV_GROUP, FE_SPV_RECURSION, FE_SPV_KERNEL, FE_SPV_LOCAL_INIT, FE_SPV_VARIABLE, FE_SPV_MEMORIES,
+    FE_SPV_AGAIN   // no error: see again() in gpu_spirv_sycl.cuh
+};
+
+// Is the text at the position part of the message?
+__host__ __device__ __forceinline__ bool func_error_names(uint32_t e) {
+    return e <= FE_NO_MEMBER || e == FE_SPV_ARGS || e == FE_SPV_BODY || e == FE_SPV_BUILTIN || e == FE_SPV_LOCAL_INIT;
+}
 
 // ============================================================
 // Function Compilation Job (Phase 3 -> Phase 4/5)
