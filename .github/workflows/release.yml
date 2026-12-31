@@ -197,6 +197,9 @@ jobs:
           sudo apt-get install -qy $(find "$RUNNER_TEMP/darling" -name 'darling*noble*.deb') > /dev/null
       - name: Run
         run: |
+          # Darling wants its stack at a fixed address. About one process in 30000 has its random Linux stack there and ends with
+          # "Failed to allocate stack" (darlinghq/darling#1428). Without random addresses it is always free.
+          sudo sysctl -w kernel.randomize_va_space=0
           darling shell true > /dev/null 2>&1 < /dev/null || true   # sets up its files
           for f in x86_64 universal; do
             check() { timeout -k 5 400 darling shell sh -c "cd '/Volumes/SystemRoot$PWD' && sh $1 scripts/smoke.sh dist/gpucc-macos-$f out-$f" > $f.log 2>&1 < /dev/null; }
