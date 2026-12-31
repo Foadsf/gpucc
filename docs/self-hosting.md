@@ -35,7 +35,7 @@ Each step ends with something that can be checked, and is useful alone.
    system: `libc.a`, `libstdc++.a`, `libgcc_eh.a`. The CI does this with glibc.
 3. **The libraries.** The one for C is **done**: `sh scripts/musl.sh gpucc musl-1.2.5 DIR` compiles, assembles and archives
    musl with gpucc alone, in about 5 seconds, and `gpucc -nostdinc -I DIR/include -static --sysroot=DIR` makes programs with it.
-   `make -f portable/Makefile libc MUSL=...` compares four test programs (input and output, text, mathematics, system) with
+   `make -f portable/Makefile libc MUSL_SOURCE=...` compares four test programs (input and output, text, mathematics, system) with
    what musl by gcc prints, and runs the C test suites; SQLite and Lua behave as with gcc and glibc.
    Two things differ from musl by gcc: `long double` has the precision of `double`, as in musl for ARM, and the functions of
    `<complex.h>` are missing, because gpucc has no complex numbers yet.

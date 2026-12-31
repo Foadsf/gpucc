@@ -63,9 +63,9 @@ $(B)/gpucc-client: src/gpucc_client.c | $(GEN)
 
 test: all
 	sh scripts/test.sh $(B)/gpucc $(B)/test
-# musl, a C library, made by gpucc alone, and programs with it. MUSL is the unpacked source of musl 1.2.5, https://musl.libc.org
+# musl, a C library, made by gpucc alone, and programs with it. MUSL_SOURCE is the unpacked source of musl 1.2.5, https://musl.libc.org
 libc: all
-	sh scripts/libc.sh $(B)/gpucc $(MUSL) $(B)/test
+	sh scripts/libc.sh $(B)/gpucc $(MUSL_SOURCE) $(B)/test
 # On the devices of this computer; with NEED=need everything has to be there.
 hpc: all
 	sh scripts/hpc.sh $(B)/gpucc $(NEED)
@@ -109,7 +109,7 @@ $(B)/lex_cl: portable/tests/lex_cl.c | $(GEN)
 # ---- OpenCL
 # With one worker gpucc's output is reproducible, so the object files must be identical.
 opencl-test: all
-	@for f in portable/tools/chevron.c src/gpucc_client.c tests/c99_torture.c tests/openmp.c tests/portable/atomics.c; do \
+	@for f in portable/tools/chevron.c src/gpucc_client.c tests/c99_torture.c tests/openmp.c tests/portable/atomics.c tests/portable/text.c; do \
 	  GPURT_WORKERS=1 GPUCC_OPENCL=0 $(B)/gpucc -fopenmp -c $$f -o $(B)/lex_cpu.o 2>/dev/null || exit 1; \
 	  GPURT_WORKERS=1 GPUCC_OPENCL="$${GPUCC_OPENCL:-1}" $(B)/gpucc -fopenmp -c $$f -o $(B)/lex_dev.o 2>$(B)/lex_dev.log || exit 1; \
 	  if grep 'on the CPU' $(B)/lex_dev.log; then exit 1; fi; \

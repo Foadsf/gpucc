@@ -32,7 +32,7 @@ byte for byte the same object files, and CI compares them.
 
 ```bash
 make -j4 -f portable/Makefile            # the whole compiler on any CPU: a C++17 compiler, nothing else
-make -f portable/Makefile libc MUSL=DIR  # musl by gpucc from its source in DIR, and programs with it
+make -f portable/Makefile libc MUSL_SOURCE=DIR  # musl by gpucc from its source in DIR, and programs with it
 make -f portable/Makefile test           # all tests: C99, asm, atomics, threads, OpenMP, wrong programs (LINK=-static: with gpucc's linker)
 make -f portable/Makefile hpc            # MPI, OpenCL, Vulkan and OpenGL programs on this computer's devices
 make -f portable/Makefile mpi            # gpucc-mpi, one gpucc per rank
@@ -266,7 +266,7 @@ complex numbers. `long double` is a `double` in it, as in musl for ARM, so here 
 programs. Do not mix it with objects of other compilers that use `long double`. C++ programs need more than a C library,
 and get that from the system so far.
 
-`make -f portable/Makefile libc MUSL=musl-1.2.5` tests it.
+`make -f portable/Makefile libc MUSL_SOURCE=musl-1.2.5` tests it.
 
 ## Errors and limits
 
