@@ -32,7 +32,7 @@ byte for byte the same object files, and CI compares them.
 
 ```bash
 make -j4 -f portable/Makefile            # the whole compiler on any CPU: a C++17 compiler, nothing else
-make -f portable/Makefile test           # all tests: C99, asm, atomics, threads, OpenMP, wrong programs
+make -f portable/Makefile test           # all tests: C99, asm, atomics, threads, OpenMP, wrong programs (LINK=-static: with gpucc's linker)
 make -f portable/Makefile hpc            # MPI, OpenCL, Vulkan and OpenGL programs on this computer's devices
 make -f portable/Makefile mpi            # gpucc-mpi, one gpucc per rank
 make -f portable/Makefile opencl-test    # same object files with the lexer on the device and on the CPU?
@@ -223,6 +223,23 @@ kernel translates the C++ into C, which then takes the usual way through all fou
 
 `tests/cxx` has the programs that test this, `tests/errors/cxx` the wrong ones.
 
+## Linking
+
+`gpucc -static main.c -lm -o main` makes a program that needs no library and no other tool: gpucc's own linker reads the
+objects and the archives (`crt1.o`, `libc.a`, for C++ `libstdc++.a`) and writes the executable. It takes objects of gcc and
+clang too, with everything they need: thread-local variables, functions with several implementations (`ifunc`), exceptions,
+constructors with priorities, tables for debuggers.
+
+* It works on any host, for x86-64 Linux. `--sysroot=DIR` names the place of the target's libraries.
+* It understands `-l`, `-L`, `-s`, `-pthread`, `-fopenmp`, `-nostdlib`, `-nostartfiles`, `-nodefaultlibs`, and of `-Wl,`: `-e`, `-z muldefs`,
+  `-z norelro`, `-z stack-size=N`, `--whole-archive` and the groups. With any other option, `-static` goes to the system's C compiler as
+  before; `-fuse-ld=gpucc` gives an error instead. `GPUCC_CC=cc` or `-fuse-ld=bfd` choose the other linker.
+* Not there yet: shared libraries, programs at a random address (`-static-pie`), link-time optimization, `--gc-sections`, and merging of
+  equal strings, so files are about 3 % bigger than those of GNU ld.
+* Without `-static`, the system's C compiler links, against its shared libraries.
+
+`scripts/link.sh` compares it with the system's linker, `scripts/fuzz_link.py` gives it damaged files.
+
 ## Errors and limits
 
 Upstream compiles many wrong programs without a word, and leaves out what does not fit in its tables. Here a
@@ -310,7 +327,7 @@ own kernels.
 
 `make -f portable/Makefile bootstrap` goes further: gpucc compiles all of its source, also the half that reads files and
 calls the linker, with its own C++ library. The gpucc that comes out compiles everything once more, and all object files
-have to be the same, byte for byte. Only the linker and the libraries under it are still the system's.
+have to be the same, byte for byte. The program is linked by gpucc too, and has to be the same as well. Only the libraries under it are still the system's.
 [docs/self-hosting.md](../docs/self-hosting.md) has the steps to a gpucc that needs no other compiler at all. The
 compiler that gpucc builds is about 3.4 times slower than the one by `g++ -O1`, because gpucc hardly optimizes.
 

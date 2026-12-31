@@ -148,7 +148,7 @@ $(SELF)/gpucc-$(SELFARCH): $(KERNELS:%=$(SELF)/%.$(SELFARCH).o) $(KERNELS:%=$(SE
 self: $(SELF)/gpucc-$(SELFARCH)
 	sh scripts/self.sh $(B)/gpucc $< $(SELF)/out-$(SELFARCH) $(INC) -- $(KERNELS:%=$(GEN)/%.cpp)
 
-# All of gpucc compiled by gpucc, also the driver, in three stages. $(CC) only links.
+# All of gpucc compiled by gpucc, also the driver, in three stages. gpucc links too; the libraries are the system's.
 bootstrap: $(B)/gpucc $(B)/embedded.c $(UNITS:%=$(GEN)/%.cpp) $(HDRS)
 	sh scripts/bootstrap.sh $(B)/gpucc $(GEN) $(B)/embedded.c $(B)/boot
 

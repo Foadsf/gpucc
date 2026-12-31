@@ -15,7 +15,7 @@ and 3 must be identical byte for byte, for each target, and the test suites must
 | Host half (`main.cu`, `host_*.hpp`) | yes, checked by `make -f portable/Makefile bootstrap` | |
 | C++ library | the headers, in `include/` | what is under them: `new`, exceptions and `type_info` from libstdc++ |
 | Assembler | yes, for x86-64 | |
-| Linker | no | the system's `cc` |
+| Linker | yes, for static programs (`src/host_link.hpp`) | the system's `cc` for programs with shared libraries |
 | C library | no | glibc, musl, or that of the system |
 | Processors | x86-64 | the releases for ARM, RISC-V and PowerPC come from zig, and there gpucc still makes x86-64 code |
 | File formats | ELF | PE (Windows) and Mach-O (macOS) come from zig |
@@ -25,14 +25,15 @@ and 3 must be identical byte for byte, for each target, and the test suites must
 Each step ends with something that can be checked, and is useful alone.
 
 1. **The host half on Linux, x86-64. Done.** gpucc compiles all of its own source, with its own headers, and
-   `make -f portable/Makefile bootstrap` checks the three stages; `cc` still links.
+   `make -f portable/Makefile bootstrap` checks the three stages.
    Two runs of gpucc with several threads give files with another order inside, so the stages are compared with
    `GPURT_WORKERS=1` until the order no longer depends on the threads. The vector instructions with which the host half
    reads files faster are left out when gpucc compiles it, because gpucc has no vector types.
-2. **A linker.** ELF objects and archives become a static executable. The functions under `new`, exceptions and `type_info`
-   have to come from gpucc as well, or from an archive that it can link. *Check: the three stages with a static C library
-   (musl) and no `cc`; all test programs behave as before.*
-3. **The C library.** gpucc compiles musl, so one file holds compiler, linker, headers and library. *Check: the stages on
+2. **A linker. Done** for static programs on Linux, x86-64: `gpucc -static`. `make -f portable/Makefile bootstrap` now runs
+   without `cc`: gpucc compiles, assembles and links itself, and the finished program is the same in stages 2 and 3, byte
+   for byte. The C library, and what is under `new`, exceptions and `type_info`, still come from the archives of the
+   system: `libc.a`, `libstdc++.a`, `libgcc_eh.a`. The CI does this with glibc.
+3. **The C library.** gpucc compiles musl and gets its own support code for C++, so one file holds compiler, linker, headers and library. *Check: the stages on
    a system without any development package.*
 4. **More processors:** AArch64 first, then RISC-V 64 and PowerPC 64. The intermediate code of generator D is the place
    to start from. *Check: the test suites under QEMU, and the three stages for each.*

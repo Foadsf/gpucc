@@ -28,7 +28,9 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 * Fixed in kernels for Vulkan and OpenGL: `%` with negative numbers, and functions that get two pointers to the same
   array, such as `swap(t, t + 1)`, depended on the driver and were wrong on NVIDIA's.
 * C++: `std::initializer_list`, and static arrays of objects with destructors.
-* gpucc compiles all of its own source, and the gpucc that comes out does it again with the same bytes:
+* **A linker of its own:** `gpucc -static` makes static programs for x86-64 Linux without any other tool, also from objects
+  of gcc and clang.
+* gpucc compiles, assembles and links itself, and the gpucc that comes out does it again with the same bytes:
   `make -f portable/Makefile bootstrap`.
 * C++: `<atomic>`, `<mutex>`, `<condition_variable>`, `<thread>` and `<chrono>`.
 * The CUDA build runs on cards from 2013 on (`make GPU_ARCH=sm_35`, tested on a GeForce GT 735M), and compiles structures

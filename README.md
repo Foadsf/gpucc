@@ -47,7 +47,7 @@ This fork makes it independent of the vendor and extends it for high-performance
 | **OpenCL C to SPIR-V** | works; on NVIDIA's old OpenGL driver (470) some large kernels compute wrong values, OpenCL and Vulkan are right |
 | **SYCL** | first stage: buffers, USM, `nd_range`, on OpenCL devices or the CPU |
 | **CUDA build** | all tests pass on a GeForce GT 735M (Kepler, 2 GB) |
-| **Self-hosting** | gpucc compiles all of its own source, and the result does it again with the same bytes; the linker and the C library still come from others, see [the plan](docs/self-hosting.md) |
+| **Self-hosting** | gpucc compiles, assembles and links itself, and the result does it again with the same bytes; the C library still comes from the system, see [the plan](docs/self-hosting.md) |
 | **Generated code** | x86-64 Linux only; about as fast as `gcc -O0` |
 
 [portable/README.md](portable/README.md) has the details, what is tested where, and everything that is missing.
@@ -164,8 +164,8 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [x] OpenMP, MPI, OpenCL, Vulkan and OpenGL programs
 - [x] OpenCL C to SPIR-V
 - [x] C++: classes, templates, exceptions; SYCL, first stage
-- [x] gpucc compiles all of its own source, checked in three stages
-- [ ] **Self-hosting**: a linker, the C library, more processors and file formats ([plan](docs/self-hosting.md))
+- [x] gpucc compiles, assembles and links itself, checked in three stages
+- [ ] **Self-hosting**: the C library, more processors and file formats ([plan](docs/self-hosting.md))
 - [ ] More C++: virtual base classes, pointers to members, more of the library
 - [ ] More SYCL: reductions, group algorithms, `vec`, sub-groups
 - [ ] OpenMP `target` on GPUs
