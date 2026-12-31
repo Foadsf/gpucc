@@ -8,7 +8,7 @@ out=${2:-test-out}
 cc=${CC:-cc}
 cxx=${CXX:-c++}
 [ -x "$gpucc" ] || { echo "usage: sh scripts/test.sh GPUCC [OUTPUT_DIR]"; exit 2; }
-mkdir -p "$out"
+mkdir -p "$out" || exit 1
 rm -f "$out"/*.failed
 
 # check NAME COMMAND...: runs the command and shows the last line of its output, or all of it after an error
@@ -40,6 +40,38 @@ cxx() {
     "$cxx" "$out/abi$1defs.${pair% *}.o" "$out/abi$1uses.${pair#* }.o" -o "$out/abi$1" && "$out/abi$1" || return 1
     [ -z "$LINK" ] || { "$gpucc" $LINK "$out/abi$1defs.${pair% *}.o" "$out/abi$1uses.${pair#* }.o" -lstdc++ -lm -o "$out/abi$1" && "$out/abi$1" || return 1; }
   done
+}
+# 100 files with the same headers at once, which gpucc then reads once for all: as objects and as an archive that ar and CC take
+shared() {
+  d=$out/shared$1 asm=-DNO_ASM; [ $1 = D ] && asm=
+  rm -rf "$d"; mkdir -p "$d/src" "$d/one" "$d/each" "$d/ar" || return 1
+  i=0; while [ $i -lt 100 ]; do printf '#include "parts.h"\n#define PART %d\n#include "part.c"\n' $i > "$d/src/a_long_name_$i.c"; echo "P($i)" >> "$d/src/list.h"; i=$((i + 1)); done
+  GPUCC_TRACE=1 "$gpucc" "--arch=$1" $asm -Itests/shared "-I$d/src" -c --outdir "$d/one" "$d"/src/*.c tests/shared/main.c 2> "$d/trace.txt" || { cat "$d/trace.txt"; return 1; }
+  [ $1 != D ] || grep -q "TRACE-PCH. Built" "$d/trace.txt" || { echo "the headers were not shared"; return 1; }
+  GPUCC_NO_PCH=1 "$gpucc" "--arch=$1" $asm -Itests/shared "-I$d/src" -c --outdir "$d/each" "$d"/src/*.c tests/shared/main.c &&
+  "$gpucc" "--arch=$1" $asm -Itests/shared "-I$d/src" -c --emit-archive "$d/ar/libparts.a" "$d"/src/*.c || return 1
+  [ "$(ar t "$d/ar/libparts.a" | grep -c '^a_long_name_[0-9]*\.o$')" = 100 ] || { echo "ar does not list the 100 members"; return 1; }
+  for objects in "$d/one/*.o" "$d/each/*.o" "$d/one/main.o $d/ar/libparts.a"; do
+    "$cc" $objects -o "$d/run" && "$d/run" || return 1
+    [ -z "$LINK" ] || { "$gpucc" $LINK $objects -o "$d/run" && "$d/run" || return 1; }
+  done
+}
+# Files in assembly language, without any other assembler, in halves with those of CC, and what is refused
+assembler() {
+  d=$out/assembler; rm -rf "$d"; mkdir -p "$d/own" "$d/cc" || return 1
+  GPUCC_AS=none PATH=/nonexistent "$gpucc" -c --outdir "$d/own" tests/asm/main.c tests/asm/sections.s tests/asm/instructions.s || return 1
+  for f in sections instructions; do "$cc" -c tests/asm/$f.s -o "$d/cc/$f.o" || return 1; done
+  for half in own cc; do
+    "$cc" -no-pie "$d/own/main.o" "$d/$half"/[is]*.o -pthread -o "$d/run-$half" && "$d/run-$half" > "$d/$half.txt" || { cat "$d/$half.txt"; return 1; }
+  done
+  cmp "$d/own.txt" "$d/cc.txt" || return 1
+  [ -z "$LINK" ] || { "$gpucc" $LINK tests/asm/main.c tests/asm/sections.s tests/asm/instructions.s -pthread -o "$d/run" && "$d/run" || return 1; }
+  while IFS='|' read -r text want; do
+    echo " $text" > "$d/bad.s"
+    if PATH=/nonexistent "$gpucc" -c "$d/bad.s" -o "$d/bad.o" 2> "$d/bad.txt"; then echo "accepted: $text"; return 1; fi
+    grep -F "bad.s:1:" "$d/bad.txt" | grep -qF -- "$want" || { echo "$text: expected: $want"; cat "$d/bad.txt"; return 1; }
+  done < tests/asm/refused.txt
+  tail -n 1 "$d/own.txt"
 }
 # SYCL on this processor, so without any driver; scripts/hpc.sh runs the same programs on devices
 sycl() {
@@ -77,6 +109,8 @@ check c99 program c99 tests/c99_torture.c &
 check kernel_features program kernel_features -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c &
 check asm program asm tests/asm_torture.c &
 check asm_file_scope program asm_file_scope tests/asm_file_scope.c &
+check asm_registers program asm_registers tests/asm_registers.c &
+check assembler assembler &
 check refused_kernels refused_kernels &
 check link sh scripts/link.sh "$gpucc" "$out" &
 wait
@@ -87,9 +121,10 @@ for a in ${ARCHS:-A B C D}; do
   check "lists-$a" program "lists-$a" --arch=$a tests/portable/lists.c &
   check "vla-$a" program "vla-$a" --arch=$a tests/portable/vla.c &
   check "atomics-$a" program "atomics-$a" --arch=$a tests/portable/atomics.c &
-  for t in align cleanup constructor not_reached static_address static_choice; do check "$t-$a" program "$t-$a" --arch=$a tests/portable/$t.c; done &
+  for t in align cleanup constructor labels macros not_reached static_address static_choice text; do check "$t-$a" program "$t-$a" --arch=$a tests/portable/$t.c; done &
   check "tls-$a" tls $a &
   check "refused-$a" refused $a &
+  check "shared-$a" shared $a &
   check "cxx-$a" cxx $a &
   [ $a = D ] && check "sycl-$a" sycl $a &
   wait

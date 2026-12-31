@@ -1857,26 +1857,6 @@
         for (int x = e < 0 ? -e : e; x; x >>= 1) { if (x & 1) q *= b; b *= b; }
         return e < 0 ? v / q : v * q;
     }
-    // One character of a literal, with its escapes; moves i
-    __device__ __noinline__ uint32_t character(uint32_t& i, uint32_t end, bool& byte) const {
-        const uint8_t c = (uint8_t)src[i++];
-        byte = true;
-        if (c != '\\') {
-            if (c < 0x80) return c;
-            byte = false;   // one byte of UTF-8
-            return c;
-        }
-        if (i >= end) return 0;
-        const char d = src[i++];
-        switch (d) {
-            case 'n': return 10; case 't': return 9; case 'r': return 13; case 'a': return 7; case 'b': return 8; case 'f': return 12; case 'v': return 11; case 'e': return 27;
-            case 'x': { uint32_t v = 0; while (i < end) { const char h = src[i]; const uint32_t q = is_digit(h) ? (uint32_t)(h - '0') : (h | 32) >= 'a' && (h | 32) <= 'f' ? (uint32_t)((h | 32) - 'a' + 10) : 99; if (q == 99) break; v = v * 16 + q; i++; } return v; }
-            case 'u': case 'U': { uint32_t v = 0; for (int k = d == 'u' ? 4 : 8; k && i < end; k--) { const char h = src[i++]; v = v * 16 + (is_digit(h) ? (uint32_t)(h - '0') : (uint32_t)((h | 32) - 'a' + 10)); } byte = false; return v; }
-            default: break;
-        }
-        if (d >= '0' && d <= '7') { uint32_t v = (uint32_t)(d - '0'); for (int k = 0; k < 2 && i < end && src[i] >= '0' && src[i] <= '7'; k++) v = v * 8 + (uint32_t)(src[i++] - '0'); return v; }
-        return (uint8_t)d;
-    }
     __device__ __noinline__ Expr* character_expr() {
         const uint32_t tok = p;
         const Tok& t = toks[p];
@@ -1888,10 +1868,9 @@
         if (i >= end) return wrong(tok, "there is no character between the quotes");
         int64_t v = 0;
         uint32_t n = 0;
-        while (i < end) {
-            bool byte;
-            uint32_t c = character(i, end, byte);
-            if (!byte && k != TY_CHAR && c >= 0xC0 && c < 0x100) { int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1; c &= 0x3Fu >> more; while (more-- && i < end) c = c << 6 | ((uint8_t)src[i++] & 0x3F); }
+        TextReader r;
+        r.open(src, i, end, (uint32_t)size_of(basic[k]));
+        for (uint32_t c; r.next(c);) {
             v = k == TY_CHAR ? (int64_t)(v << 8 | (c & 255)) : (int64_t)c;
             n++;
         }
@@ -1901,52 +1880,35 @@
     }
     __device__ __noinline__ Expr* string_expr() {
         const uint32_t tok = p;
-        uint64_t n = 0;
         uint32_t count = 0;
         uint8_t k = TY_CHAR;
         while (kind() == T_STR) {
             uint32_t i = toks[p].off;
-            const uint32_t end = i + toks[p].len - 1;
             uint8_t w = TY_CHAR;
             if (src[i] == 'L') { w = TY_WCHAR; i++; } else if (src[i] == 'U') { w = TY_CHAR32; i++; } else if (src[i] == 'u') { w = TY_CHAR16; i++; if (src[i] == '8') { w = TY_CHAR; i++; } }
             if (w != TY_CHAR) k = w;
-            n += string_part(i, end, w == TY_CHAR, nullptr);
             count++; p++;
         }
+        const uint64_t n = string_units(tok, count, (uint32_t)size_of(basic[k]), nullptr, 0);
         Expr* e = ex(E_STR, array(qual(basic[k], CV_CONST), (int64_t)n + 1), 1, tok);
         e->n = count;
         return e;
     }
-    // The characters of one literal, from the quote or R on; counts them, and writes them to `to`
-    __device__ __noinline__ uint64_t string_part(uint32_t i, uint32_t end, bool narrow, int64_t* to) const {
+    // Counts the units of adjacent literals, and writes the first `most` of them to `to`
+    __device__ __noinline__ uint64_t string_units(uint32_t tok, uint32_t count, uint32_t unit, int64_t* to, uint64_t most) const {
         uint64_t n = 0;
-        if (src[i] == 'R') {
-            i += 2;
-            uint32_t d = 0;
-            while (src[i] != '(') { i++; d++; }
-            i++;
-            end -= d + 1;
-            for (; i < end; i++) { if (to) to[n] = (int8_t)src[i]; n++; }
-            return n;
-        }
-        i++;
-        while (i < end) {
-            bool byte;
-            uint32_t c = character(i, end, byte);
-            if (narrow) {
-                if (!byte && c >= 0x100) {   // \u in UTF-8
-                    const int more = c >= 0x10000 ? 3 : c >= 0x800 ? 2 : 1;
-                    if (to) { to[n] = (int8_t)((0xF00u >> more) | (c >> (6 * more))); for (int m = 1; m <= more; m++) to[n + m] = (int8_t)(0x80 | ((c >> (6 * (more - m))) & 0x3F)); }
-                    n += (uint64_t)more + 1;
-                    continue;
-                }
-                if (to) to[n] = (int8_t)c;
-                n++;
-                continue;
+        for (uint32_t k = 0; k < count; k++) {
+            uint32_t i = toks[tok + k].off, end = i + toks[tok + k].len - 1;
+            while (src[i] != '"' && src[i] != 'R') i++;
+            const bool raw = src[i] == 'R';
+            if (raw) {   // R"x( )x"
+                const uint32_t quote = ++i;
+                while (src[i] != '(') i++;
+                end -= i - quote;
             }
-            if (!byte && c >= 0xC0 && c < 0x100) { int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1; c &= 0x3Fu >> more; while (more-- && i < end) c = c << 6 | ((uint8_t)src[i++] & 0x3F); }
-            if (to) to[n] = c;
-            n++;
+            TextReader r;
+            r.open(src, i + 1, end, unit, raw);
+            for (uint32_t c; r.next(c); n++) if (n < most) to[n] = unit == 1u ? (int64_t)(int8_t)c : (int64_t)c;
         }
         return n;
     }

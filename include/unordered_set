@@ -26,6 +26,9 @@ public:
     iterator insert(const K& v) { return this->__with_key(v, v).first; }
     iterator insert(K&& v) { return this->__with_key(v, std::move(v)).first; }
 };
+// The order of the elements does not count.
+template <class K, class H, class S> bool operator==(const unordered_set<K, H, S>& a, const unordered_set<K, H, S>& b) { if (a.size() != b.size()) return false; for (auto i = a.begin(); i != a.end(); ++i) if (b.find(*i) == b.end()) return false; return true; }
+template <class K, class H, class S> bool operator!=(const unordered_set<K, H, S>& a, const unordered_set<K, H, S>& b) { return !(a == b); }
 }
 }
 #endif

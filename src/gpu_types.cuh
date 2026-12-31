@@ -536,6 +536,12 @@ __device__ __forceinline__ const char* tu_str_ptr(const TuEnv& env, const char* 
     return (env.wave_src ? env.wave_src : d_src) + off;
 }
 
+// The place of a name in the text `src`, as records of `env` keep it. A function of a shared header is compiled with the
+// records of a file that includes it, so names from its body need the mark of the header's text.
+__device__ __forceinline__ uint32_t tu_name_off(const TuEnv& env, const char* src, uint32_t off) {
+    return env.pch_src && src == env.pch_src && env.wave_src && env.wave_src != src && !(off & 0xC0000000u) ? off | 0x40000000u : off;
+}
+
 __device__ inline bool tu_find_field(
     const TuEnv& env, const char* src, uint32_t agg_tid,
     uint64_t name_hash, const char* name, uint32_t name_len,

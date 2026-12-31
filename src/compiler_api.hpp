@@ -107,6 +107,10 @@ inline bool write_gnu_ar_archive(
     return true;
 }
 
+// Makes an object of a file in assembly language (AT&T syntax); defined in arch_d.cu. GNU as is asked if gpucc's own
+// assembler refuses the file.
+bool assemble_source_file(const std::string& path, std::vector<uint8_t>& obj);
+
 struct CompiledObjResult {
     std::vector<uint8_t> elf_buf;
     uint8_t* pinned_buf = nullptr;   // optional caller-owned cudaMallocHost buffer!

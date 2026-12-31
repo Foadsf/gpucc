@@ -106,6 +106,9 @@ src/
 ├── arch_d.cu               # Default Architecture D backend
 ├── arch_abc.cu             # Experimental Architectures A, B, and C backends
 ├── host_mini_x86_asm.hpp   # In-process AT&T x86-64 assembler for inline-asm slices
+├── host_asm_file.hpp       # The same for whole files: directives, sections, symbols
+├── host_archive.hpp        # Index and long names of archives (.a)
+├── host_wanted.hpp         # Files that #include MACRO asks for, found only while the kernels run
 ├── host_asm_emit.hpp       # Mini-GAS formatter & fallback driver
 ├── host_eh.hpp             # Tables for exceptions (.eh_frame, .gcc_except_table)
 ├── host_diag.hpp           # Error messages with the line of the source

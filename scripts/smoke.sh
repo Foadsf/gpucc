@@ -17,6 +17,9 @@ for f in portable/tools/chevron.c tests/portable/*.c tests/cxx/*.cpp tests/cxx/a
 done
 GPURT_WORKERS=1 "$bin" -c -fopenmp -nostdinc "-I<gpucc>/libc" tests/openmp.c -o "$out/openmp.obj" || failed tests/openmp.c $?  # needs libgomp, so not run here
 rm -f "$out/parallel.tmp"
+# Files in assembly language, by gpucc's own assembler, and an archive
+for f in sections instructions; do GPUCC_AS=none "$bin" -c tests/asm/$f.s -o "$out/$f.obj" || failed tests/asm/$f.s $?; done
+GPURT_WORKERS=1 "$bin" -c -nostdinc "-I<gpucc>/libc" --emit-archive "$out/archive.obj" tests/portable/text.c tests/asm/sections.s tests/portable/static_address.c || failed "an archive" $?
 
 # Wrong programs are refused, with the place, and leave no object file.
 n=0

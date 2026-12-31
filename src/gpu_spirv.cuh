@@ -1368,16 +1368,12 @@ struct SpvCompiler {
     __device__ __noinline__ SpvVal text() {
         const uint32_t off = tu_alloc_data(*env, 1, 1), at = off;
         uint32_t len = 0;
-        while (cur.kind() == TK_STR) {
-            const char* s = cur.tok_str();
-            const uint32_t end = cur.tok_len() ? cur.tok_len() - 1 : 0;
-            for (uint32_t i = 1; i < end;) {
-                const int c = s[i] == '\\' ? (i++, decode_escape_char(s, i, end)) : (unsigned char)s[i++];
-                if (tu_alloc_data(*env, 1, 1) + 1u >= env->data_cap) { fail(FE_SPV_LARGE); return SpvVal{}; }
-                env->data[at + len++] = (uint8_t)c;
-            }
-            cur.pos++;
+        StrRun run(cur);
+        for (uint32_t u; run.next(u);) {
+            if (tu_alloc_data(*env, 1, 1) + 1u >= env->data_cap) { fail(FE_SPV_LARGE); return SpvVal{}; }
+            env->data[at + len++] = (uint8_t)u;
         }
+        cur.pos = run.t;
         const uint32_t tid = tu_make_array(*env, in_space(TID_I8, SC_CONSTANT), len + 1, true);
         return rvalue(place(data_variable(tid, constant_at(tid, at), UINT32_MAX), tid, SC_CONSTANT, false, true));
     }

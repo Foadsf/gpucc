@@ -57,16 +57,7 @@
         const uint64_t n = cells_of(e->t);
         int64_t* q = make<int64_t>(n + 1);
         if (e->name) for (uint32_t i = 0; i < e->name->len && i < n; i++) q[i] = (int8_t)e->name->s[i];
-        uint64_t at = 0;
-        for (uint32_t k = 0; !e->name && k < e->n; k++) {
-            uint32_t i = toks[e->tok + k].off;
-            const uint32_t end = i + toks[e->tok + k].len - 1;
-            bool narrow = true;
-            if (src[i] == 'L' || src[i] == 'U') { narrow = false; i++; } else if (src[i] == 'u') { i++; if (src[i] == '8') i++; else narrow = false; }
-            const uint64_t part = string_part(i, end, narrow, nullptr);
-            if (at + part > n) break;
-            at += string_part(i, end, narrow, q + at);
-        }
+        else string_units(e->tok, e->n, (uint32_t)size_of(e->t->base), q, n);
         return e->cells = q;
     }
     __device__ __noinline__ int64_t* ev_local(Var* v) { for (uint32_t i = ev_nvars; i > ev_base; i--) if (ev_vars[i - 1].v == v) return ev_vars[i - 1].at; return nullptr; }

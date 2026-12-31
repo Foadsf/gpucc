@@ -58,6 +58,9 @@ __device__ __forceinline__ double ldexp(double x, int e)   { return _Z5ldexpdi(x
 __device__ __forceinline__ double pow(double x, double y)  { return _Z3powdd(x, y); }
 __device__ __forceinline__ void* memcpy(void* d, const void* s, size_t n) { return __builtin_memcpy(d, s, n); }
 
+// Only a hint for threads that wait; SPIR-V has nothing like it.
+__device__ __forceinline__ void __nanosleep(unsigned) {}
+
 // Host-side names that the shared headers mention. No host code is generated.
 enum cudaError_t { cudaSuccess };
 struct cudaDeviceProp { int multiProcessorCount, major, minor; size_t totalGlobalMem; };

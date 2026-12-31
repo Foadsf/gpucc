@@ -40,6 +40,9 @@ public:
     template <class I> void insert(I b, I e) { for (; b != e; ++b) this->__emplace(*b); }
     template <class... A> iterator emplace(A&&... a) { return this->__emplace(std::forward<A>(a)...).first; }
 };
+// The order of the elements does not count.
+template <class K, class T, class H, class S> bool operator==(const unordered_map<K, T, H, S>& a, const unordered_map<K, T, H, S>& b) { if (a.size() != b.size()) return false; for (auto i = a.begin(); i != a.end(); ++i) { auto j = b.find(i->first); if (j == b.end() || !(i->second == j->second)) return false; } return true; }
+template <class K, class T, class H, class S> bool operator!=(const unordered_map<K, T, H, S>& a, const unordered_map<K, T, H, S>& b) { return !(a == b); }
 }
 }
 #endif

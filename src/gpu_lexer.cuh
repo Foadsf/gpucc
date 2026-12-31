@@ -531,19 +531,10 @@ __device__ __forceinline__ void lex_classify_and_store_one(
         d_flags[gidx] = nf;
         d_val[gidx]   = nv;
     } else if (k == TK_CHAR) {
-        const char* s = src + off;
-        uint32_t ci = (fl & TF_WIDE) ? 2u : 1u;
-        uint32_t cend = (len > 0) ? (len - 1u) : 0u;
-        uint64_t ch = 0;
-        while (ci < cend) {
-            int cv;
-            if (s[ci] == '\\') { ci++; cv = decode_escape_char(s, ci, cend); }
-            else { cv = (unsigned char)s[ci++]; }
-            ch = (ch << 8) | (uint64_t)(cv & 0xFF);
-        }
+        uint32_t p = 0;
+        d_val[gidx]   = (uint64_t)read_character(src + off, p, len, fl);
         d_kind[gidx]  = TK_CHAR;
         d_flags[gidx] = fl;
-        d_val[gidx]   = ch;
     } else {
         d_kind[gidx]  = k;
         d_flags[gidx] = fl;
@@ -628,14 +619,10 @@ __device__ __forceinline__ uint32_t tokenize_range(
         uint8_t kind = TK_EOF;
         uint16_t flags = 0;
 
-        // Wide string/char literal L"..." / L'...'
-        if (c == 'L' && i + 1 < n) {
-            unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
-            if (c1 == '"' || c1 == '\'') {
-                flags = TF_WIDE;
-                i++;
-                c = c1;
-            }
+        // u8"..." u"..." U"..." L"..."
+        if ((c == 'L' || c == 'u' || c == 'U') && i + 1 < n) {
+            const uint32_t pre = text_prefix(src, i, n, flags);
+            if (pre) { i += pre; c = (unsigned char)__ldg(&src[i]); }
         }
 
         if (c == '"') {
@@ -824,10 +811,11 @@ __global__ void k_lex_count_chunks(
         unsigned char c = (unsigned char)__ldg(&src[i]);
         if (lex_is_space(c)) { i++; continue; }
         if (lex_is_id_s(c)) {
-            if (c == 'L' && i + 1 < n) {
-                unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
-                if (c1 == '"' || c1 == '\'') {
-                    i += 2;
+            uint16_t fl;
+            if (const uint32_t pre = (c == 'L' || c == 'u' || c == 'U') ? text_prefix(src, i, n, fl) : 0u) {
+                {
+                    const unsigned char c1 = (unsigned char)__ldg(&src[i + pre]);
+                    i += pre + 1u;
                     while (i < n) {
                         unsigned char cc = (unsigned char)__ldg(&src[i]);
                         if (cc == c1 || cc == '\n' || cc == '\0') { if (cc == c1) i++; break; }
@@ -1032,16 +1020,9 @@ __global__ void k_lex_classify_tokens(
         d_val[tid] = nv;
         if (nf != 0) d_flags[tid] = nf;
     } else {
-        uint32_t i = (d_flags[tid] & TF_WIDE) ? 2u : 1u;
-        uint32_t end = (len > 0) ? (len - 1u) : 0u;
-        uint64_t ch = 0;
-        while (i < end) {
-            int c;
-            if (s[i] == '\\') { i++; c = decode_escape_char(s, i, end); }
-            else { c = (unsigned char)s[i++]; }
-            ch = (ch << 8) | (uint64_t)(c & 0xFF);
-        }
-        d_val[tid] = ch;
+        uint32_t p = 0;
+        uint16_t fl;
+        d_val[tid] = (uint64_t)read_character(s, p, len, fl);
     }
 }
 

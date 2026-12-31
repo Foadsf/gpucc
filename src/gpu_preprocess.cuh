@@ -2,6 +2,7 @@
 #include "common.cuh"
 #if GPUCC_PART != 1
 #include "host_diag.hpp"
+#include "host_wanted.hpp"
 #endif
 #include <cub/cub.cuh>
 #if GPUCC_PART != 1
@@ -909,6 +910,43 @@ __device__ __noinline__ void pp_ccache_store(
     ce.tag = cc->seq; ce._pad = 0u;
 }
 
+// A macro's name inside its own expansion is never expanded again, not even where the text goes on into another macro
+// (C17 6.10.3.4p2). The set of hidden macros ends with the expansion, so such a name carries this byte in front of it
+// until the text is complete. The byte is no space, no part of a name, and cannot stand outside a literal in C.
+static constexpr char PP_PAINT = '\x01';
+
+// Stands around the text of an expansion, so that it does not grow together with its neighbours: white space for everyone
+// who reads tokens, but none that # puts into a string or that belongs to the name of a file.
+static constexpr char PP_GLUE = '\v';
+
+__device__ __forceinline__ bool pp_is_painted(const char* s, uint32_t at) { return at > 0u && s[at - 1u] == PP_PAINT; }
+
+__device__ __noinline__ uint32_t pp_strip_paint(char* s, uint32_t len) {
+    uint32_t w = 0;
+    char q = 0;
+    for (uint32_t r = 0; r < len; r++) {
+        const char c = s[r];
+        if (q) {
+            if (c == '\\' && r + 1 < len) { s[w++] = c; s[w++] = s[++r]; continue; }
+            if (c == q || c == '\n') q = 0;
+        } else if (c == '"' || c == '\'') q = c;
+        else if (c == PP_PAINT) continue;
+        s[w++] = c;
+    }
+    return w;
+}
+
+// An argument next to ##: the name that becomes part of a new token loses its mark.
+__device__ __noinline__ void pp_put_pasted_arg(PpOutBuf& out, const char* a, uint32_t al, bool left, bool right) {
+    if (left && al > 0 && a[0] == PP_PAINT && !(out.len > 0 && out.len <= out.cap && out.buf[out.len - 1] == ',')) { a++; al--; }
+    uint32_t t = al;
+    if (right) while (t > 0 && is_ident_cont_ch((unsigned char)a[t - 1])) t--;
+    if (right && t < al && t > 0 && a[t - 1] == PP_PAINT) {
+        out.puts(a, t - 1);
+        out.puts(a + t, al - t);
+    } else out.puts(a, al);
+}
+
 // Packed invariant context for pp_expand_buffer & pp_substitute_and_expand
 // (1 register instead of 28 ABI parameter registers -> slashes recursive stack spills!)
 struct PpExpCtx {
@@ -930,6 +968,7 @@ struct PpExpCtx {
     const char*        root_out_buf;
     int                min_hs_hit;
     uint64_t           call_exp_bloom[4];
+    bool               painted;        // the output holds PP_PAINT
 };
 
 // Forward declaration
@@ -1075,6 +1114,7 @@ __device__ __noinline__ void pp_emit_arg_stringified(
         bool in_str = false, in_chr = false, prev_sp = false;
         for (uint32_t k = 0; k < al; k++) {
             char ch = a[k];
+            if (!in_str && !in_chr && (ch == PP_GLUE || ch == PP_PAINT)) continue;
             if (!in_str && !in_chr && is_space_ch((unsigned char)ch)) {
                 if (!prev_sp) { dst.putc(' '); prev_sp = true; }
                 continue;
@@ -1380,7 +1420,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
         if (c == '#' && i + 1 < blen && body[i + 1] == '#') {
             i += 2;
             while (i < blen && (body[i] == ' ' || body[i] == '\t')) i++;
-            while (sub.len > 0 && sub.len <= sub.cap && (sub_buf[sub.len - 1] == ' ' || sub_buf[sub.len - 1] == '\t')) sub.len--;
+            while (sub.len > 0 && sub.len <= sub.cap && is_space_ch((unsigned char)sub_buf[sub.len - 1])) sub.len--;
             if (m.is_variadic && sub.len > 0 && sub.len <= sub.cap && sub_buf[sub.len - 1] == ',' &&
                 i < blen && is_ident_start_ch((unsigned char)body[i])) {
                 uint32_t j = i;
@@ -1435,7 +1475,8 @@ __device__ __noinline__ void pp_substitute_and_expand(
                 while (q < blen && (body[q] == ' ' || body[q] == '\t')) q++;
                 np = (q + 1 < blen && body[q] == '#' && body[q + 1] == '#');
             }
-            bool paste_adj = prev_was_paste || np;
+            const bool was_paste = prev_was_paste;
+                    bool paste_adj = was_paste || np;
             prev_was_paste = false;
             if (pidx >= 0) {
                 if (pidx < nargs) {
@@ -1444,7 +1485,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
                         uint32_t al = arg_len[pidx];
                         while (al > 0 && is_space_ch((unsigned char)*a)) { a++; al--; }
                         while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
-                        sub.puts(a, al);
+                        pp_put_pasted_arg(sub, a, al, was_paste, np);
                     } else if (pidx < 4 && arg_memo_st[pidx]) {
                         uint32_t ms = sub.len;
                         sub.puts(sub_buf + arg_memo_off[pidx], arg_memo_len[pidx]);
@@ -1682,7 +1723,7 @@ __device__ __noinline__ void pp_expand_trailing_chain(
         while (te > out_mark && is_space_ch((unsigned char)out.buf[te - 1])) te--;
         uint32_t ts = te;
         while (ts > out_mark && is_ident_cont_ch((unsigned char)out.buf[ts - 1])) ts--;
-        if (ts >= te || !is_ident_start_ch((unsigned char)out.buf[ts])) break;
+        if (ts >= te || !is_ident_start_ch((unsigned char)out.buf[ts]) || pp_is_painted(out.buf, ts)) break;
         uint32_t tlen = te - ts;
         uint64_t th = fnv1a_hash(out.buf + ts, tlen);
         int32_t tmid = (bloom_test(bloom, PP_BLOOM_MASK, th) &&
@@ -1772,6 +1813,7 @@ __device__ __noinline__ void pp_expand_buffer(
             }
             uint32_t ilen = j - i;
             const char* id = in + i;
+            if (pp_is_painted(in, i)) { out.puts(id, ilen); i = j; continue; }
 
             if (c == '_' && ilen >= 8 && id[1] == '_') {
                 if constexpr (TRACK_MUT) {
@@ -1877,17 +1919,19 @@ __device__ __noinline__ void pp_expand_buffer(
                 int hidx = hideset_index(hideset, hs_len, mid);
                 if (hidx >= 0) {
                     if (hidx < ctx.min_hs_hit) ctx.min_hs_hit = hidx;
+                    out.putc(PP_PAINT);
+                    ctx.painted = true;
                 } else {
                 if (ctx.ccache) pp_exp_bloom_set(ctx.call_exp_bloom, mid);
                 const VfsMacroDef& m0 = sh.defs[st.macros[mid].def_id];
                 if (m0.num_params < 0) {
                     if (m0.flags & VMD_EMPTY) {
-                        out.putc(' '); i = j; continue;
+                        out.putc(PP_GLUE); i = j; continue;
                     }
                     if (m0.flags & VMD_SIMPLE_LIT) {
-                        out.putc(' ');
+                        out.putc(PP_GLUE);
                         out.puts(sh.text + m0.body_off, m0.body_len);
-                        out.putc(' ');
+                        out.putc(PP_GLUE);
                         i = j; continue;
                     }
                 }
@@ -1907,10 +1951,10 @@ __device__ __noinline__ void pp_expand_buffer(
                 }
                 const VfsMacroDef& m = sh.defs[st.macros[mid].def_id];
                 if (m.num_params < 0) {
-                    if (m.flags & VMD_EMPTY) { scr.restore(alias_hs_mark); out.putc(' '); i = j; continue; }
+                    if (m.flags & VMD_EMPTY) { scr.restore(alias_hs_mark); out.putc(PP_GLUE); i = j; continue; }
                     if (m.flags & VMD_SIMPLE_LIT) {
                         scr.restore(alias_hs_mark);
-                        out.putc(' '); out.puts(sh.text + m.body_off, m.body_len); out.putc(' ');
+                        out.putc(PP_GLUE); out.puts(sh.text + m.body_off, m.body_len); out.putc(PP_GLUE);
                         i = j; continue;
                     }
                     uint32_t pk_chk = j;
@@ -1920,9 +1964,9 @@ __device__ __noinline__ void pp_expand_buffer(
                     if (!ctx.for_if_expr && !out.overflow && no_trail_paren &&
                         mid == last_fmid && cur_line == last_fline && last_farg_l == UINT32_MAX && last_fout_l > 0) {
                         scr.restore(alias_hs_mark);
-                        out.putc(' ');
+                        out.putc(PP_GLUE);
                         out.puts(out.buf + last_fout_s, last_fout_l);
-                        out.putc(' ');
+                        out.putc(PP_GLUE);
                         i = j;
                         continue;
                     }
@@ -1935,14 +1979,14 @@ __device__ __noinline__ void pp_expand_buffer(
                     const char* cc_ptr = nullptr;
                     if (use_cc && pp_ccache_lookup(ctx.ccache, ctx.cc_text, ctx.root_out_buf, cc_def, nullptr, UINT32_MAX, eff_hs, eff_hs_len, cc_h1, cc_h2, cc_slot, cc_ptr, cc_len)) {
                         scr.restore(alias_hs_mark);
-                        out.putc(' ');
+                        out.putc(PP_GLUE);
                         out.puts(cc_ptr, cc_len);
-                        out.putc(' ');
+                        out.putc(PP_GLUE);
                         i = j;
                         continue;
                     }
                     uint32_t out_mark = out.len;
-                    out.putc(' ');
+                    out.putc(PP_GLUE);
                     uint32_t body_out_s = out.len;
                     bool prev_dyn = ctx.used_dynamic_builtin;
                     int  prev_mhs = ctx.min_hs_hit;
@@ -1987,7 +2031,7 @@ __device__ __noinline__ void pp_expand_buffer(
                         cur_line += extra_lines;
                     }
                     scr.restore(alias_hs_mark);
-                    out.putc(' ');
+                    out.putc(PP_GLUE);
                     continue;
                 } else {
                     uint32_t k = j;
@@ -2090,9 +2134,9 @@ __device__ __noinline__ void pp_expand_buffer(
                                 k++;
                             }
                             scr.restore(alias_hs_mark);
-                            out.putc(' ');
+                            out.putc(PP_GLUE);
                             if (const_m->body_len > 0) out.puts(sh.text + const_m->body_off, const_m->body_len);
-                            out.putc(' ');
+                            out.putc(PP_GLUE);
                             for (uint32_t nl = 0; nl < alines; nl++) out.putc('\n');
                             cur_line += alines;
                             i = k;
@@ -2158,10 +2202,10 @@ __device__ __noinline__ void pp_expand_buffer(
                                     if (!is_ident_cont_ch((unsigned char)a[q])) { simple_num = false; break; }
                                 }
                                 if (simple_num) {
-                                    out.putc(' ');
+                                    out.putc(PP_GLUE);
                                     out.puts(a, al);
                                     out.puts(sh.text + m.body_off + m.paste_sfx_off, m.paste_sfx_len);
-                                    out.putc(' ');
+                                    out.putc(PP_GLUE);
                                     scr.restore(arg_mark);
                                     scr.restore(alias_hs_mark);
                                     i = k;
@@ -2176,7 +2220,7 @@ __device__ __noinline__ void pp_expand_buffer(
                             uint32_t al = arg_len[0];
                             while (al > 0 && is_space_ch((unsigned char)*a)) { a++; al--; }
                             while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
-                            out.putc(' ');
+                            out.putc(PP_GLUE);
                             if (paren_wrap_mode) out.putc('(');
                             if (al > 0) {
                                 if (!pp_slice_needs_expand<TRACK_MUT>(a, al, bloom, ctx.gbloom, false, ctx.mut_bloom, ctx.hit_mut, ctx.deps)) {
@@ -2186,7 +2230,7 @@ __device__ __noinline__ void pp_expand_buffer(
                                 }
                             }
                             if (paren_wrap_mode) out.putc(')');
-                            out.putc(' ');
+                            out.putc(PP_GLUE);
                             scr.restore(arg_mark);
                             scr.restore(alias_hs_mark);
                             i = k;
@@ -2198,9 +2242,9 @@ __device__ __noinline__ void pp_expand_buffer(
                             last_fout_l > 0 && dev_streq(in + raw_a_s, raw_a_l, in + last_farg_s, raw_a_l)) {
                             scr.restore(arg_mark);
                             scr.restore(alias_hs_mark);
-                            out.putc(' ');
+                            out.putc(PP_GLUE);
                             out.puts(out.buf + last_fout_s, last_fout_l);
-                            out.putc(' ');
+                            out.putc(PP_GLUE);
                             i = k;
                             continue;
                         }
@@ -2218,15 +2262,15 @@ __device__ __noinline__ void pp_expand_buffer(
                         if (use_cc && pp_ccache_lookup(ctx.ccache, ctx.cc_text, ctx.root_out_buf, cc_def, in + raw_a_s, raw_a_l, eff_hs, eff_hs_len, cc_h1, cc_h2, cc_slot, cc_ptr, cc_len)) {
                             scr.restore(arg_mark);
                             scr.restore(alias_hs_mark);
-                            out.putc(' ');
+                            out.putc(PP_GLUE);
                             out.puts(cc_ptr, cc_len);
-                            out.putc(' ');
+                            out.putc(PP_GLUE);
                             i = k;
                             continue;
                         }
 
                         uint32_t out_mark = out.len;
-                        out.putc(' ');
+                        out.putc(PP_GLUE);
                         uint32_t body_out_s = out.len;
                         bool prev_dyn = ctx.used_dynamic_builtin;
                         int  prev_mhs = ctx.min_hs_hit;
@@ -2292,7 +2336,7 @@ __device__ __noinline__ void pp_expand_buffer(
                             pp_expand_trailing_chain<TRACK_MUT>(ctx, cur_line, in, in_len, i, out_mark, out, eff_hs, eff_hs_len, depth, arg_lines);
                         }
                         scr.restore(alias_hs_mark);
-                        out.putc(' ');
+                        out.putc(PP_GLUE);
                         for (uint32_t nl = 0; nl < arg_lines; nl++) out.putc('\n');
                         cur_line += arg_lines;
                         continue;
@@ -2878,7 +2922,7 @@ __device__ __noinline__ bool pp_iter_try_trail_hop_ni(PpExpCtx& ctx, PpIterFrame
     while (te > pf.u.scan.call_out_mark && is_space_ch((unsigned char)pf.out.buf[te - 1])) te--;
     uint32_t ts = te;
     while (ts > pf.u.scan.call_out_mark && is_ident_cont_ch((unsigned char)pf.out.buf[ts - 1])) ts--;
-    if (ts >= te || !is_ident_start_ch((unsigned char)pf.out.buf[ts])) return false;
+    if (ts >= te || !is_ident_start_ch((unsigned char)pf.out.buf[ts]) || pp_is_painted(pf.out.buf, ts)) return false;
     uint32_t tlen = te - ts;
     uint64_t th = fnv1a_hash(pf.out.buf + ts, tlen);
     int32_t tmid = (bloom_test(bloom, PP_BLOOM_MASK, th) &&
@@ -2924,7 +2968,7 @@ __device__ __noinline__ void pp_iter_subst_hash_ni(
         i += 2;
         while (i < blen && (body[i] == ' ' || body[i] == '\t')) i++;
         while (f.out.len > 0 && f.out.len <= f.out.cap &&
-               (f.out.buf[f.out.len - 1] == ' ' || f.out.buf[f.out.len - 1] == '\t')) f.out.len--;
+               is_space_ch((unsigned char)f.out.buf[f.out.len - 1])) f.out.len--;
         if (m.is_variadic && f.out.len > 0 && f.out.len <= f.out.cap && f.out.buf[f.out.len - 1] == ',' &&
             i < blen && is_ident_start_ch((unsigned char)body[i])) {
             uint32_t j = i;
@@ -3098,9 +3142,9 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
     if (const_m) {
         uint32_t alines = pp_skip_func_const_args_ni(in, in_len, k);
         scr.restore(alias_hs_mark);
-        out.putc(' ');
+        out.putc(PP_GLUE);
         if (const_m->body_len > 0) pp_out_puts_fast(out, sh.text + const_m->body_off, const_m->body_len);
-        out.putc(' ');
+        out.putc(PP_GLUE);
         for (uint32_t nl = 0; nl < alines; nl++) out.putc('\n');
         cur_line += alines;
         i = k; return true;
@@ -3190,11 +3234,11 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
             }
             if (ok_tok && !(fc == '_' && plen >= 8u) &&
                 (!ctx.gbloom || !bloom_test_ldg(ctx.gbloom, PP_GBLOOM_MASK, ph))) {
-                out.putc(' ');
+                out.putc(PP_GLUE);
                 if (pre_len) pp_out_puts_fast(out, body, pre_len);
                 pp_out_puts_fast(out, a, al);
                 if (post_off < m.body_len) pp_out_puts_fast(out, body + post_off, m.body_len - post_off);
-                out.putc(' ');
+                out.putc(PP_GLUE);
                 scr.restore(arg_mark); scr.restore(alias_hs_mark);
                 i = k; return true;
             }
@@ -3205,9 +3249,9 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
         uint32_t a0o = fast_1p_done ? s_aoff0 : arg_off[0];
         uint32_t a0l = fast_1p_done ? s_alen0 : arg_len[0];
         uint32_t out_save = out.len;
-        out.putc(' ');
+        out.putc(PP_GLUE);
         if (pp_try_paste_suffix_ni(m, sh, in, a0o, a0l, out)) {
-            out.putc(' ');
+            out.putc(PP_GLUE);
             scr.restore(arg_mark); scr.restore(alias_hs_mark);
             i = k; return true;
         }
@@ -3221,12 +3265,12 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
         uint32_t al = a0l;
         while (al > 0 && is_space_ch((unsigned char)*a)) { a++; al--; }
         while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
-        out.putc(' ');
+        out.putc(PP_GLUE);
         if (paren_wrap_mode) out.putc('(');
         if (al == 0 || !pp_slice_needs_expand_fast(a, al, st, bloom, ctx.gbloom, ctx.deps, st.hash_cap - 1u)) {
             if (al > 0) pp_out_puts_fast(out, a, al);
             if (paren_wrap_mode) out.putc(')');
-            out.putc(' ');
+            out.putc(PP_GLUE);
             scr.restore(arg_mark); scr.restore(alias_hs_mark);
             i = k; return true;
         }
@@ -3247,7 +3291,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
 
     if ((m.flags & VMD_FUNC_NO_RESCAN) && sh.nr_segs && m.nr_seg_cnt > 0 &&
         no_trail_paren && arg_lines == 0 && sp + 1 < PP_ITER_MAX_STK) {
-        out.putc(' ');
+        out.putc(PP_GLUE);
         f.u.scan.call_arg_mark   = arg_mark;
         f.u.scan.call_alias_mark = alias_hs_mark;
         f.i = k; f.out = out; f.cur_line = cur_line; f.u.scan.next_sk_s = next_sk_s;
@@ -3272,7 +3316,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
         raw_a_l == f.u.scan.last_farg_l && f.u.scan.last_fout_l > 0 &&
         dev_streq(in + raw_a_s, raw_a_l, in + f.u.scan.last_farg_s, raw_a_l)) {
         scr.restore(arg_mark); scr.restore(alias_hs_mark);
-        out.putc(' '); pp_out_puts_fast(out, out.buf + f.u.scan.last_fout_s, f.u.scan.last_fout_l); out.putc(' ');
+        out.putc(PP_GLUE); pp_out_puts_fast(out, out.buf + f.u.scan.last_fout_s, f.u.scan.last_fout_l); out.putc(PP_GLUE);
         i = k; return true;
     }
 
@@ -3287,7 +3331,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
     const char* cc_ptr = nullptr;
     if (use_cc && pp_ccache_lookup(ctx.ccache, ctx.cc_text, ctx.root_out_buf, m_def_id, in + raw_a_s, raw_a_l, eff_hs, eff_hs_len, cc_h1, cc_h2, cc_slot, cc_ptr, cc_len)) {
         scr.restore(arg_mark); scr.restore(alias_hs_mark);
-        out.putc(' '); pp_out_puts_fast(out, cc_ptr, cc_len); out.putc(' ');
+        out.putc(PP_GLUE); pp_out_puts_fast(out, cc_ptr, cc_len); out.putc(PP_GLUE);
         i = k; return true;
     }
 
@@ -3302,7 +3346,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
     f.u.scan.call_mid        = mid;
     f.u.scan.call_def_id     = m_def_id;
     f.u.scan.call_out_mark   = out.len;
-    out.putc(' ');
+    out.putc(PP_GLUE);
     f.u.scan.call_body_s     = out.len;
     f.u.scan.call_arg_mark   = arg_mark;
     f.u.scan.call_alias_mark = alias_hs_mark;
@@ -3348,7 +3392,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
         out = f.out;
     }
     scr.restore(alias_hs_mark);
-    out.putc(' ');
+    out.putc(PP_GLUE);
     for (uint32_t nl = 0; nl < f.u.scan.call_arg_lines; nl++) out.putc('\n');
     cur_line += f.u.scan.call_arg_lines;
     i = f.i; return true;
@@ -3386,10 +3430,10 @@ __device__ __noinline__ bool pp_iter_dispatch_obj_ni(
         return pp_iter_dispatch_func_ni(ctx, stk, sp, out, cur_line, i, j, next_sk_s, mid, eff_hs, eff_hs_len, alias_hs_mark, pushed);
     }
 
-    if (m.flags & VMD_EMPTY) { scr.restore(alias_hs_mark); out.putc(' '); i = j; return true; }
+    if (m.flags & VMD_EMPTY) { scr.restore(alias_hs_mark); out.putc(PP_GLUE); i = j; return true; }
     if (m.flags & VMD_SIMPLE_LIT) {
         scr.restore(alias_hs_mark);
-        out.putc(' '); pp_out_puts_fast(out, sh.text + m.body_off, m.body_len); out.putc(' ');
+        out.putc(PP_GLUE); pp_out_puts_fast(out, sh.text + m.body_off, m.body_len); out.putc(PP_GLUE);
         i = j; return true;
     }
     uint32_t pk_chk = j;
@@ -3399,7 +3443,7 @@ __device__ __noinline__ bool pp_iter_dispatch_obj_ni(
         mid == f.u.scan.last_fmid && cur_line == f.u.scan.last_fline &&
         f.u.scan.last_farg_l == UINT32_MAX && f.u.scan.last_fout_l > 0) {
         scr.restore(alias_hs_mark);
-        out.putc(' '); pp_out_puts_fast(out, out.buf + f.u.scan.last_fout_s, f.u.scan.last_fout_l); out.putc(' ');
+        out.putc(PP_GLUE); pp_out_puts_fast(out, out.buf + f.u.scan.last_fout_s, f.u.scan.last_fout_l); out.putc(PP_GLUE);
         i = j; return true;
     }
     bool use_cc = (!out.overflow && no_trail_paren && ctx.ccache != nullptr && m.body_len >= 12u);
@@ -3408,14 +3452,14 @@ __device__ __noinline__ bool pp_iter_dispatch_obj_ni(
     const char* cc_ptr = nullptr;
     if (use_cc && pp_ccache_lookup(ctx.ccache, ctx.cc_text, ctx.root_out_buf, m_def_id, nullptr, UINT32_MAX, eff_hs, eff_hs_len, cc_h1, cc_h2, cc_slot, cc_ptr, cc_len)) {
         scr.restore(alias_hs_mark);
-        out.putc(' '); pp_out_puts_fast(out, cc_ptr, cc_len); out.putc(' ');
+        out.putc(PP_GLUE); pp_out_puts_fast(out, cc_ptr, cc_len); out.putc(PP_GLUE);
         i = j; return true;
     }
 
     f.u.scan.call_mid        = mid;
     f.u.scan.call_def_id     = m_def_id;
     f.u.scan.call_out_mark   = out.len;
-    out.putc(' ');
+    out.putc(PP_GLUE);
     f.u.scan.call_body_s     = out.len;
     f.u.scan.call_alias_mark = alias_hs_mark;
     f.u.scan.call_arg_mark   = alias_hs_mark;
@@ -3451,7 +3495,7 @@ __device__ __noinline__ bool pp_iter_dispatch_obj_ni(
     ctx.min_hs_hit = (f.u.scan.call_prev_mhs < call_mhs) ? f.u.scan.call_prev_mhs : call_mhs;
     if (use_cc) { for (int q = 0; q < 4; q++) ctx.call_exp_bloom[q] |= f.u.scan.call_prev_eb[q]; }
     scr.restore(alias_hs_mark);
-    out.putc(' ');
+    out.putc(PP_GLUE);
     i = j; return true;
 }
 
@@ -3496,7 +3540,7 @@ __device__ __noinline__ void pp_iter_pop_call_ni(PpExpCtx& ctx, PpIterFrame* stk
             if (pp_iter_try_trail_hop_ni(ctx, stk, sp)) { sp++; return; }
         }
         scr.restore(p.u.scan.call_alias_mark);
-        p.out.putc(' ');
+        p.out.putc(PP_GLUE);
         if (p.u.scan.call_arg_lines > 0) {
             for (uint32_t nl = 0; nl < p.u.scan.call_arg_lines; nl++) p.out.putc('\n');
             p.cur_line += p.u.scan.call_arg_lines;
@@ -3505,7 +3549,7 @@ __device__ __noinline__ void pp_iter_pop_call_ni(PpExpCtx& ctx, PpIterFrame* stk
         scr.restore(p.u.scan.call_arg_mark);
         if (pp_iter_try_trail_hop_ni(ctx, stk, sp)) { sp++; return; }
         scr.restore(p.u.scan.call_alias_mark);
-        p.out.putc(' ');
+        p.out.putc(PP_GLUE);
         if (p.u.scan.call_arg_lines > 0) {
             for (uint32_t nl = 0; nl < p.u.scan.call_arg_lines; nl++) p.out.putc('\n');
             p.cur_line += p.u.scan.call_arg_lines;
@@ -3631,6 +3675,11 @@ __device__ __forceinline__ void pp_expand_iter(
                     }
                     uint32_t ilen = j - i;
                     const char* id = in + i;
+                    if (pp_is_painted(in, i)) {
+                        if (ol > oc) out.overflow = true;
+                        out.len = ol;
+                        i = j; continue;
+                    }
 
                     if (c == '_' && ilen >= 8 && id[1] == '_') {
                         if (pp_emit_special_builtin_ni(ctx, cur_line, id, ilen, i, out)) {
@@ -3666,14 +3715,18 @@ __device__ __forceinline__ void pp_expand_iter(
                         int hidx = hideset_index(f.hs, f.hs_len, mid);
                         if (hidx >= 0) {
                             if (hidx < ctx.min_hs_hit) ctx.min_hs_hit = hidx;
+                            out.putc(PP_PAINT);
+                            pp_out_puts_fast(out, id, ilen);
+                            ctx.painted = true;
+                            i = j; continue;
                         } else {
                             if (ctx.ccache) pp_exp_bloom_set(ctx.call_exp_bloom, mid);
                             const VfsMacroDef& m0 = sh.defs[st.macros[mid].def_id];
                             if (m0.num_params < 0 && (m0.flags & (VMD_EMPTY | VMD_SIMPLE_LIT))) {
-                                out.putc(' ');
+                                out.putc(PP_GLUE);
                                 if (m0.flags & VMD_SIMPLE_LIT) {
                                     pp_out_puts_fast(out, sh.text + m0.body_off, m0.body_len);
-                                    out.putc(' ');
+                                    out.putc(PP_GLUE);
                                 }
                                 i = j; continue;
                             }
@@ -3940,7 +3993,8 @@ __device__ __forceinline__ void pp_expand_iter(
                         while (q < blen && (body[q] == ' ' || body[q] == '\t')) q++;
                         np = (q + 1 < blen && body[q] == '#' && body[q + 1] == '#');
                     }
-                    bool paste_adj = prev_was_paste || np;
+                    const bool was_paste = prev_was_paste;
+                    bool paste_adj = was_paste || np;
                     prev_was_paste = false;
                     if (pidx >= 0) {
                         if (pidx < f.u.subst.nargs) {
@@ -3949,7 +4003,7 @@ __device__ __forceinline__ void pp_expand_iter(
                                 uint32_t al = f.u.subst.arg_len[pidx];
                                 while (al > 0 && is_space_ch((unsigned char)*a)) { a++; al--; }
                                 while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
-                                pp_out_puts_fast(out, a, al);
+                                pp_put_pasted_arg(out, a, al, was_paste, np);
                             } else if (pidx < 6 && f.u.subst.arg_memo_st[pidx]) {
                                 uint32_t ms = out.len;
                                 pp_out_puts_fast(out, out.buf + f.u.subst.arg_memo_off[pidx], f.u.subst.arg_memo_len[pidx]);
@@ -4122,11 +4176,11 @@ __device__ __forceinline__ void pp_expand_iter(
             }
         } else if (pact == POP_PAREN_DONE) {
             if (p.u.scan.call_flags & CF_PAREN_WRAP) p.out.putc(')');
-            p.out.putc(' ');
+            p.out.putc(PP_GLUE);
             scr.restore(p.u.scan.call_arg_mark);
             scr.restore(p.u.scan.call_alias_mark);
         } else if (pact == POP_NRSEG_DONE) {
-            p.out.putc(' ');
+            p.out.putc(PP_GLUE);
             scr.restore(p.u.scan.call_arg_mark);
             scr.restore(p.u.scan.call_alias_mark);
         } else {
@@ -4177,13 +4231,8 @@ struct PpIfParser {
             if (p < n && s[p] == ')') p++;
             return v;
         }
-        if (s[p] == '\'') {
-            p++; int64_t cv = 0;
-            while (p < n && s[p] != '\'') {
-                int ch = (s[p] == '\\') ? (p++, decode_escape_char(s, p, n)) : (unsigned char)s[p++];
-                cv = (cv << 8) | (ch & 0xFF);
-            }
-            if (p < n && s[p] == '\'') p++;
+        if (uint16_t fl; s[p] == '\'' || text_prefix(s, p, n, fl)) {
+            const int64_t cv = read_character(s, p, n, fl);
             return {cv, false};
         }
         if (is_digit_ch((unsigned char)s[p])) {
@@ -4697,13 +4746,8 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                 expect_val = false;
                 continue;
             }
-            if (c == '\'') {
-                p++; int64_t cv = 0;
-                while (p < n && s[p] != '\'') {
-                    int ch = (s[p] == '\\') ? (p++, decode_escape_char(s, p, n)) : (unsigned char)s[p++];
-                    cv = (cv << 8) | (ch & 0xFF);
-                }
-                if (p < n && s[p] == '\'') p++;
+            if (uint16_t fl; c == '\'' || text_prefix(s, p, n, fl)) {
+                const int64_t cv = read_character(s, p, n, fl);
                 if (!push_val(cv, false)) return false;
                 expect_val = false;
                 continue;
@@ -5521,6 +5565,7 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
     PpOutBuf out{exp_buf, (cap > 0) ? (cap - 1) : 0, 0, false};
     PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr, file_id, st.epoch, true, false, nullptr, nullptr, nullptr, 9999, {}};
     pp_expand_buffer<false>(ectx, line_no, expr, expr_len, out, nullptr, 0, 0);
+    if (ectx.painted && !out.overflow) out.len = pp_strip_paint(out.buf, out.len);
     uint32_t actual = (out.len < cap) ? out.len : ((cap > 0) ? (cap - 1) : 0);
     int64_t res = 0;
     if (!pp_eval_if_iterative(nullptr, nullptr, exp_buf, actual, res)) {
@@ -5545,6 +5590,7 @@ __device__ __noinline__ int64_t pp_eval_if_expr_track_mut(
     PpOutBuf out{exp_buf, (cap > 0) ? (cap - 1) : 0, 0, false};
     PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, nullptr, gbloom, mut_bloom, &hit_mut, file_id, st.epoch, true, false, nullptr, nullptr, nullptr, 9999, {}};
     pp_expand_buffer<true>(ectx, line_no, expr, expr_len, out, nullptr, 0, 0);
+    if (ectx.painted && !out.overflow) out.len = pp_strip_paint(out.buf, out.len);
     if (out.overflow) hit_mut = true;
     int64_t res = 0;
     if (!hit_mut) {
@@ -6985,6 +7031,7 @@ __device__ __noinline__ void pp_eval_and_record_if_fb(
     PpOutBuf out{exp_buf, ecap - 1u, 0, false};
     PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, dlog, iffb.global_bloom, nullptr, nullptr, file_id, st.epoch, true, false, nullptr, nullptr, nullptr, 9999, {}};
     pp_expand_buffer<false>(ectx, line_no, expr, expr_len, out, nullptr, 0, 0);
+    if (ectx.painted && !out.overflow) out.len = pp_strip_paint(out.buf, out.len);
     bool ok = (!out.overflow && !dlog->overflow && !ectx.used_dynamic_builtin && dlog->cnt <= PP_MAX_CACHE_DEPS);
     if (ok) {
         uint32_t doff = (dlog->cnt > 0) ? atomicAdd(iffb.dep_bump, dlog->cnt) : 0u;
@@ -7509,6 +7556,11 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 PpOutBuf ob{exp_inc, cap2 > 0 ? (cap2 - 1) : 0, 0, false};
                 PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr, fr.file_id, st.epoch, false, false, nullptr, nullptr, nullptr, 9999, {}};
                 pp_expand_buffer<false>(ectx, line_start_no, cl + k, cln - k, ob, nullptr, 0, 0);
+                if (!ob.overflow) {
+                    uint32_t w = 0;
+                    for (uint32_t r = 0; r < ob.len; r++) if (exp_inc[r] != PP_GLUE && exp_inc[r] != PP_PAINT) exp_inc[w++] = exp_inc[r];
+                    ob.len = w;
+                }
                 uint32_t inc_l = (ob.len < cap2) ? ob.len : (cap2 > 0 ? cap2 - 1 : 0);
                 uint32_t z = 0; while (z < inc_l && is_space_ch((unsigned char)exp_inc[z])) z++;
                 const char* inc_s = exp_inc + z; inc_l -= z;
@@ -7517,6 +7569,14 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     char close = quoted ? '"' : '>';
                     uint32_t e = 1; while (e < inc_l && inc_s[e] != close) e++;
                     if (e > 1) target = vfs_resolve_include(vfs, fr.file_id, inc_s + 1, e - 1, quoted, dk == DIR_INCLUDE_NEXT);
+                    if (target < 0 && e > 1 && e - 1 <= sizeof(WantedInclude::name) && vfs.d_wanted) {
+                        const uint32_t slot = atomicAdd(&vfs.d_wanted->count, 1u);
+                        if (slot < WantedIncludes::MAX) {
+                            WantedInclude& w = vfs.d_wanted->at[slot];
+                            w.from = fr.file_id; w.quoted = quoted; w.next = dk == DIR_INCLUDE_NEXT; w.len = (uint16_t)(e - 1);
+                            for (uint32_t c = 0; c < e - 1; c++) w.name[c] = inc_s[1 + c];
+                        }
+                    }
                 }
                 scr.restore(sm);
             }
@@ -8037,18 +8097,8 @@ struct IfBcCompiler {
             p++;
             return;
         }
-        if (c == '\'') {
-            p++;
-            int64_t cv = 0;
-            if (p < end && data[p] == '\\') {
-                p++;
-                if (p >= end) { ok = false; return; }
-                cv = (int64_t)decode_escape_char(data, p, end);
-            } else if (p < end && data[p] != '\'') {
-                cv = (unsigned char)data[p++];
-            } else { ok = false; return; }
-            if (p >= end || data[p] != '\'') { ok = false; return; }
-            p++;
+        if (uint16_t fl; c == '\'' || text_prefix(data, p, end, fl)) {
+            const int64_t cv = read_character(data, p, end, fl);
             emit(IBC_PUSH_INT, 0u, (uint64_t)cv);
             return;
         }
@@ -8525,7 +8575,7 @@ __device__ __noinline__ bool pp_try_resolve_computed_inc_fast(
             return false;
         }
         out_target = vfs_resolve_include(vfs, cur_fid, path, plen, quoted, is_next);
-        return true;
+        return out_target >= 0;
     }
 
     // Pattern 2: Single identifier object-like macro expanding to `"..."` or `<...>`
@@ -8544,7 +8594,7 @@ __device__ __noinline__ bool pp_try_resolve_computed_inc_fast(
                 if (bl >= 3u && ((b[0] == '"' && b[bl - 1] == '"') || (b[0] == '<' && b[bl - 1] == '>'))) {
                     bool quoted = (b[0] == '"');
                     out_target = vfs_resolve_include(vfs, cur_fid, b + 1, bl - 2u, quoted, is_next);
-                    return true;
+                    return out_target >= 0;
                 }
                 if (dm.extra_flags & VMDX_SINGLE_IDENT) {
                     int32_t nm = pp_bc_lookup_global(st, sh, b, bl, fnv1a_hash(b, bl));
@@ -11264,6 +11314,7 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
         PpExpCtx ectx{&st, &sh, &vfs, bloom, &scr, dlog, hc.global_bloom, nullptr, nullptr, c.file_id, c.epoch, false, false, my_cc, my_cc_text, w_out, 9999, {}};
         for (int attempt = 0; attempt < 2; attempt++) {
             pp_expand_iter(ectx, c.line_start, in_ptr, in_len, out, s_stk);
+            if (ectx.painted && !out.overflow) out.len = pp_strip_paint(out.buf, out.len);
             out.putc('\n');
             if (attempt == 0) {
                 if (!out.overflow) {
@@ -11633,6 +11684,7 @@ struct GpuPpCache {
     uint32_t p1_hdr_deps_cap = 0;
     // Persistent dep-verified per-directive #if fallback cache
     PpDevBuf if_fb_state, if_fb_meta, if_fb_deps, if_fb_bump;
+    PpDevBuf wanted;  // WantedIncludes
     uint32_t if_fb_deps_cap = 0;
     PpDevBuf fb_tus;
     // Persistent Multi-PCH PpTuState snapshots (K <= 4, cloned in ~0.5ms per wave!)
@@ -11677,7 +11729,7 @@ struct GpuPpCache {
         tmpl_hash.release(); tmpl_macros.release(); tmpl_bloom.release();
         tmpl_once.release(); tmpl_state.release(); tmpl_pp_buf.release();
         p1_hdr_state.release(); p1_hdr_meta.release(); p1_hdr_acts.release(); p1_hdr_deps.release(); p1_hdr_bumps.release();
-        if_fb_state.release(); if_fb_meta.release(); if_fb_deps.release(); if_fb_bump.release(); fb_tus.release();
+        if_fb_state.release(); if_fb_meta.release(); if_fb_deps.release(); if_fb_bump.release(); fb_tus.release(); wanted.release();
         num_pch_states = 0;
         pch_hash.release(); pch_macros.release(); pch_bloom.release(); pch_once.release(); pch_states.release();
         hcache_state.release(); hcache_meta.release(); hcache_deps.release();
@@ -12131,9 +12183,28 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
 // ============================================================
 // Main Entry Point: run_gpu_preprocessor
 // ============================================================
+// Has the preprocessor asked for files that nobody has tried to load yet? Then everything starts again with them.
+inline bool pp_wants_files(const GpuVfs& vfs) {
+    WantedIncludes w;
+    CUDA_CHECK(cudaMemcpy(&w.count, &vfs.d_wanted->count, sizeof w.count, cudaMemcpyDeviceToHost));
+    const uint32_t n = w.count < WantedIncludes::MAX ? w.count : WantedIncludes::MAX;
+    if (n == 0) return false;
+    CUDA_CHECK(cudaMemcpy(w.at, vfs.d_wanted->at, sizeof(WantedInclude) * n, cudaMemcpyDeviceToHost));
+    bool any = false;
+    for (uint32_t i = 0; i < n; i++) {
+        VfsFileEntry f;
+        CUDA_CHECK(cudaMemcpy(&f, vfs.d_files + w.at[i].from, sizeof f, cudaMemcpyDeviceToHost));
+        std::string from(f.path_len, '\0');
+        CUDA_CHECK(cudaMemcpy(&from[0], vfs.d_paths + f.path_off, f.path_len, cudaMemcpyDeviceToHost));
+        if (WantedFiles::get().add(from, {w.at[i].quoted != 0, w.at[i].next != 0, false, std::string(w.at[i].name, w.at[i].len)})) any = true;
+    }
+    return any;
+}
+
 // Prints the first #error, missing include file or macro table overflow of each file.
 inline void pp_report_errors(const GpuVfs& vfs, const PpTuState* d_states, const TuDesc* d_tus, uint32_t num_tus,
                              const VfsDirEntry* d_dirs, uint32_t total_dirs) {
+    if (pp_wants_files(vfs)) { WantedFiles::get().again = true; host_diag::count()++; return; }
     std::vector<PpTuState> states(num_tus);
     CUDA_CHECK(cudaMemcpy(states.data(), d_states, sizeof(PpTuState) * num_tus, cudaMemcpyDeviceToHost));
     std::vector<VfsFileEntry> files;
@@ -12174,7 +12245,7 @@ inline void pp_report_errors(const GpuVfs& vfs, const PpTuState* d_states, const
 }
 
 inline void run_gpu_preprocessor(
-    const GpuVfs& vfs,
+    const GpuVfs& vfs_,
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     double& out_ms,
@@ -12182,6 +12253,9 @@ inline void run_gpu_preprocessor(
     const int8_t* d_tu_pch_id = nullptr)
 {
     GpuPpCache& C = g_pp_cache;
+    GpuVfs vfs = vfs_;
+    vfs.d_wanted = C.wanted.ensure<WantedIncludes>(1);
+    CUDA_CHECK(cudaMemset(&vfs.d_wanted->count, 0, sizeof(uint32_t)));
     C.init_events();
 
     bool linux_hdrs = (vfs.num_force_inc > 0);

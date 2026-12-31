@@ -1,5 +1,6 @@
 #include "compiler_api.hpp"
 #include "host_diag.hpp"
+#include "host_archive.hpp"
 #include "host_vfs.hpp"
 #include "host_eh.hpp"
 #include "host_link.hpp"
@@ -71,6 +72,7 @@ struct CliOpts {
     std::string out_file;
     std::string out_dir;
     std::string emit_archive;
+    bool archive_begun = false;         // files in assembly language are in it already
     std::string sysroot;                // --sysroot: where the target's headers and libraries are
     std::string builtin_inc = resolve_builtin_inc();
     GpuArchMode arch = ARCH_D_IR_PIPELINE;
@@ -282,10 +284,18 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (opt.spirv > 0) opt.defines.insert(opt.defines.begin(), opt.spirv == 1 ? "__VULKAN__" : "__OPENGL__");
         opt.force_includes.insert(opt.force_includes.begin(), "opencl-c.h");
     }
-    size_t cxx = 0;
-    for (const std::string& f : opt.inputs) cxx += is_cxx(f);
+    size_t cxx = 0, in_asm = 0;
+    for (const std::string& f : opt.inputs) {
+        cxx += is_cxx(f);
+        in_asm += has_suffix(f, ".s");
+        if (has_suffix(f, ".S")) {
+            fprintf(stderr, "gpucc: %s: assembly language that needs the preprocessor is not supported yet\n", f.c_str());
+            opt.bad_option = true;
+            return false;
+        }
+    }
     if (cxx) {
-        opt.mixed = cxx != opt.inputs.size();
+        opt.mixed = cxx + in_asm != opt.inputs.size();
         if (!opt.mixed) opt.compile_flags |= CF_CXX;
         const char* wrong = opt.spirv >= 0 ? "SPIR-V is made from .cl files only; compile the other files in a run of their own"
                           : opt.openmp ? "-fopenmp works for C only"
@@ -491,7 +501,7 @@ static void free_pages(void* p, size_t n) {
 #endif
 }
 
-static int run_compile(const CliOpts& opt, DaemonState* daemon) {
+static int run_compile_once(const CliOpts& opt, DaemonState* daemon) {
     int out_dir_fd = -1;
     if (!opt.out_dir.empty() && opt.emit_archive.empty()) {
         out_dir_fd = ::open(opt.out_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -802,7 +812,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         launch_bg_pin();
         bg_reg_started = true;
         int n_slots = (num_waves > 1) ? 2 : 1;
-        bg_reg_thr = std::thread([&]() {
+        bg_reg_thr = std::thread([&, n_slots]() {   // n_slots is gone when the thread runs
             if (bg_pin_thr.joinable()) bg_pin_thr.join();
             for (int s = 0; s < n_slots; s++) {
                 if (h_pinned[s]) {
@@ -977,7 +987,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             sink.paths[i] = all_out_paths[w_start + i];
             sink.rel_names[i] = all_rel_names[w_start + i];
         }
-        bool append_ar = (w > 0);
+        bool append_ar = (w > 0) || opt.archive_begun;
         // C++ without exceptions can do without the tables, but not the other way round
         const bool cxx_throws = (opt.compile_flags & CF_CXX) && !(opt.compile_flags & CF_NO_EXCEPTIONS);
         sink.unwind = opt.spirv < 0 && (cxx_throws || opt.unwind > 0 || (opt.unwind < 0 && (opt.compile_flags & CF_CXX)));
@@ -1066,7 +1076,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     precreator.join_all();
     if (out_dir_fd >= 0) ::close(out_dir_fd);
     tot.host_write_ms += async_wait_ms;
-    if (writer_err || host_diag::count() != 0) {
+    if (writer_err || host_diag::count() != 0 || (!opt.emit_archive.empty() && !host_archive::finish_archive(opt.emit_archive))) {
         join_bg_pin();
         return 1;
     }
@@ -1472,9 +1482,61 @@ static int run_daemon_server(const std::string&) { return no_daemon(); }
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon);
 #endif
 
+static bool is_asm(const std::string& f) { return has_suffix(f, ".s"); }
+
+// Files in assembly language. Their objects have the names that they would have among the other inputs.
+static bool assemble_inputs(const CliOpts& opt, std::vector<std::string>* objs, std::unordered_map<std::string, std::string>* sources) {
+    std::unordered_map<std::string, int> stems;
+    for (const auto& p : opt.inputs) stems[fast_stem(p)]++;
+    if (!opt.out_dir.empty() && opt.emit_archive.empty()) { std::error_code ec; std::filesystem::create_directories(opt.out_dir, ec); }
+    std::vector<std::vector<uint8_t>> made;
+    std::vector<std::string> names;
+    for (uint32_t i = 0; i < (uint32_t)opt.inputs.size(); i++) {
+        if (!is_asm(opt.inputs[i])) continue;
+        std::string full, rel;
+        make_obj_names(opt.inputs[i], opt.out_dir, i, stems[fast_stem(opt.inputs[i])] > 1, ".o", full, rel);
+        if (opt.inputs.size() == 1 && !opt.out_file.empty() && opt.out_dir.empty()) full = opt.out_file;
+        std::vector<uint8_t> obj;
+        if (!assemble_source_file(opt.inputs[i], obj)) return false;
+        if (!opt.emit_archive.empty()) { made.push_back(std::move(obj)); names.push_back(rel); continue; }
+        std::ofstream f(full, std::ios::binary | std::ios::trunc);
+        f.write((const char*)obj.data(), (std::streamsize)obj.size());
+        f.close();
+        if (!f) { fprintf(stderr, "gpucc: cannot write %s\n", full.c_str()); return false; }
+        if (sources) (*sources)[full] = opt.inputs[i];
+        if (objs) objs->push_back(full);
+    }
+    if (opt.emit_archive.empty()) return true;
+    std::vector<const uint8_t*> ptrs;
+    std::vector<size_t> sizes;
+    for (const auto& m : made) { ptrs.push_back(m.data()); sizes.push_back(m.size()); }
+    return write_gnu_ar_archive(opt.emit_archive, names, ptrs, sizes, false);
+}
+
+// Starts again when `#include MACRO` has asked for a file that is not loaded.
+static int run_compile(const CliOpts& opt, DaemonState* daemon) {
+    WantedFiles& wanted = WantedFiles::get();
+    for (;;) {
+        const uint32_t errors = host_diag::count();
+        wanted.again = false;
+        const int rc = run_compile_once(opt, daemon);
+        if (!wanted.again) return rc;
+        host_diag::count() = errors;
+        if (daemon) daemon->vfs_snap.invalidate();
+        gpu_frontend_invalidate_pp_cache();
+    }
+}
+
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
+    const bool any_asm = std::any_of(opt.inputs.begin(), opt.inputs.end(), is_asm);
     if (!links(opt)) {
-        return run_compile(opt, daemon);
+        if (!any_asm) return run_compile(opt, daemon);
+        if (!assemble_inputs(opt, nullptr, nullptr)) return 1;
+        CliOpts rest = opt;
+        rest.archive_begun = true;
+        rest.inputs.erase(std::remove_if(rest.inputs.begin(), rest.inputs.end(), is_asm), rest.inputs.end());
+        if (rest.inputs.empty()) return opt.emit_archive.empty() || host_archive::finish_archive(opt.emit_archive) ? 0 : 1;
+        return run_compile(rest, daemon);
     }
 
     // A new directory that only this user can enter.
@@ -1498,7 +1560,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     for (int cxx = 0; cxx < 2 && rc == 0; cxx++) {   // C and C++ files have different macros, so each kind is a run
         CliOpts part = comp_opt;
         part.inputs.clear();
-        for (const std::string& f : opt.inputs) if (is_cxx(f) == (cxx != 0)) part.inputs.push_back(f);
+        for (const std::string& f : opt.inputs) if (is_cxx(f) == (cxx != 0) && !is_asm(f)) part.inputs.push_back(f);
         if (part.inputs.empty()) continue;
         if (cxx) { part.compile_flags |= CF_CXX; any_cxx = true; }
         part.out_dir = tmp_dir + (cxx ? "/cxx" : "/c");
@@ -1515,6 +1577,11 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         }
     }
     if (!daemon && !had_clean_exit) set_env("GPUCC_CLEAN_EXIT", nullptr);
+    if (rc == 0 && any_asm) {
+        CliOpts part = comp_opt;
+        part.out_dir = tmp_dir + "/s";
+        if (!assemble_inputs(part, &objs, &sources)) rc = 1;
+    }
 
     if (rc == 0) {
         std::string exe_out = opt.out_file.empty() ? "a.out" : opt.out_file;

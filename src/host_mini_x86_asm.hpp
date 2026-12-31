@@ -12,6 +12,7 @@
 #include <vector>
 #include <deque>
 #include <unordered_map>
+#include <unordered_set>
 
 // ============================================================
 // In-Process Host x86-64 Mini-GAS ELF64 Assembler
@@ -27,6 +28,7 @@ struct MiniElfSec {
     uint32_t sh_type = host_elf::M_SHT_PROGBITS;
     uint64_t sh_flags = 0;
     uint64_t sh_addralign = 1;
+    uint64_t sh_entsize = 0;
     std::vector<uint8_t> data;
     struct PendingReloc {
         uint64_t offset;
@@ -41,6 +43,7 @@ struct MiniElfSym {
     std::string name;
     uint8_t  bind = host_elf::M_STB_GLOBAL;
     uint8_t  type = 0; // STT_NOTYPE=0, STT_FUNC=2
+    uint8_t  other = 0; // visibility
     uint16_t sec_idx = 0; // 0 = SHN_UNDEF, else 1-based index into builder.secs
     uint64_t value = 0;
     uint64_t size = 0;
@@ -179,6 +182,7 @@ struct MiniElfBuilder {
             }
             esyms[eidx].st_name = noff;
             esyms[eidx].st_info = (uint8_t)((ms.bind << 4) | (ms.type & 0xf));
+            esyms[eidx].st_other = ms.other;
             esyms[eidx].st_shndx = ms.sec_idx;
             esyms[eidx].st_value = ms.value;
             esyms[eidx].st_size = ms.size;
@@ -238,10 +242,11 @@ struct MiniElfBuilder {
             shdrs[s].sh_type = ms.sh_type;
             shdrs[s].sh_flags = ms.sh_flags;
             shdrs[s].sh_addralign = ms.sh_addralign;
+            shdrs[s].sh_entsize = ms.sh_entsize;
             uint64_t al = ms.sh_addralign < 16 ? 16 : ms.sh_addralign;
             shdrs[s].sh_offset = pad_to(al);
             shdrs[s].sh_size = ms.data.size();
-            app_raw(ms.data.data(), ms.data.size());
+            if (ms.sh_type != 8) app_raw(ms.data.data(), ms.data.size());   // SHT_NOBITS has a size only
         }
 
         shdrs[symtab_shndx].sh_name = nm_symtab;
@@ -563,7 +568,7 @@ static inline bool is_ident_char(char c) {
     return is_ident_start(c) || (c >= '0' && c <= '9');
 }
 
-enum RegClass : uint8_t { RC_NONE = 0, RC_GPR, RC_GPR_HI8, RC_SEG, RC_CR, RC_DR, RC_RIP, RC_ST };
+enum RegClass : uint8_t { RC_NONE = 0, RC_GPR, RC_GPR_HI8, RC_SEG, RC_CR, RC_DR, RC_RIP, RC_ST, RC_XMM };
 
 struct RegInfo {
     RegClass cls = RC_NONE;
@@ -581,6 +586,12 @@ static inline RegInfo parse_reg(std::string_view s) {
     if (s.size() == 5 && s[0] == 's' && s[1] == 't' && s[2] == '(' && s[4] == ')' && s[3] >= '0' && s[3] <= '7')
         return {RC_ST, (uint8_t)(s[3] - '0'), 10};
     // Segment registers
+    if (s.size() >= 4 && s.size() <= 5 && s.substr(0, 3) == "xmm") {
+        int v = 0;
+        for (char c : s.substr(3)) { if (c < '0' || c > '9') return {}; v = v * 10 + (c - '0'); }
+        if (v < 16 && (s.size() == 4 || s[3] != '0')) return {RC_XMM, (uint8_t)v, 16};
+        return {};
+    }
     if (s == "es") return {RC_SEG, 0, 2};
     if (s == "cs") return {RC_SEG, 1, 2};
     if (s == "ss") return {RC_SEG, 2, 2};
@@ -633,6 +644,23 @@ struct AsmVal {
     uint32_t sec_idx = 0;
     std::string_view sym;
     bool     unresolved = false; // forward label not yet known on pass 0
+    int64_t  def_off = 0;        // of a VK_SYM_OFF that this file defines, in section sec_idx (0: another file)
+    uint8_t  how = 0;            // SymHow: what stands after `@`
+};
+enum SymHow : uint8_t { HOW_PLAIN = 0, HOW_PLT, HOW_GOTPCREL, HOW_GOTTPOFF, HOW_TPOFF, HOW_DTPOFF, HOW_TLSGD, HOW_TLSLD, HOW_TLSDESC, HOW_TLSCALL };
+
+// The names of a whole file, for host_asm_file.hpp.
+struct FileSymbols {
+    static constexpr uint32_t ABS = 0xffffffffu;
+    struct Def { uint32_t sec = 0; uint64_t off = 0; bool operator==(const Def& o) const { return sec == o.sec && off == o.off; } };
+    std::unordered_map<std::string, Def> defs;    // where the last pass saw them
+    std::unordered_set<std::string> names;        // all labels
+    std::unordered_set<std::string> global;       // global and weak: another file may define them as well
+    const std::unordered_set<std::string>* commons = nullptr;   // .comm: the linker places them
+    std::unordered_set<std::string> strong;       // global, not weak: jumps go straight there, as with GNU as without -mshared
+    std::vector<uint8_t>* is_long = nullptr;      // by statement: jumps that do not reach with one byte
+    std::vector<uint32_t>* jump_at = nullptr;     // by statement: where the last pass had the jump
+    mutable bool grown = false;                   // one more pass is needed
 };
 
 struct NumLabelLoc {
@@ -649,6 +677,7 @@ struct ExprCtx {
     bool     has_labels = false; // false during pass 0 forward-label probes
     const std::vector<NumLabelLoc>* nlabels = nullptr;
     const MiniFuncAsmCtx* fctx = nullptr;
+    const FileSymbols* file = nullptr;
 
     bool lookup_num_label(uint32_t num, bool forward, uint32_t& out_sec, uint32_t& out_off) const {
         if (!nlabels) return false;
@@ -799,6 +828,10 @@ struct ExprParser {
                 p++;
                 AsmVal b = parse_mul();
                 bool unres = a.unresolved || b.unresolved;
+                if (unres && ctx.file) { a = {}; a.unresolved = true; continue; }   // the next pass knows
+                if (b.kind != VK_ABS) for (AsmVal* v : {&a, &b}) {   // distances inside the file are known, also of global names
+                    if (v->kind == VK_SYM_OFF && v->sec_idx && (v == &b || (b.kind != VK_ABS && a.sec_idx == b.sec_idx))) { v->kind = VK_SEC_OFF; v->val += v->def_off; }
+                }
                 if (a.kind == VK_ABS && b.kind == VK_ABS) {
                     a.val -= b.val;
                 } else if (a.kind != VK_ABS && b.kind == VK_ABS) {
@@ -808,8 +841,9 @@ struct ExprParser {
                     a.kind = VK_ABS;
                     a.val = a.val - b.val;
                     a.sec_idx = 0;
-                } else if (b.kind == VK_SEC_OFF && b.sec_idx == ctx.cur_sec && b.val == (int64_t)ctx.cur_off) {
-                    // Subtraction of `.` (current section + current offset) -> PC-relative!
+                } else if (b.kind == VK_SEC_OFF && b.sec_idx == ctx.cur_sec && (ctx.file || b.val == (int64_t)ctx.cur_off)) {
+                    // Subtraction of `.` (current section + current offset) -> PC-relative! Another place here differs from `.` by a constant.
+                    a.val += (int64_t)ctx.cur_off - b.val;
                     if (a.kind == VK_SEC_OFF)       { a.kind = VK_PCREL_SEC; }
                     else if (a.kind == VK_SYM_OFF)  { a.kind = VK_PCREL_SYM; }
                     else if (a.kind == VK_CLBL_OFF) { a.kind = VK_PCREL_CLBL; }
@@ -947,8 +981,33 @@ struct ExprParser {
             while (p < s.size() && is_ident_char(s[p])) p++;
             std::string_view nm = s.substr(st, p - st);
             AsmVal v;
-            v.kind = (nm.rfind(".Lclbl_", 0) == 0) ? VK_CLBL_OFF : VK_SYM_OFF;
+            v.kind = (!ctx.file && nm.rfind(".Lclbl_", 0) == 0) ? VK_CLBL_OFF : VK_SYM_OFF;
             v.sym = nm;
+            if (p < s.size() && s[p] == '@') {
+                static const struct { const char* name; uint8_t how; } HOWS[] = {
+                    {"PLT", HOW_PLT}, {"GOTPCREL", HOW_GOTPCREL}, {"GOTTPOFF", HOW_GOTTPOFF}, {"TPOFF", HOW_TPOFF}, {"DTPOFF", HOW_DTPOFF},
+                    {"TLSGD", HOW_TLSGD}, {"TLSLD", HOW_TLSLD}, {"TLSDESC", HOW_TLSDESC}, {"TLSCALL", HOW_TLSCALL}};
+                size_t q = ++p;
+                while (p < s.size() && is_ident_char(s[p])) p++;
+                for (const auto& h : HOWS) {
+                    std::string_view w = s.substr(q, p - q);
+                    bool eq = w.size() == strlen(h.name);
+                    for (size_t i = 0; eq && i < w.size(); i++) eq = (w[i] >= 'a' ? w[i] - 32 : w[i]) == h.name[i];
+                    if (eq) v.how = h.how;
+                }
+                if (!v.how) { ok = false; return {}; }
+                return v;
+            }
+            if (ctx.file) {
+                const std::string key(nm);
+                auto it = ctx.file->defs.find(key);
+                if (it != ctx.file->defs.end()) {
+                    if (it->second.sec == FileSymbols::ABS) { v = {}; v.val = (int64_t)it->second.off; }
+                    else if (ctx.file->global.count(key)) { v.sec_idx = it->second.sec; v.def_off = (int64_t)it->second.off; }
+                    else { v.kind = VK_SEC_OFF; v.sec_idx = it->second.sec; v.val = (int64_t)it->second.off; }
+                } else if (ctx.file->names.count(key)) { if (!ctx.file->commons->count(key)) { v = {}; v.unresolved = true; } }
+                else if (key.compare(0, 2, ".L") == 0) ok = false;   // a local label that does not exist
+            }
             return v;
         }
         ok = false;
@@ -992,6 +1051,7 @@ static inline bool split_operands(std::string_view ops, std::vector<std::string_
     for (size_t i = 0; i < ops.size(); i++) {
         char c = ops[i];
         if (c == '"') in_q = !in_q;
+        else if (in_q && c == '\\') i++;
         else if (!in_q) {
             if (c == '(') depth++;
             else if (c == ')') { if (--depth < 0) return false; }
@@ -1018,7 +1078,7 @@ static inline bool parse_operand(std::string_view sv, const ExprCtx& ctx, bool i
     // Immediate `$expr`
     if (sv[0] == '$') {
         out.kind = OP_IMM;
-        return eval_expr(sv.substr(1), ctx, out.imm);
+        return eval_expr(sv.substr(1), ctx, out.imm) && !out.imm.how;
     }
     // Segment override prefix `%gs:...` or `%fs:...`
     if (sv.size() > 4 && sv[0] == '%' && sv[3] == ':') {
@@ -1042,7 +1102,13 @@ static inline bool parse_operand(std::string_view sv, const ExprCtx& ctx, bool i
         return eval_expr(sv, ctx, out.imm);
     }
     // Memory operand with parens: `[disp](base[,index[,scale]])`
-    auto lp = sv.find('(');
+    // The registers are the last group: `(1+2+4)(%rdi)`, but `(1+2)` alone is a number.
+    auto lp = sv.rfind('(');
+    if (lp != std::string_view::npos && sv.find('%', lp) == std::string_view::npos) {
+        const size_t r = sv.find('%');
+        if (r != std::string_view::npos) lp = sv.rfind('(', r);
+        else if (sv.find(",", lp) == std::string_view::npos) lp = std::string_view::npos;
+    }
     if (lp != std::string_view::npos) {
         if (sv.back() != ')') return false;
         auto disp_sv = trim_sv(sv.substr(0, lp));
@@ -1186,13 +1252,28 @@ static inline bool emit_modrm_rm(MiniAsOut& out, uint8_t reg_field, const AsmOpe
         return true;
     }
     if (rm.kind != OP_MEM) return false;
+    // What stands after `@` picks the relocation.
+    uint32_t pc_type = R_X86_64_PC32, abs_type = R_X86_64_32S;
+    if (rm.has_disp && rm.imm.how) {
+        switch (rm.imm.how) {
+            case HOW_GOTPCREL: pc_type = 9; abs_type = 0; break;
+            case HOW_GOTTPOFF: pc_type = 22; abs_type = 0; break;
+            case HOW_TLSGD:    pc_type = 19; abs_type = 0; break;
+            case HOW_TLSLD:    pc_type = 20; abs_type = 0; break;
+            case HOW_TLSDESC:  pc_type = 34; abs_type = 0; break;
+            case HOW_TPOFF:    pc_type = 0; abs_type = 23; break;
+            case HOW_DTPOFF:   pc_type = 0; abs_type = 21; break;
+            default: return false;
+        }
+        if (!(rm.is_rip ? pc_type : abs_type)) return false;
+    }
     if (rm.is_rip) {
         out.modrm(0, reg_field, 5);
         uint32_t roff = out.pos();
         if (!rm.has_disp || rm.imm.kind == VK_ABS) {
             out.emit32((uint32_t)(int32_t)(rm.has_disp ? rm.imm.val : 0));
         } else if (rm.imm.kind == VK_SYM_OFF) {
-            out.add_reloc_sym(roff, rm.imm.sym, R_X86_64_PC32, rm.imm.val - 4 - imm_after);
+            out.add_reloc_sym(roff, rm.imm.sym, pc_type, rm.imm.val - 4 - imm_after);
             out.emit32(0);
         } else if (rm.imm.kind == VK_SEC_OFF) {
             if (rm.imm.sec_idx == out.cur_sec) {
@@ -1216,7 +1297,7 @@ static inline bool emit_modrm_rm(MiniAsOut& out, uint8_t reg_field, const AsmOpe
         if (rm.imm.kind == VK_ABS) {
             out.emit32((uint32_t)(int32_t)rm.imm.val);
         } else if (rm.imm.kind == VK_SYM_OFF) {
-            out.add_reloc_sym(roff, rm.imm.sym, R_X86_64_32S, rm.imm.val);
+            out.add_reloc_sym(roff, rm.imm.sym, abs_type, rm.imm.val);
             out.emit32(0);
         } else if (rm.imm.kind == VK_SEC_OFF) {
             out.add_reloc_sec(roff, rm.imm.sec_idx, R_X86_64_32S, rm.imm.val);
@@ -1236,7 +1317,8 @@ static inline bool emit_modrm_rm(MiniAsOut& out, uint8_t reg_field, const AsmOpe
         out.modrm(0, reg_field, 4);
         out.sib(sc_bits, (uint8_t)rm.index, 5);
         uint32_t roff = out.pos();
-        if (sym_disp && rm.imm.kind == VK_SYM_OFF) { out.add_reloc_sym(roff, rm.imm.sym, R_X86_64_32S, rm.imm.val); out.emit32(0); }
+        if (sym_disp && rm.imm.kind == VK_SYM_OFF) { out.add_reloc_sym(roff, rm.imm.sym, abs_type, rm.imm.val); out.emit32(0); }
+        else if (sym_disp && rm.imm.kind == VK_SEC_OFF) { out.add_reloc_sec(roff, rm.imm.sec_idx, R_X86_64_32S, rm.imm.val); out.emit32(0); }
         else if (!sym_disp) out.emit32((uint32_t)(int32_t)disp);
         else return false;
         return true;
@@ -1259,10 +1341,24 @@ static inline bool emit_modrm_rm(MiniAsOut& out, uint8_t reg_field, const AsmOpe
     if (mod == 1) out.emit8((uint8_t)(int8_t)disp);
     else if (mod == 2) {
         uint32_t roff = out.pos();
-        if (sym_disp && rm.imm.kind == VK_SYM_OFF) { out.add_reloc_sym(roff, rm.imm.sym, R_X86_64_32S, rm.imm.val); out.emit32(0); }
+        if (sym_disp && rm.imm.kind == VK_SYM_OFF) { out.add_reloc_sym(roff, rm.imm.sym, abs_type, rm.imm.val); out.emit32(0); }
+        else if (sym_disp && rm.imm.kind == VK_SEC_OFF) { out.add_reloc_sec(roff, rm.imm.sec_idx, R_X86_64_32S, rm.imm.val); out.emit32(0); }
         else if (!sym_disp) out.emit32((uint32_t)(int32_t)disp);
         else return false;
     }
+    return true;
+}
+
+// An immediate of `size` bytes in an instruction for `sz` bytes. Addresses need the linker.
+static inline bool emit_imm(MiniAsOut& out, const AsmVal& v, int size, uint8_t sz) {
+    if (v.kind != VK_ABS) {
+        const uint32_t t = size == 1 ? 14 : size == 2 ? 12 : size == 8 ? (uint32_t)R_X86_64_64 : sz == 8 ? (uint32_t)R_X86_64_32S : (uint32_t)R_X86_64_32;
+        if (v.kind == VK_SEC_OFF) out.add_reloc_sec(out.pos(), v.sec_idx, t, v.val);
+        else if (v.kind == VK_SYM_OFF) out.add_reloc_sym(out.pos(), v.sym, t, v.val);
+        else return false;
+    }
+    const uint64_t n = v.kind == VK_ABS ? (uint64_t)v.val : 0;
+    if (size == 1) out.emit8((uint8_t)n); else if (size == 2) out.emit16((uint16_t)n); else if (size == 4) out.emit32((uint32_t)n); else out.emit64(n);
     return true;
 }
 
@@ -1302,26 +1398,49 @@ struct AsmStmt {
     uint8_t prefixes = 0; // bit0=lock(0xF0), bit1=rep/repz(0xF3), bit2=repne(0xF2)
     std::string_view mn;
     std::string_view ops;
+    uint32_t line = 0;
 };
 
 static inline bool parse_asm_statements(std::string_view raw, std::string& scratch_cleaned, std::vector<AsmStmt>& stmts) {
     stmts.clear();
-    // 1. Only strip /* ... */ comments if present (99.8% of blocks have none -> ZERO copy!)
+    // 1. Comments between /* and */ go, and a character such as 'a' or '\n becomes its number. Most blocks have neither: no copy.
     std::string_view src = raw;
-    if (raw.find("/*") != std::string_view::npos) {
+    if (raw.find("/*") != std::string_view::npos || raw.find('\'') != std::string_view::npos) {
         scratch_cleaned.clear();
-        scratch_cleaned.reserve(raw.size());
+        scratch_cleaned.reserve(raw.size() + 16);
         bool in_q = false;
         for (size_t i = 0; i < raw.size(); ) {
+            if (!in_q && raw[i] == '#') {
+                while (i < raw.size() && raw[i] != '\n') i++;
+                continue;
+            }
             if (!in_q && i + 1 < raw.size() && raw[i] == '/' && raw[i + 1] == '*') {
                 i += 2;
-                while (i + 1 < raw.size() && !(raw[i] == '*' && raw[i + 1] == '/')) i++;
+                while (i + 1 < raw.size() && !(raw[i] == '*' && raw[i + 1] == '/')) { if (raw[i] == '\n') scratch_cleaned.push_back('\n'); i++; }
                 if (i + 1 >= raw.size()) return false;
                 i += 2;
                 scratch_cleaned.push_back(' ');
                 continue;
             }
+            if (!in_q && raw[i] == '\'') {
+                if (++i >= raw.size() || raw[i] == '\n') return false;
+                unsigned char c = (unsigned char)raw[i++];
+                if (c == '\\') {
+                    if (i >= raw.size()) return false;
+                    c = (unsigned char)raw[i++];
+                    switch (c) {
+                        case 'b': c = 8; break;   case 't': c = 9; break;    case 'n': c = 10; break;
+                        case 'f': c = 12; break;  case 'r': c = 13; break;
+                        case '\\': case '"': case '\'': break;
+                        default: return false;
+                    }
+                }
+                if (i < raw.size() && raw[i] == '\'') i++;
+                scratch_cleaned += std::to_string((unsigned)c);
+                continue;
+            }
             if (raw[i] == '"') in_q = !in_q;
+            else if (in_q && raw[i] == '\\' && i + 1 < raw.size()) scratch_cleaned.push_back(raw[i++]);
             scratch_cleaned.push_back(raw[i++]);
         }
         src = scratch_cleaned;
@@ -1331,15 +1450,18 @@ static inline bool parse_asm_statements(std::string_view raw, std::string& scrat
     bool in_extable_macro = false;
     uint8_t pending_pfx = 0;
     size_t pos = 0;
+    uint32_t line_no = 0;
     while (pos < src.size()) {
         size_t nl = src.find('\n', pos);
         std::string_view line = (nl == std::string_view::npos) ? src.substr(pos) : src.substr(pos, nl - pos);
         pos = (nl == std::string_view::npos) ? src.size() : nl + 1;
+        line_no++;
 
         // Strip `#` comments outside quotes
         bool q = false;
         for (size_t i = 0; i < line.size(); i++) {
             if (line[i] == '"') q = !q;
+            else if (q && line[i] == '\\') i++;
             else if (!q && line[i] == '#') { line = line.substr(0, i); break; }
         }
         line = trim_sv(line);
@@ -1366,6 +1488,7 @@ static inline bool parse_asm_statements(std::string_view raw, std::string& scrat
             size_t sc = sp;
             while (sc < line.size()) {
                 if (line[sc] == '"') iq = !iq;
+                else if (iq && line[sc] == '\\' && sc + 1 < line.size()) sc++;
                 else if (!iq && line[sc] == ';') break;
                 sc++;
             }
@@ -1391,6 +1514,7 @@ static inline bool parse_asm_statements(std::string_view raw, std::string& scrat
                     lnum = lnum * 10u + (uint32_t)(c - '0');
                 }
                 AsmStmt ls;
+                ls.line = line_no;
                 if (all_digits) {
                     ls.is_num_label = true;
                     ls.label_num = lnum;
@@ -1424,6 +1548,7 @@ static inline bool parse_asm_statements(std::string_view raw, std::string& scrat
             size_t ws = 0;
             while (ws < part.size() && part[ws] != ' ' && part[ws] != '\t') ws++;
             AsmStmt st;
+            st.line = line_no;
             st.prefixes = pending_pfx;
             pending_pfx = 0;
             st.mn = part.substr(0, ws);
@@ -1470,6 +1595,17 @@ static inline bool split_mn_size(std::string_view mn, std::string_view base, uin
 // ============================================================
 // Emit a single parsed directive or x86-64 instruction
 // ============================================================
+// Padding that is run through in as few instructions as possible
+static inline void emit_long_nops(MiniAsOut& out, uint32_t n) {
+    static const uint8_t N[11][11] = {{0x90}, {0x66,0x90}, {0x0F,0x1F,0x00}, {0x0F,0x1F,0x40,0}, {0x0F,0x1F,0x44,0,0}, {0x66,0x0F,0x1F,0x44,0,0}, {0x0F,0x1F,0x80,0,0,0,0},
+        {0x0F,0x1F,0x84,0,0,0,0,0}, {0x66,0x0F,0x1F,0x84,0,0,0,0,0}, {0x66,0x2E,0x0F,0x1F,0x84,0,0,0,0,0}, {0x66,0x66,0x2E,0x0F,0x1F,0x84,0,0,0,0,0}};
+    while (n) {
+        const uint32_t k = n < 11 ? n : 11;
+        for (uint32_t i = 0; i < k; i++) out.emit8(N[k - 1][i]);
+        n -= k;
+    }
+}
+
 static inline bool emit_directive(
     const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& out, std::vector<uint32_t>& sec_stack,
     bool* out_saw_skip = nullptr)
@@ -1513,21 +1649,26 @@ static inline bool emit_directive(
     }
     if (mn == ".balign" || mn == ".align" || mn == ".p2align") {
         std::vector<std::string_view> parts;
-        if (!split_operands(ops, parts) || parts.empty() || parts.size() > 2) return false;
-        AsmVal av;
+        if (!split_operands(ops, parts) || parts.empty() || parts.size() > 3) return false;
+        AsmVal av, most;
+        most.val = INT32_MAX;
+        if (parts.size() == 3 && (!eval_expr(parts[2], ctx, most) || most.kind != VK_ABS)) return false;
         if (!eval_expr(parts[0], ctx, av) || av.kind != VK_ABS || av.val < 0) return false;
         uint64_t al = (mn == ".p2align") ? (1ULL << (uint64_t)av.val) : (uint64_t)av.val;
         if (al == 0) al = 1;
         if ((al & (al - 1)) != 0) return false; // power-of-2 align
         uint8_t fill = (out.cur_flags() & host_elf::M_SHF_EXECINSTR) ? 0x90 : 0x00;
-        if (parts.size() == 2) {
+        if (parts.size() >= 2 && !parts[1].empty()) {
             AsmVal fv;
             if (!eval_expr(parts[1], ctx, fv) || fv.kind != VK_ABS) return false;
             fill = (uint8_t)(fv.val & 0xFF);
         }
         out.set_align(al);
         uint32_t rem = out.pos() & (uint32_t)(al - 1);
-        if (rem) out.emit_fill((size_t)(al - rem), fill);
+        if (rem && (int64_t)(al - rem) <= most.val) {
+            if (ctx.file && fill == 0x90 && (parts.size() < 2 || parts[1].empty())) emit_long_nops(out, (uint32_t)(al - rem));
+            else out.emit_fill((size_t)(al - rem), fill);
+        }
         return true;
     }
     if (mn == ".org") {
@@ -1560,18 +1701,37 @@ static inline bool emit_directive(
         out.emit_fill((size_t)cnt.val, fill);
         return true;
     }
-    if (mn == ".byte" || mn == ".word" || mn == ".2byte" || mn == ".short" ||
+    if (mn == ".float" || mn == ".single" || mn == ".double") {
+        std::vector<std::string_view> parts;
+        if (!split_operands(ops, parts)) return false;
+        for (std::string_view p : parts) {
+            if (p.size() > 2 && p[0] == '0' && ((p[1] | 32) == 'f' || (p[1] | 32) == 'd')) p.remove_prefix(2);
+            const std::string text(p);
+            char* end = nullptr;
+            if (text.empty() || !strchr("+-.0123456789", text[0]) || text.find_first_of("xX") != std::string::npos) return false;
+            if (mn == ".double") {
+                const double d = strtod(text.c_str(), &end);
+                uint64_t u; memcpy(&u, &d, 8); out.emit64(u);
+            } else {
+                const float f = strtof(text.c_str(), &end);
+                uint32_t u; memcpy(&u, &f, 4); out.emit32(u);
+            }
+            if (*end) return false;
+        }
+        return true;
+    }
+    if (mn == ".byte" || mn == ".word" || mn == ".2byte" || mn == ".short" || mn == ".value" || mn == ".hword" || mn == ".int" ||
         mn == ".long" || mn == ".4byte" || mn == ".quad" || mn == ".8byte")
     {
-        int width = (mn == ".byte") ? 1 : (mn == ".word" || mn == ".2byte" || mn == ".short") ? 2 :
-                    (mn == ".long" || mn == ".4byte") ? 4 : 8;
+        int width = (mn == ".byte") ? 1 : (mn == ".word" || mn == ".2byte" || mn == ".short" || mn == ".value" || mn == ".hword") ? 2 :
+                    (mn == ".long" || mn == ".int" || mn == ".4byte") ? 4 : 8;
         std::vector<std::string_view> parts;
         if (!split_operands(ops, parts) || parts.empty()) return false;
         for (auto sv : parts) {
             ExprCtx ectx = ctx;
             ectx.cur_off = out.pos();
             AsmVal v;
-            if (!eval_expr(sv, ectx, v)) return false;
+            if (!eval_expr(sv, ectx, v) || v.how) return false;
             uint32_t roff = out.pos();
             if (v.kind == VK_ABS) {
                 if (width == 1) out.emit8((uint8_t)(v.val & 0xFF));
@@ -1606,6 +1766,306 @@ static inline bool emit_directive(
         return true;
     }
     return false;
+}
+
+// The rest of what compilers and C libraries write: SSE, x87, and the general instructions with two sizes or three operands.
+// Returns 1: encoded, 0: another instruction, nothing written, -1: known, but not with these operands.
+struct SseOp { const char* name; uint8_t pfx, load, store; uint8_t kind; };
+enum : uint8_t { SSE_XX = 0, SSE_IMM, SSE_SHIFT, SSE_TO_GPR, SSE_FROM_GPR, SSE_MASK, SSE_XX38, SSE_IMM3A };
+static inline const SseOp* find_sse(std::string_view mn) {
+    static const SseOp T[] = {
+        {"movaps",0,0x28,0x29,0}, {"movapd",0x66,0x28,0x29,0}, {"movups",0,0x10,0x11,0}, {"movupd",0x66,0x10,0x11,0},
+        {"movss",0xF3,0x10,0x11,0}, {"movsd",0xF2,0x10,0x11,0}, {"movdqa",0x66,0x6F,0x7F,0}, {"movdqu",0xF3,0x6F,0x7F,0},
+        {"movlps",0,0x12,0x13,0}, {"movlpd",0x66,0x12,0x13,0}, {"movhps",0,0x16,0x17,0}, {"movhpd",0x66,0x16,0x17,0},
+        {"movhlps",0,0x12,0,0}, {"movlhps",0,0x16,0,0}, {"movntps",0,0,0x2B,0}, {"movntpd",0x66,0,0x2B,0}, {"movntdq",0x66,0,0xE7,0},
+        {"addps",0,0x58,0,0}, {"addpd",0x66,0x58,0,0}, {"addss",0xF3,0x58,0,0}, {"addsd",0xF2,0x58,0,0},
+        {"mulps",0,0x59,0,0}, {"mulpd",0x66,0x59,0,0}, {"mulss",0xF3,0x59,0,0}, {"mulsd",0xF2,0x59,0,0},
+        {"subps",0,0x5C,0,0}, {"subpd",0x66,0x5C,0,0}, {"subss",0xF3,0x5C,0,0}, {"subsd",0xF2,0x5C,0,0},
+        {"minps",0,0x5D,0,0}, {"minpd",0x66,0x5D,0,0}, {"minss",0xF3,0x5D,0,0}, {"minsd",0xF2,0x5D,0,0},
+        {"divps",0,0x5E,0,0}, {"divpd",0x66,0x5E,0,0}, {"divss",0xF3,0x5E,0,0}, {"divsd",0xF2,0x5E,0,0},
+        {"maxps",0,0x5F,0,0}, {"maxpd",0x66,0x5F,0,0}, {"maxss",0xF3,0x5F,0,0}, {"maxsd",0xF2,0x5F,0,0},
+        {"sqrtps",0,0x51,0,0}, {"sqrtpd",0x66,0x51,0,0}, {"sqrtss",0xF3,0x51,0,0}, {"sqrtsd",0xF2,0x51,0,0},
+        {"andps",0,0x54,0,0}, {"andpd",0x66,0x54,0,0}, {"andnps",0,0x55,0,0}, {"andnpd",0x66,0x55,0,0},
+        {"orps",0,0x56,0,0}, {"orpd",0x66,0x56,0,0}, {"xorps",0,0x57,0,0}, {"xorpd",0x66,0x57,0,0},
+        {"ucomiss",0,0x2E,0,0}, {"ucomisd",0x66,0x2E,0,0}, {"comiss",0,0x2F,0,0}, {"comisd",0x66,0x2F,0,0},
+        {"cvtss2sd",0xF3,0x5A,0,0}, {"cvtsd2ss",0xF2,0x5A,0,0}, {"cvtps2pd",0,0x5A,0,0}, {"cvtpd2ps",0x66,0x5A,0,0},
+        {"cvtdq2ps",0,0x5B,0,0}, {"cvtps2dq",0x66,0x5B,0,0}, {"cvttps2dq",0xF3,0x5B,0,0}, {"cvtdq2pd",0xF3,0xE6,0,0}, {"cvttpd2dq",0x66,0xE6,0,0},
+        {"unpcklps",0,0x14,0,0}, {"unpckhps",0,0x15,0,0}, {"unpcklpd",0x66,0x14,0,0}, {"unpckhpd",0x66,0x15,0,0},
+        {"pxor",0x66,0xEF,0,0}, {"por",0x66,0xEB,0,0}, {"pand",0x66,0xDB,0,0}, {"pandn",0x66,0xDF,0,0},
+        {"paddb",0x66,0xFC,0,0}, {"paddw",0x66,0xFD,0,0}, {"paddd",0x66,0xFE,0,0}, {"paddq",0x66,0xD4,0,0},
+        {"psubb",0x66,0xF8,0,0}, {"psubw",0x66,0xF9,0,0}, {"psubd",0x66,0xFA,0,0}, {"psubq",0x66,0xFB,0,0},
+        {"pcmpeqb",0x66,0x74,0,0}, {"pcmpeqw",0x66,0x75,0,0}, {"pcmpeqd",0x66,0x76,0,0},
+        {"pcmpgtb",0x66,0x64,0,0}, {"pcmpgtw",0x66,0x65,0,0}, {"pcmpgtd",0x66,0x66,0,0},
+        {"punpcklbw",0x66,0x60,0,0}, {"punpcklwd",0x66,0x61,0,0}, {"punpckldq",0x66,0x62,0,0}, {"punpcklqdq",0x66,0x6C,0,0},
+        {"punpckhbw",0x66,0x68,0,0}, {"punpckhwd",0x66,0x69,0,0}, {"punpckhdq",0x66,0x6A,0,0}, {"punpckhqdq",0x66,0x6D,0,0},
+        {"pminub",0x66,0xDA,0,0}, {"pmaxub",0x66,0xDE,0,0}, {"pmuludq",0x66,0xF4,0,0}, {"pmullw",0x66,0xD5,0,0}, {"pmaddwd",0x66,0xF5,0,0}, {"psadbw",0x66,0xF6,0,0},
+        {"packsswb",0x66,0x63,0,0}, {"packuswb",0x66,0x67,0,0}, {"packssdw",0x66,0x6B,0,0}, {"pminsw",0x66,0xEA,0,0}, {"pmaxsw",0x66,0xEE,0,0}, {"pavgb",0x66,0xE0,0,0}, {"pavgw",0x66,0xE3,0,0},
+        {"paddsb",0x66,0xEC,0,0}, {"paddsw",0x66,0xED,0,0}, {"paddusb",0x66,0xDC,0,0}, {"paddusw",0x66,0xDD,0,0}, {"psubsb",0x66,0xE8,0,0}, {"psubsw",0x66,0xE9,0,0}, {"psubusb",0x66,0xD8,0,0}, {"psubusw",0x66,0xD9,0,0},
+        {"pmulhw",0x66,0xE5,0,0}, {"pmulhuw",0x66,0xE4,0,0}, {"rcpps",0,0x53,0,0}, {"rcpss",0xF3,0x53,0,0}, {"rsqrtps",0,0x52,0,0}, {"rsqrtss",0xF3,0x52,0,0}, {"haddps",0xF2,0x7C,0,0}, {"haddpd",0x66,0x7C,0,0},
+        {"pmulld",0x66,0x40,0,SSE_XX38}, {"pminsd",0x66,0x39,0,SSE_XX38}, {"pmaxsd",0x66,0x3D,0,SSE_XX38}, {"pcmpeqq",0x66,0x29,0,SSE_XX38}, {"pcmpgtq",0x66,0x37,0,SSE_XX38}, {"ptest",0x66,0x17,0,SSE_XX38},
+        {"pshufb",0x66,0x00,0,SSE_XX38}, {"aesenc",0x66,0xDC,0,SSE_XX38}, {"aesenclast",0x66,0xDD,0,SSE_XX38}, {"aesdec",0x66,0xDE,0,SSE_XX38}, {"aesdeclast",0x66,0xDF,0,SSE_XX38},
+        {"pshufd",0x66,0x70,0,SSE_IMM}, {"pshuflw",0xF2,0x70,0,SSE_IMM}, {"pshufhw",0xF3,0x70,0,SSE_IMM}, {"shufps",0,0xC6,0,SSE_IMM}, {"shufpd",0x66,0xC6,0,SSE_IMM},
+        {"cmpss",0xF3,0xC2,0,SSE_IMM}, {"cmpsd",0xF2,0xC2,0,SSE_IMM}, {"cmpps",0,0xC2,0,SSE_IMM}, {"cmppd",0x66,0xC2,0,SSE_IMM},
+        {"roundss",0x66,0x0A,0,SSE_IMM3A}, {"roundsd",0x66,0x0B,0,SSE_IMM3A}, {"roundps",0x66,0x08,0,SSE_IMM3A}, {"roundpd",0x66,0x09,0,SSE_IMM3A}, {"palignr",0x66,0x0F,0,SSE_IMM3A},
+        {"psrlw",0x66,0xD1,0x71,SSE_SHIFT}, {"psrld",0x66,0xD2,0x72,SSE_SHIFT}, {"psrlq",0x66,0xD3,0x73,SSE_SHIFT},
+        {"psraw",0x66,0xE1,0x71,SSE_SHIFT}, {"psrad",0x66,0xE2,0x72,SSE_SHIFT},
+        {"psllw",0x66,0xF1,0x71,SSE_SHIFT}, {"pslld",0x66,0xF2,0x72,SSE_SHIFT}, {"psllq",0x66,0xF3,0x73,SSE_SHIFT},
+        {"psrldq",0x66,0,0x73,SSE_SHIFT}, {"pslldq",0x66,0,0x73,SSE_SHIFT},
+        {"cvttss2si",0xF3,0x2C,0,SSE_TO_GPR}, {"cvttsd2si",0xF2,0x2C,0,SSE_TO_GPR}, {"cvtss2si",0xF3,0x2D,0,SSE_TO_GPR}, {"cvtsd2si",0xF2,0x2D,0,SSE_TO_GPR},
+        {"cvtsi2ss",0xF3,0x2A,0,SSE_FROM_GPR}, {"cvtsi2sd",0xF2,0x2A,0,SSE_FROM_GPR},
+        {"pmovmskb",0x66,0xD7,0,SSE_MASK}, {"movmskps",0,0x50,0,SSE_MASK}, {"movmskpd",0x66,0x50,0,SSE_MASK},
+    };
+    static const std::unordered_map<std::string_view, const SseOp*> M = [] { std::unordered_map<std::string_view, const SseOp*> m; for (const SseOp& o : T) m[o.name] = &o; return m; }();
+    auto it = M.find(mn);
+    if (it != M.end()) return it->second;
+    if (mn.size() > 6 && (mn.back() == 'l' || mn.back() == 'q')) {   // cvtsi2sdq
+        it = M.find(mn.substr(0, mn.size() - 1));
+        if (it != M.end() && (it->second->kind == SSE_TO_GPR || it->second->kind == SSE_FROM_GPR)) return it->second;
+    }
+    return nullptr;
+}
+
+static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& out);
+
+static inline int emit_more(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& out) {
+    const std::string_view mn = st.mn, ops_sv = st.ops;
+    if (ops_sv.empty()) {
+        static const struct { const char* name; uint8_t n, b[4]; } Z[] = {
+            {"syscall",2,{0x0F,0x05}}, {"std",1,{0xFD}}, {"cld",1,{0xFC}}, {"cltq",2,{0x48,0x98}}, {"cwtl",1,{0x98}}, {"cwtd",2,{0x66,0x99}}, {"cbtw",2,{0x66,0x98}},
+            {"endbr64",4,{0xF3,0x0F,0x1E,0xFA}}, {"sahf",1,{0x9E}}, {"lahf",1,{0x9F}}, {"cmpsb",1,{0xA6}}, {"cmpsl",1,{0xA7}}, {"cmpsq",2,{0x48,0xA7}},
+            {"scasb",1,{0xAE}}, {"scasl",1,{0xAF}}, {"scasq",2,{0x48,0xAF}}, {"lodsb",1,{0xAC}}, {"lodsl",1,{0xAD}}, {"lodsq",2,{0x48,0xAD}},
+            {"stc",1,{0xF9}}, {"clc",1,{0xF8}}, {"cmc",1,{0xF5}},
+            {"fld1",2,{0xD9,0xE8}}, {"fldl2t",2,{0xD9,0xE9}}, {"fldl2e",2,{0xD9,0xEA}}, {"fldpi",2,{0xD9,0xEB}}, {"fldlg2",2,{0xD9,0xEC}}, {"fldln2",2,{0xD9,0xED}}, {"fldz",2,{0xD9,0xEE}},
+            {"fchs",2,{0xD9,0xE0}}, {"fabs",2,{0xD9,0xE1}}, {"fxam",2,{0xD9,0xE5}}, {"f2xm1",2,{0xD9,0xF0}}, {"fyl2x",2,{0xD9,0xF1}}, {"fptan",2,{0xD9,0xF2}}, {"fpatan",2,{0xD9,0xF3}},
+            {"fprem1",2,{0xD9,0xF5}}, {"fdecstp",2,{0xD9,0xF6}}, {"fincstp",2,{0xD9,0xF7}}, {"fprem",2,{0xD9,0xF8}}, {"fyl2xp1",2,{0xD9,0xF9}}, {"fsqrt",2,{0xD9,0xFA}},
+            {"frndint",2,{0xD9,0xFC}}, {"fscale",2,{0xD9,0xFD}}, {"fsin",2,{0xD9,0xFE}}, {"fcos",2,{0xD9,0xFF}}, {"fnop",2,{0xD9,0xD0}},
+            {"faddp",2,{0xDE,0xC1}}, {"fmulp",2,{0xDE,0xC9}}, {"fsubp",2,{0xDE,0xE1}}, {"fsubrp",2,{0xDE,0xE9}}, {"fdivp",2,{0xDE,0xF1}}, {"fdivrp",2,{0xDE,0xF9}}, {"fxch",2,{0xD9,0xC9}}, {"fcompp",2,{0xDE,0xD9}}, {"fucompp",2,{0xDA,0xE9}}, {"fucom",2,{0xDD,0xE1}}, {"fucomp",2,{0xDD,0xE9}}, {"fcom",2,{0xD8,0xD1}}, {"fcomp",2,{0xD8,0xD9}}, {"ftst",2,{0xD9,0xE4}}};
+        for (const auto& z : Z) if (mn == z.name) { for (int i = 0; i < z.n; i++) out.emit8(z.b[i]); return 1; }
+        return 0;
+    }
+
+    // Prefixes that are written like an instruction
+    if (mn == "notrack" || mn == "bnd" || mn == "data16" || mn == "rex64") {
+        AsmStmt rest = st;
+        const size_t sp = ops_sv.find_first_of(" \t");
+        rest.prefixes = 0;
+        rest.mn = ops_sv.substr(0, sp);
+        rest.ops = sp == std::string_view::npos ? std::string_view() : trim_sv(ops_sv.substr(sp));
+        out.emit8(mn == "notrack" ? 0x3E : mn == "bnd" ? 0xF2 : mn == "data16" ? 0x66 : 0x48);
+        return emit_insn(rest, ctx, out) ? 1 : -1;
+    }
+
+    std::vector<std::string_view> p;
+    if (!split_operands(ops_sv, p) || p.empty() || p.size() > 3) return 0;
+    AsmOperand op[3];
+    const size_t n = p.size();
+    auto parse = [&] {
+        for (size_t i = 0; i < n; i++) if (!parse_operand(p[i], ctx, false, op[i])) return false;
+        for (size_t i = 0; i < n; i++) if (op[i].seg_override) { out.emit8(op[i].seg_override); break; }
+        return true;
+    };
+    auto gpr = [](const AsmOperand& o) { return o.kind == OP_REG && (o.reg.cls == RC_GPR || o.reg.cls == RC_GPR_HI8); };
+    auto xmm = [](const AsmOperand& o) { return o.kind == OP_REG && o.reg.cls == RC_XMM; };
+    auto mem = [](const AsmOperand& o) { return o.kind == OP_MEM && !o.is_indirect; };
+    // [prefix] [rex] 0F op modrm
+    auto two = [&](uint8_t pfx, uint8_t esc, uint8_t code, bool w, uint8_t reg, const AsmOperand& rm, int imm) {
+        if (pfx) out.emit8(pfx);
+        emit_rex_for_rm(out, w ? 8 : 4, reg, rm);
+        out.emit8(0x0F);
+        if (esc) out.emit8(esc);
+        out.emit8(code);
+        return emit_modrm_rm(out, reg, rm, imm) ? 1 : -1;
+    };
+
+    if (ops_sv.find("%xmm") != std::string_view::npos || mn.substr(0, 3) == "cvt") {
+        if ((mn == "movq" || mn == "movd") && n == 2) {
+            if (!parse()) return -1;
+            const bool to = xmm(op[1]);
+            const AsmOperand &x = to ? op[1] : op[0], &o = to ? op[0] : op[1];
+            if (!xmm(x)) return -1;
+            if (gpr(o)) return o.reg.size < 4 || (mn == "movq" && o.reg.size != 8) ? -1 : two(0x66, 0, to ? 0x6E : 0x7E, o.reg.size == 8, x.reg.num, o, 0);
+            if (mn == "movd") return mem(o) ? two(0x66, 0, to ? 0x6E : 0x7E, false, x.reg.num, o, 0) : -1;
+            if (!mem(o) && !xmm(o)) return -1;
+            return to ? two(0xF3, 0, 0x7E, false, x.reg.num, o, 0) : two(0x66, 0, 0xD6, false, x.reg.num, o, 0);
+        }
+        const SseOp* s = find_sse(mn);
+        if (!s || !parse()) return s ? -1 : 0;
+        const AsmOperand &a = op[0], &b = op[1];
+        switch (s->kind) {
+        case SSE_XX: case SSE_XX38:
+            if (n != 2 || (xmm(a) && xmm(b) && mn[0] == 'm' && mn.size() == 6 && (mn[3] == 'l' || mn[3] == 'h') && mn[4] == 'p') || (mem(a) && mn.size() == 7 && mn[0] == 'm' && mn.substr(5) == "ps")) return -1;
+            if (s->load || s->kind == SSE_XX38) if (xmm(b) && (xmm(a) || mem(a))) return two(s->pfx, s->kind == SSE_XX38 ? 0x38 : 0, s->load, false, b.reg.num, a, 0);
+            return s->store && xmm(a) && mem(b) ? two(s->pfx, 0, s->store, false, a.reg.num, b, 0) : -1;
+        case SSE_IMM: case SSE_IMM3A:
+            if (n != 3 || a.kind != OP_IMM || a.imm.kind != VK_ABS || !xmm(op[2]) || !(xmm(b) || mem(b))) return -1;
+            if (two(s->pfx, s->kind == SSE_IMM3A ? 0x3A : 0, s->load, false, op[2].reg.num, b, 1) < 0) return -1;
+            out.emit8((uint8_t)a.imm.val);
+            return 1;
+        case SSE_SHIFT:
+            if (n != 2 || !xmm(b)) return -1;
+            if (a.kind != OP_IMM) return s->load && (xmm(a) || mem(a)) ? two(0x66, 0, s->load, false, b.reg.num, a, 0) : -1;
+            if (a.imm.kind != VK_ABS) return -1;
+            if (two(0x66, 0, s->store, false, (uint8_t)(mn == "psrldq" ? 3 : mn == "pslldq" ? 7 : mn[2] == 'l' ? 2 + 4 : mn[3] == 'a' ? 4 : 2), b, 1) < 0) return -1;
+            out.emit8((uint8_t)a.imm.val);
+            return 1;
+        case SSE_TO_GPR: {
+            if (n != 2 || !gpr(b) || b.reg.size < 4 || !(xmm(a) || mem(a)) || (mn != s->name && (b.reg.size == 8) != (mn.back() == 'q'))) return -1;
+            return two(s->pfx, 0, s->load, b.reg.size == 8, b.reg.num, a, 0);
+        }
+        case SSE_FROM_GPR: {
+            if (n != 2 || !xmm(b) || !(gpr(a) || mem(a))) return -1;
+            const bool sfx = mn.size() == 9;
+            if (gpr(a) && (a.reg.size < 4 || (sfx && (a.reg.size == 8) != (mn.back() == 'q')))) return -1;
+            return two(s->pfx, 0, s->load, gpr(a) ? a.reg.size == 8 : sfx && mn.back() == 'q', b.reg.num, a, 0);
+        }
+        case SSE_MASK:
+            return n == 2 && xmm(a) && gpr(b) && b.reg.size >= 4 ? two(s->pfx, 0, s->load, false, b.reg.num, a, 0) : -1;
+        }
+        return -1;
+    }
+
+    // Widening moves: movzbl, movslq, and movzx/movsx or movzb, whose sizes come from the registers
+    if (n == 2 && mn.size() >= 5 && mn.substr(0, 3) == "mov" && (mn[3] == 'z' || mn[3] == 's') && mn != "movsd" && mn != "movss") {
+        auto size_of = [](char c) { return c == 'b' ? 1 : c == 'w' ? 2 : c == 'l' ? 4 : c == 'q' ? 8 : 0; };
+        int from = 0, to = 0;
+        if (mn[4] != 'x') { from = size_of(mn[4]); if (!from) return 0; }
+        if (mn.size() == 6) { to = size_of(mn[5]); if (!to) return 0; }
+        if (mn.size() > 6 || !parse() || !gpr(op[1]) || !(gpr(op[0]) || mem(op[0]))) return -1;
+        if (!from) from = gpr(op[0]) ? op[0].reg.size : 0;
+        if (!to) to = op[1].reg.size;
+        if (!from || from >= to || to != op[1].reg.size || (gpr(op[0]) && op[0].reg.size != from)) return -1;
+        if (op[0].kind == OP_REG && op[0].reg.cls == RC_GPR_HI8 && (to == 8 || op[1].reg.num >= 8)) return -1;
+        if (to == 2) out.emit8(0x66);
+        if (from == 4) {
+            if (mn[3] == 'z') return -1;
+            emit_rex_for_rm(out, 8, op[1].reg.num, op[0]); out.emit8(0x63);
+        } else {
+            emit_rex_for_rm(out, (uint8_t)to, op[1].reg.num, op[0], from == 1);
+            out.emit8(0x0F);
+            out.emit8((uint8_t)((mn[3] == 'z' ? 0xB6 : 0xBE) + (from == 2)));
+        }
+        return emit_modrm_rm(out, op[1].reg.num, op[0]) ? 1 : -1;
+    }
+    if (n == 2 && mn.size() > 4 && mn.substr(0, 4) == "cmov") {
+        int cc = parse_cc_suffix(mn.substr(4));
+        if (cc < 0) cc = parse_cc_suffix(mn.substr(4, mn.size() - 5));
+        if (cc < 0) return 0;
+        if (!parse() || !gpr(op[1]) || op[1].reg.size < 2 || !(gpr(op[0]) || mem(op[0])) || (gpr(op[0]) && op[0].reg.size != op[1].reg.size)) return -1;
+        return two(op[1].reg.size == 2 ? 0x66 : 0, 0, (uint8_t)(0x40 + cc), op[1].reg.size == 8, op[1].reg.num, op[0], 0);
+    }
+    if (n == 1 && mn.size() > 3 && mn.substr(0, 3) == "set") {
+        const int cc = parse_cc_suffix(mn.substr(3));
+        if (cc < 0) return 0;
+        if (!parse() || !((gpr(op[0]) && op[0].reg.size == 1) || mem(op[0]))) return -1;
+        emit_rex_for_rm(out, 1, 0, op[0], true);
+        out.emit8(0x0F); out.emit8((uint8_t)(0x90 + cc));
+        return emit_modrm_rm(out, 0, op[0]) ? 1 : -1;
+    }
+    uint8_t sz = 0;
+    if (n >= 2 && split_mn_size(mn, "imul", sz)) {
+        if (!parse() || !gpr(op[n - 1])) return -1;
+        const AsmOperand& d = op[n - 1];
+        if ((sz && sz != d.reg.size) || d.reg.size < 2) return -1;
+        sz = d.reg.size;
+        if (op[0].kind != OP_IMM) return n == 2 && (gpr(op[0]) || mem(op[0])) && !(gpr(op[0]) && op[0].reg.size != sz) ? two(sz == 2 ? 0x66 : 0, 0, 0xAF, sz == 8, d.reg.num, op[0], 0) : -1;
+        const AsmOperand& r = op[n - 2].kind == OP_IMM ? d : op[1];
+        const int64_t v = op[0].imm.val;
+        if (!(gpr(r) || mem(r)) || (gpr(r) && r.reg.size != sz) || (sz == 8 && v != (int32_t)v)) return -1;
+        const int64_t v2 = sz == 2 ? (int16_t)v : sz == 4 ? (int32_t)v : v;
+        const bool b = op[0].imm.kind == VK_ABS && v2 >= -128 && v2 <= 127;
+        if (sz == 2) out.emit8(0x66);
+        emit_rex_for_rm(out, sz, d.reg.num, r);
+        out.emit8(b ? 0x6B : 0x69);
+        if (!emit_modrm_rm(out, d.reg.num, r, b ? 1 : sz == 2 ? 2 : 4)) return -1;
+        return emit_imm(out, op[0].imm, b ? 1 : sz == 2 ? 2 : 4, sz) ? 1 : -1;
+    }
+    // Rotations, and shifts by one that do not say so
+    int ext = -1;
+    static const struct { const char* name; int ext; } SH[] = {{"rol", 0}, {"ror", 1}, {"rcl", 2}, {"rcr", 3}, {"shl", 4}, {"sal", 4}, {"shr", 5}, {"sar", 7}};
+    for (const auto& s : SH) if (ext < 0 && split_mn_size(mn, s.name, sz)) ext = s.ext;
+    if (ext >= 0 && (n == 1 || (ext < 4 && n == 2))) {
+        if (!parse()) return -1;
+        const AsmOperand& d = op[n - 1];
+        if (!gpr(d) && !mem(d)) return -1;
+        if (!sz && gpr(d)) sz = d.reg.size;
+        if (!sz) return -1;
+        const bool one = n == 1 || (op[0].kind == OP_IMM && op[0].imm.kind == VK_ABS && op[0].imm.val == 1), cl = n == 2 && gpr(op[0]) && op[0].reg.size == 1 && op[0].reg.num == 1;
+        if (!one && !cl && !(op[0].kind == OP_IMM && op[0].imm.kind == VK_ABS)) return -1;
+        if (sz == 2) out.emit8(0x66);
+        emit_rex_for_rm(out, sz, 0, d, sz == 1);
+        out.emit8((uint8_t)((one ? 0xD0 : cl ? 0xD2 : 0xC0) + (sz != 1)));
+        if (!emit_modrm_rm(out, (uint8_t)ext, d, one || cl ? 0 : 1)) return -1;
+        if (!one && !cl) out.emit8((uint8_t)op[0].imm.val);
+        return 1;
+    }
+    if (n == 3 && (split_mn_size(mn, "shld", sz) || split_mn_size(mn, "shrd", sz))) {
+        const uint8_t base = mn[2] == 'l' ? 0xA4 : 0xAC;
+        if (!parse() || !gpr(op[1]) || op[1].reg.size < 2 || !(gpr(op[2]) || mem(op[2]))) return -1;
+        const bool cl = gpr(op[0]) && op[0].reg.size == 1 && op[0].reg.num == 1;
+        if (!cl && !(op[0].kind == OP_IMM && op[0].imm.kind == VK_ABS)) return -1;
+        sz = op[1].reg.size;
+        if (two(sz == 2 ? 0x66 : 0, 0, (uint8_t)(base + cl), sz == 8, op[1].reg.num, op[2], cl ? 0 : 1) < 0) return -1;
+        if (!cl) out.emit8((uint8_t)op[0].imm.val);
+        return 1;
+    }
+    if (n == 1 && split_mn_size(mn, "bswap", sz)) {
+        if (!parse() || !gpr(op[0]) || op[0].reg.size < 4) return -1;
+        out.rex(op[0].reg.size == 8, 0, 0, op[0].reg.num);
+        out.emit8(0x0F); out.emit8((uint8_t)(0xC8 + (op[0].reg.num & 7)));
+        return 1;
+    }
+    if (n == 1 && mn == "int") {
+        if (!parse() || op[0].kind != OP_IMM || op[0].imm.kind != VK_ABS) return -1;
+        out.emit8(0xCD); out.emit8((uint8_t)op[0].imm.val);
+        return 1;
+    }
+    if (n == 1 && mn == "stmxcsr") { if (!parse() || !mem(op[0])) return -1; return two(0, 0, 0xAE, false, 3, op[0], 0); }
+    // x87 with one operand
+    if (mn[0] == 'f' && n == 1) {
+        static const struct { const char* name; uint8_t code, ext; } M[] = {{"fldcw",0xD9,5}, {"fnstenv",0xD9,6}, {"fldenv",0xD9,4}, {"fldt",0xDB,5}, {"fstpt",0xDB,7}, {"fildll",0xDF,5}, {"fildq",0xDF,5},
+            {"fistpll",0xDF,7}, {"fistpq",0xDF,7}, {"fsts",0xD9,2}, {"fstl",0xDD,2}, {"filds",0xDF,0}, {"fistps",0xDF,3}, {"faddl",0xDC,0}, {"fadds",0xD8,0}, {"fmuls",0xD8,1}, {"fsubl",0xDC,4}, {"fsubs",0xD8,4}, {"fdivs",0xD8,6},
+            {"fsubrl",0xDC,5}, {"fsubrs",0xD8,5}, {"fdivrl",0xDC,7}, {"fdivrs",0xD8,7}, {"fistl",0xDB,2}, {"fists",0xDF,2}, {"fisttpll",0xDD,1}, {"fisttpq",0xDD,1}, {"fisttpl",0xDB,1}, {"fisttps",0xDF,1},
+            {"fiaddl",0xDA,0}, {"fimull",0xDA,1}, {"fisubl",0xDA,4}, {"fisubrl",0xDA,5}, {"fidivl",0xDA,6}, {"fidivrl",0xDA,7}, {"fiadds",0xDE,0}, {"fimuls",0xDE,1}, {"fisubs",0xDE,4}, {"fisubrs",0xDE,5}, {"fidivs",0xDE,6}, {"fidivrs",0xDE,7}};
+        static const struct { const char* name; uint8_t a, b; } R[] = {{"fld",0xD9,0xC0}, {"fxch",0xD9,0xC8}, {"fst",0xDD,0xD0}, {"fstp",0xDD,0xD8}, {"ffree",0xDD,0xC0}, {"fucomi",0xDB,0xE8}, {"fucomip",0xDF,0xE8}, {"fcomi",0xDB,0xF0}, {"fcomip",0xDF,0xF0}};
+        for (const auto& m : M) if (mn == m.name) {
+            if (!parse() || !mem(op[0])) return -1;
+            emit_rex_for_rm(out, 4, 0, op[0]); out.emit8(m.code);
+            return emit_modrm_rm(out, m.ext, op[0]) ? 1 : -1;
+        }
+        for (const auto& r : R) if (mn == r.name) {
+            if (!parse() || op[0].kind != OP_REG || op[0].reg.cls != RC_ST) return -1;
+            out.emit8(r.a); out.emit8((uint8_t)(r.b + op[0].reg.num));
+            return 1;
+        }
+        if ((mn == "fnstsw" || mn == "fstsw") && trim_sv(p[0]) == "%ax") { if (mn == "fstsw") out.emit8(0x9B); out.emit8(0xDF); out.emit8(0xE0); return 1; }
+        if (mn == "fstcw" || mn == "fstsw") {
+            if (!parse() || !mem(op[0])) return -1;
+            out.emit8(0x9B);
+            emit_rex_for_rm(out, 4, 0, op[0]); out.emit8(mn == "fstcw" ? 0xD9 : 0xDD);
+            return emit_modrm_rm(out, 7, op[0]) ? 1 : -1;
+        }
+    }
+    if (mn[0] == 'f' && n <= 2) {
+        static const struct { const char* name; uint8_t base; } A[] = {{"fadd",0xC0}, {"fmul",0xC8}, {"fcom",0xD0}, {"fcomp",0xD8}, {"fsub",0xE0}, {"fsubr",0xE8}, {"fdiv",0xF0}, {"fdivr",0xF8}};
+        static const struct { const char* name; uint8_t a, b; } C[] = {{"fucomi",0xDB,0xE8}, {"fucomip",0xDF,0xE8}, {"fcomi",0xDB,0xF0}, {"fcomip",0xDF,0xF0}, {"fcmovb",0xDA,0xC0}, {"fcmove",0xDA,0xC8}, {"fcmovbe",0xDA,0xD0},
+            {"fcmovu",0xDA,0xD8}, {"fcmovnb",0xDB,0xC0}, {"fcmovne",0xDB,0xC8}, {"fcmovnbe",0xDB,0xD0}, {"fcmovnu",0xDB,0xD8}};
+        for (size_t i = 0; i < n; i++) if (trim_sv(p[i]).substr(0, 3) != "%st") return 0;
+        if (!parse()) return -1;
+        const uint8_t from = op[0].reg.num, to = n == 2 ? op[1].reg.num : 0;
+        for (const auto& c : C) if (n == 2 && mn == c.name) { if (to) return -1; out.emit8(c.a); out.emit8((uint8_t)(c.b + from)); return 1; }
+        for (const auto& a : A) {
+            if (mn == a.name) {
+                if ((from && to) || (n == 2 && (a.base == 0xD0 || a.base == 0xD8))) return -1;
+                out.emit8(to ? 0xDC : 0xD8); out.emit8((uint8_t)(a.base + (to ? to : from)));   // DC E0 is the fsub of AT&T syntax, though not Intel's
+                return 1;
+            }
+            if (n == 1 && mn.size() == strlen(a.name) + 1 && mn.back() == 'p' && mn.substr(0, mn.size() - 1) == a.name && a.base != 0xD0 && a.base != 0xD8) {
+                out.emit8(0xDE); out.emit8((uint8_t)(a.base + from));
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& out) {
@@ -1647,6 +2107,7 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
     if (st.prefixes & 1) out.emit8(0xF0);
     if (st.prefixes & 2) out.emit8(0xF3);
     if (st.prefixes & 4) out.emit8(0xF2);
+    if (const int r = emit_more(st, ctx, out)) return r > 0;
 
     // --------------------------------------------------------
     // 1. Zero-operand instructions
@@ -1742,8 +2203,28 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
             }
             return false;
         }
-        if (op[0].kind != OP_BRANCH) return false;
+        if (op[0].kind != OP_BRANCH || op[0].imm.how > HOW_PLT) return false;
         uint32_t rtype = R_X86_64_PC32;
+        if (ctx.file) {
+            AsmVal& t = op[0].imm;
+            // A jump, unlike a call, goes straight to a global name of this file, as GNU as has it.
+            if (mn[0] == 'j' && t.kind == VK_SYM_OFF && !t.how && t.sec_idx == out.cur_sec && ctx.file->strong.count(std::string(t.sym))) { t.kind = VK_SEC_OFF; t.val += t.def_off; }
+            if (mn[0] == 'j' && !(*ctx.file->is_long)[ctx.cur_stmt] && (t.unresolved || (t.kind == VK_SEC_OFF && t.sec_idx == out.cur_sec))) {
+                // The target is where the pass before saw it, so it is measured from where that pass saw the jump.
+                const uint32_t was = (*ctx.file->jump_at)[ctx.cur_stmt];
+                (*ctx.file->jump_at)[ctx.cur_stmt] = out.pos();
+                const int64_t rel = t.unresolved ? 0 : t.val - (int64_t)(out.pos() + 2), old = t.unresolved || !ctx.has_labels ? 0 : t.val - (int64_t)(was + 2);
+                if (old >= -128 && old <= 127) {
+                    if (rel != (int8_t)rel) ctx.file->grown = true;   // things still move
+                    out.emit8(mn == "jmp" || mn == "jmpq" ? 0xEB : (uint8_t)(0x70 + parse_cc_suffix(mn.substr(1))));
+                    out.emit8((uint8_t)(int8_t)rel);
+                    return true;
+                }
+                (*ctx.file->is_long)[ctx.cur_stmt] = 1;
+                ctx.file->grown = true;
+            }
+            rtype = R_X86_64_PLT32;
+        }
         if (mn == "call" || mn == "callq") {
             out.emit8(0xE8);
             rtype = R_X86_64_PLT32;
@@ -1790,8 +2271,9 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
     if (op_svs.size() == 1) {
         const AsmOperand& a = op[0];
         // push / pop
-        if (mn == "push" || mn == "pushq") {
-            if (a.kind == OP_REG && a.reg.cls == RC_GPR && a.reg.size == 8) {
+        if (mn == "push" || mn == "pushq" || (mn == "pushw" && a.kind == OP_REG && a.reg.size == 2)) {
+            if (a.kind == OP_REG && a.reg.cls == RC_GPR && (a.reg.size == 8 || (a.reg.size == 2 && mn.back() != 'q'))) {
+                if (a.reg.size == 2) out.emit8(0x66);
                 if (a.reg.num >= 8) out.emit8(0x41);
                 out.emit8((uint8_t)(0x50 + (a.reg.num & 7)));
                 return true;
@@ -1803,6 +2285,7 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
                 if (a.imm.kind == VK_ABS && !a.imm.unresolved && a.imm.val >= -128 && a.imm.val <= 127) {
                     out.emit8(0x6A); out.emit8((uint8_t)(int8_t)a.imm.val); return true;
                 }
+                if (a.imm.kind == VK_ABS && a.imm.val != (int32_t)a.imm.val) return false;
                 out.emit8(0x68);
                 uint32_t roff = out.pos();
                 if (a.imm.unresolved) { out.emit32(0); return true; }
@@ -1813,8 +2296,9 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
             }
             return false;
         }
-        if (mn == "pop" || mn == "popq") {
-            if (a.kind == OP_REG && a.reg.cls == RC_GPR && a.reg.size == 8) {
+        if (mn == "pop" || mn == "popq" || (mn == "popw" && a.kind == OP_REG && a.reg.size == 2)) {
+            if (a.kind == OP_REG && a.reg.cls == RC_GPR && (a.reg.size == 8 || (a.reg.size == 2 && mn.back() != 'q'))) {
+                if (a.reg.size == 2) out.emit8(0x66);
                 if (a.reg.num >= 8) out.emit8(0x41);
                 out.emit8((uint8_t)(0x58 + (a.reg.num & 7)));
                 return true;
@@ -1953,6 +2437,18 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
 
         // MOV family (including CR, DR, SEG, movabs, normal GPR/MEM/IMM)
         uint8_t sz = 0;
+        if (split_mn_size(mn, "movabs", sz)) {
+            const bool load = src.kind == OP_MEM;
+            const AsmOperand &r = load ? dst : src, &m = load ? src : dst;
+            if (src.kind != OP_IMM) {
+                if (r.kind != OP_REG || r.reg.cls != RC_GPR || r.reg.num != 0 || m.kind != OP_MEM || !m.is_abs_mem || m.imm.how || (sz && sz != r.reg.size)) return false;
+                if (r.reg.size == 2) out.emit8(0x66);
+                if (r.reg.size == 8) out.emit8(0x48);
+                out.emit8((uint8_t)((load ? 0xA0 : 0xA2) + (r.reg.size != 1)));
+                return emit_imm(out, m.imm, 8, 8);
+            }
+            if (dst.kind != OP_REG || dst.reg.size != 8 || (sz && sz != 8)) return false;
+        }
         if (mn == "movabs" || mn == "movabsq" || split_mn_size(mn, "mov", sz)) {
             if (mn == "movabs" || mn == "movabsq") sz = 8;
             // Control / Debug registers
@@ -2007,39 +2503,23 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
                     (mn == "movabs" || mn == "movabsq" ||
                      (src.imm.kind == VK_ABS && (src.imm.val > 2147483647LL || src.imm.val < -2147483648LL))))
                 {
-                    if (src.imm.kind != VK_ABS) return false;
                     out.rex(true, 0, 0, dst.reg.num);
                     out.emit8((uint8_t)(0xB8 + (dst.reg.num & 7)));
-                    out.emit64((uint64_t)src.imm.val);
-                    return true;
+                    return emit_imm(out, src.imm, 8, 8);
                 }
-                if (dst.kind == OP_REG && src.imm.kind == VK_ABS && sz <= 4) {
+                if (sz == 8 && src.imm.kind == VK_ABS && src.imm.val != (int32_t)src.imm.val) return false;
+                if (dst.kind == OP_REG && sz <= 4) {
                     if (sz == 2) out.emit8(0x66);
                     out.rex(false, 0, 0, dst.reg.num, sz == 1 && dst.reg.cls == RC_GPR && dst.reg.num >= 4);
                     out.emit8((uint8_t)((sz == 1 ? 0xB0 : 0xB8) + (dst.reg.num & 7)));
-                    if (sz == 1) out.emit8((uint8_t)src.imm.val);
-                    else if (sz == 2) out.emit16((uint16_t)src.imm.val);
-                    else out.emit32((uint32_t)src.imm.val);
-                    return true;
+                    return emit_imm(out, src.imm, sz, sz);
                 }
                 int imm_sz = (sz == 8) ? 4 : sz;
                 if (sz == 2) out.emit8(0x66);
                 emit_rex_for_rm(out, sz, 0, dst, sz == 1);
                 out.emit8(sz == 1 ? 0xC6 : 0xC7);
                 if (!emit_modrm_rm(out, 0, dst, imm_sz)) return false;
-                uint32_t roff = out.pos();
-                if (src.imm.kind == VK_ABS) {
-                    if (imm_sz == 1) out.emit8((uint8_t)src.imm.val);
-                    else if (imm_sz == 2) out.emit16((uint16_t)src.imm.val);
-                    else out.emit32((uint32_t)src.imm.val);
-                    return true;
-                }
-                if (imm_sz == 4 && src.imm.kind == VK_SYM_OFF) {
-                    out.add_reloc_sym(roff, src.imm.sym, sz == 8 ? R_X86_64_32S : R_X86_64_32, src.imm.val);
-                    out.emit32(0);
-                    return true;
-                }
-                return false;
+                return emit_imm(out, src.imm, imm_sz, sz);
             }
             return false;
         }
@@ -2054,9 +2534,10 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
         }
 
         // LEA mem, reg
-        if ((mn == "lea" || mn == "leaq" || mn == "leal") && src.kind == OP_MEM && dst.kind == OP_REG) {
-            uint8_t lsz = (mn == "leal") ? 4 : (mn == "leaq") ? 8 : dst.reg.size;
-            if (lsz != 4 && lsz != 8) return false;
+        if ((mn == "lea" || mn == "leaq" || mn == "leal" || mn == "leaw") && src.kind == OP_MEM && dst.kind == OP_REG) {
+            uint8_t lsz = (mn == "leal") ? 4 : (mn == "leaq") ? 8 : (mn == "leaw") ? 2 : dst.reg.size;
+            if (lsz < 2) return false;
+            if (lsz == 2) out.emit8(0x66);
             emit_rex_for_rm(out, lsz, dst.reg.num, src);
             out.emit8(0x8D);
             return emit_modrm_rm(out, dst.reg.num, src);
@@ -2091,8 +2572,18 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
                 return emit_modrm_rm(out, dst.reg.num, src);
             }
             if (src.kind == OP_IMM && (dst.kind == OP_REG || dst.kind == OP_MEM)) {
-                if (src.imm.kind != VK_ABS) return false;
+                if (src.imm.kind != VK_ABS) {
+                    if (sz == 2) out.emit8(0x66);
+                    emit_rex_for_rm(out, sz, 0, dst, sz == 1);
+                    const int isz = sz == 8 ? 4 : sz;
+                    if (dst.kind == OP_REG && dst.reg.num == 0 && dst.reg.cls == RC_GPR) out.emit8((uint8_t)((alu_grp << 3) | (sz == 1 ? 0x04 : 0x05)));
+                    else { out.emit8(sz == 1 ? 0x80 : 0x81); if (!emit_modrm_rm(out, (uint8_t)alu_grp, dst, isz)) return false; }
+                    return emit_imm(out, src.imm, isz, sz);
+                }
                 int64_t v = src.imm.val;
+                if (sz == 8 && v != (int32_t)v) return false;   // there is no 64-bit form
+                if (sz == 4) v = (int32_t)v;
+                else if (sz == 2) v = (int16_t)v;
                 if (sz == 1) {
                     emit_rex_for_rm(out, 1, 0, dst, true);
                     if (dst.kind == OP_REG && dst.reg.num == 0 && dst.reg.cls == RC_GPR) {
@@ -2134,6 +2625,12 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
                 else if (dst.kind == OP_REG) sz = dst.reg.size;
             }
             if (sz == 0) return false;
+            if (src.kind == OP_MEM && dst.kind == OP_REG) {
+                if (sz == 2) out.emit8(0x66);
+                emit_rex_for_rm(out, sz, dst.reg.num, src, sz == 1, dst.reg.cls == RC_GPR);
+                out.emit8(sz == 1 ? 0x84 : 0x85);
+                return emit_modrm_rm(out, dst.reg.num, src);
+            }
             if (src.kind == OP_REG && (dst.kind == OP_REG || dst.kind == OP_MEM)) {
                 if (sz == 2) out.emit8(0x66);
                 emit_rex_for_rm(out, sz, src.reg.num, dst, sz == 1, src.reg.cls == RC_GPR);
@@ -2141,7 +2638,7 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
                 return emit_modrm_rm(out, src.reg.num, dst);
             }
             if (src.kind == OP_IMM && (dst.kind == OP_REG || dst.kind == OP_MEM)) {
-                if (src.imm.kind != VK_ABS) return false;
+                if (src.imm.kind == VK_ABS && sz == 8 && src.imm.val != (int32_t)src.imm.val) return false;
                 int imm_sz = (sz == 8) ? 4 : sz;
                 if (sz == 2) out.emit8(0x66);
                 emit_rex_for_rm(out, sz, 0, dst, sz == 1);
@@ -2151,10 +2648,7 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
                     out.emit8(sz == 1 ? 0xF6 : 0xF7);
                     if (!emit_modrm_rm(out, 0, dst, imm_sz)) return false;
                 }
-                if (imm_sz == 1) out.emit8((uint8_t)src.imm.val);
-                else if (imm_sz == 2) out.emit16((uint16_t)src.imm.val);
-                else out.emit32((uint32_t)src.imm.val);
-                return true;
+                return emit_imm(out, src.imm, imm_sz, sz);
             }
             return false;
         }
@@ -2246,7 +2740,7 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
         else if (split_mn_size(mn, "btr", sz)) bt_kind = 2;
         else if (split_mn_size(mn, "btc", sz)) bt_kind = 3;
         if (bt_kind >= 0 && (dst.kind == OP_REG || dst.kind == OP_MEM)) {
-            if (sz == 0 && dst.kind == OP_REG) sz = dst.reg.size;
+            if (sz == 0 && (dst.kind == OP_REG || src.kind == OP_REG)) sz = dst.kind == OP_REG ? dst.reg.size : src.reg.size;
             if (sz < 2) return false;
             if (src.kind == OP_REG) {
                 static const uint8_t BT_OP[4] = {0xA3, 0xAB, 0xB3, 0xBB};
@@ -2255,7 +2749,7 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
                 out.emit8(0x0F); out.emit8(BT_OP[bt_kind]);
                 return emit_modrm_rm(out, src.reg.num, dst);
             }
-            if (src.kind == OP_IMM && src.imm.kind == VK_ABS) {
+            if (src.kind == OP_IMM && src.imm.kind == VK_ABS && src.imm.val >= 0 && src.imm.val <= 255) {
                 if (sz == 2) out.emit8(0x66);
                 emit_rex_for_rm(out, sz, 0, dst);
                 out.emit8(0x0F); out.emit8(0xBA);

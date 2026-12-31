@@ -32,12 +32,26 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
   of gcc and clang.
 * gpucc compiles, assembles and links itself, and the gpucc that comes out does it again with the same bytes:
   `make -f portable/Makefile bootstrap`.
+* **A C library made by gpucc alone:** `scripts/musl.sh` compiles, assembles and archives musl 1.2.5, without its complex
+  functions.
+* **An assembler for files:** gpucc takes `.s` files, and assembles `asm("...")` outside functions itself. `asm` operands can be in SSE registers.
+* `--emit-archive` writes archives that `ar` and all linkers can read. Before, GNU `ar` called some of them malformed.
+* `L"..."`, `u"..."`, `U"..."`, `u8"..."` and the characters of these kinds, with `\u` and `\U`, also in C++ and `#if`. Before,
+  many of them were wrong.
+* `#include MACRO` finds every file, however its name is made.
+* Complex numbers are refused with a message. Before, `double _Complex` was silently a `double`.
+* C++: `==` for `std::map`, `std::set` and the unordered ones.
 * C++: `<atomic>`, `<mutex>`, `<condition_variable>`, `<thread>` and `<chrono>`.
 * The CUDA build runs on cards from 2013 on (`make GPU_ARCH=sm_35`, tested on a GeForce GT 735M), and compiles structures
   with up to 1,024 members. It still has to be built with `nvcc`.
 
 **Wrong code of 0.2.0 fixed**
 
+* Many files at once with the same headers: variables with registers (`register long r asm("r10")`), section names and aliases
+  from a shared header could be those of other text, and the compiler could crash.
+* `'\377'` was 255 instead of -1, and `0.0 / 0.0` was a negative NaN.
+* A label in code that is not reached could be lost.
+* Thread-local variables of other files, in a file with `asm("...")` outside functions, could not be linked.
 * Static initial values with `c ? a : b`: a chosen address or string became a null pointer, without a message.
 * Static initial values such as `&((struct s *)&x)->y` became a wrong address, and `int a = b;` outside functions, with a
   variable `b`, was accepted. The first now works, the second is an error.

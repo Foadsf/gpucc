@@ -905,7 +905,7 @@
                     Expr* q = e;
                     uint64_t n = 1;
                     if (q->name) n += q->name->len;
-                    else for (uint32_t k = 0; k < q->n; k++) { uint32_t i = toks[q->tok + k].off; const uint32_t end = i + toks[q->tok + k].len - 1; bool narrow = true; if (src[i] == 'L' || src[i] == 'U') { narrow = false; i++; } else if (src[i] == 'u') { i++; if (src[i] == '8') i++; else narrow = false; } n += string_part(i, end, narrow, nullptr); }
+                    else n += string_units(q->tok, q->n, (uint32_t)size_of(t->base), nullptr, 0);
                     if (n > (uint64_t)t->n) n = (uint64_t)t->n;
                     wu(n * size_of(t->base)); w("))");
                     return;

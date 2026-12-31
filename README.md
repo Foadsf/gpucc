@@ -40,14 +40,14 @@ This fork makes it independent of the vendor and extends it for high-performance
 
 | | State |
 |---|---|
-| **C99 / GNU C** | works; SQLite and Lua behave as with gcc |
+| **C99 / GNU C** | works, without complex numbers; SQLite and Lua behave as with gcc |
 | **C++17** | a subset: templates, lambdas, virtual functions, exceptions. Objects link with those of g++ and clang++ |
 | **OpenMP 4.5** | works on the CPU, with a [few constructs missing](portable/README.md#compiling-programs-for-parallel-machines) |
 | **MPI, OpenCL, Vulkan, OpenGL** | programs in C work; tested on Intel, NVIDIA and Mesa's software devices |
 | **OpenCL C to SPIR-V** | works; on NVIDIA's old OpenGL driver (470) some large kernels compute wrong values, OpenCL and Vulkan are right |
 | **SYCL** | first stage: buffers, USM, `nd_range`, on OpenCL devices or the CPU |
 | **CUDA build** | all tests pass on a GeForce GT 735M (Kepler, 2 GB) |
-| **Self-hosting** | gpucc compiles, assembles and links itself, and the result does it again with the same bytes; the C library still comes from the system, see [the plan](docs/self-hosting.md) |
+| **Self-hosting** | gpucc compiles, assembles and links itself, and the result does it again with the same bytes. It also makes [a C library](portable/README.md#a-c-library-by-gpucc) (musl); what is under C++ still comes from the system, see [the plan](docs/self-hosting.md) |
 | **Generated code** | x86-64 Linux only; about as fast as `gcc -O0` |
 
 [portable/README.md](portable/README.md) has the details, what is tested where, and everything that is missing.
@@ -155,6 +155,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - **Little optimization.** gpucc compiles fast, but the programs run about as fast as with `gcc -O0`, 2 to 7 times slower than with `gcc -O2`.
 - **Only x86-64 Linux code**, on every system it runs on.
 - **C++ is a subset**, with a small library of its own. There is no `<iostream>`.
+- **No complex numbers**, only half of `__int128`, and `long double` is calculated as `double`.
 - **Few checks of types.** Wrong syntax, undeclared names and full tables give a message with the line, but use another compiler to check a program.
 - **No debug information**, no `-E`, `-S` or `-M`.
 
@@ -165,7 +166,9 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [x] OpenCL C to SPIR-V
 - [x] C++: classes, templates, exceptions; SYCL, first stage
 - [x] gpucc compiles, assembles and links itself, checked in three stages
-- [ ] **Self-hosting**: the C library, more processors and file formats ([plan](docs/self-hosting.md))
+- [x] A C library, musl, compiled, assembled and archived by gpucc alone
+- [ ] Complex numbers and all of `__int128`
+- [ ] **Self-hosting**: the support code under C++, more processors and file formats ([plan](docs/self-hosting.md))
 - [ ] More C++: virtual base classes, pointers to members, more of the library
 - [ ] More SYCL: reductions, group algorithms, `vec`, sub-groups
 - [ ] OpenMP `target` on GPUs

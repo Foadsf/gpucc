@@ -193,6 +193,87 @@ __host__ __device__ __forceinline__ int decode_escape_char(const char* s, uint32
     }
 }
 
+// What stands before the quote of a string or character constant. Number tokens use the same bits for something else.
+enum TextFlags : uint16_t { TF_U8 = 1 << 0, TF_CHAR16 = 1 << 1, TF_CHAR32 = 1 << 2, TF_WIDE = 1 << 5 };  // u8 u U L
+
+// Length of the prefix at s[i], which stands directly before a quote; `fl` says which one. 0 if there is none.
+__host__ __device__ __forceinline__ uint32_t text_prefix(const char* s, uint32_t i, uint32_t end, uint16_t& fl) {
+    fl = 0;
+    const char c = s[i];
+    if (c != 'L' && c != 'u' && c != 'U') return 0;
+    const uint32_t n = c == 'u' && i + 1 < end && s[i + 1] == '8' ? 2u : 1u;
+    if (i + n >= end || (s[i + n] != '"' && s[i + n] != '\'')) return 0;
+    fl = c == 'L' ? TF_WIDE : c == 'U' ? TF_CHAR32 : n == 2u ? TF_U8 : TF_CHAR16;
+    return n;
+}
+__host__ __device__ __forceinline__ uint32_t text_prefix_len(uint16_t fl) { return fl & TF_U8 ? 2u : fl & (TF_CHAR16 | TF_CHAR32 | TF_WIDE) ? 1u : 0u; }
+__host__ __device__ __forceinline__ uint32_t text_unit(uint16_t fl) { return fl & (TF_WIDE | TF_CHAR32) ? 4u : fl & TF_CHAR16 ? 2u : 1u; }
+
+// Reads what stands between the quotes as the units it is stored in: bytes (UTF-8), 2 bytes (UTF-16) or 4 bytes (UTF-32).
+struct TextReader {
+    const char* s;
+    uint32_t i, end;   // rest of the text
+    uint32_t unit;
+    uint32_t more[3];  // units of the last character that `next` has not given out, the last one first
+    uint32_t n_more;
+    bool     raw;      // no escapes
+
+    __host__ __device__ __forceinline__ void open(const char* text, uint32_t from, uint32_t to, uint32_t unit_, bool raw_ = false) { s = text; i = from; end = to; unit = unit_; raw = raw_; n_more = 0; }
+
+    __host__ __device__ __forceinline__ bool next(uint32_t& u) {
+        if (n_more) { u = more[--n_more]; return true; }
+        if (i >= end) return false;
+        const unsigned char c = (unsigned char)s[i];
+        if (c == '\\' && !raw) {
+            const char e = i + 1 < end ? s[i + 1] : '\0';
+            if (e != 'u' && e != 'U') {
+                i++;
+                u = (uint32_t)decode_escape_char(s, i, end);
+                if (unit < 4u) u &= unit == 1u ? 0xFFu : 0xFFFFu;
+                return true;
+            }
+        } else if (unit == 1u || c < 0x80u) { i++; u = c; return true; }
+        u = character();
+        return true;
+    }
+
+    // A universal character name, or a character of the source text that is longer than a byte
+    __host__ __device__ __noinline__ uint32_t character() {
+        uint32_t c = (unsigned char)s[i++];
+        if (c == '\\') {
+            uint32_t left = s[i++] == 'u' ? 4u : 8u;
+            for (c = 0; left && i < end && is_xdigit_ch((unsigned char)s[i]); left--, i++)
+                c = c << 4 | (uint32_t)(s[i] <= '9' ? s[i] - '0' : (s[i] | 32) - 'a' + 10);
+        } else if (c >= 0xC2u && c < 0xF5u) {
+            const uint32_t n = c >= 0xF0u ? 3u : c >= 0xE0u ? 2u : 1u;
+            uint32_t v = c & (0x3Fu >> n), k = 0;
+            while (k < n && i + k < end && ((unsigned char)s[i + k] & 0xC0u) == 0x80u) v = v << 6 | ((unsigned char)s[i + k++] & 0x3Fu);
+            if (k == n) { c = v; i += n; }  // otherwise it is no UTF-8: the byte itself
+        }
+        if (unit == 2u && c > 0xFFFFu) { more[n_more++] = 0xDC00u | ((c - 0x10000u) & 0x3FFu); return 0xD800u | ((c - 0x10000u) >> 10 & 0x3FFu); }
+        if (unit != 1u || c < 0x80u) return c;
+        const uint32_t n = c > 0xFFFFu ? 3u : c > 0x7FFu ? 2u : 1u;
+        for (uint32_t k = 0; k < n; k++) more[n_more++] = 0x80u | (c >> (6u * k) & 0x3Fu);
+        return ((0xFF00u >> (n + 1u)) & 0xFFu) | c >> (6u * n);
+    }
+};
+
+// Value of the character constant at s[p], prefix and quotes included; p goes behind it. C computes with it as an int, or
+// as an unsigned int after U.
+__host__ __device__ __noinline__ inline int64_t read_character(const char* s, uint32_t& p, uint32_t end, uint16_t& fl) {
+    p += text_prefix(s, p, end, fl) + 1u;
+    uint32_t close = p;
+    while (close < end && s[close] != '\'' && s[close] != '\n') close += s[close] == '\\' && close + 1 < end ? 2u : 1u;
+    if (close > end) close = end;
+    TextReader r;
+    r.open(s, p, close, text_unit(fl));
+    p = close < end && s[close] == '\'' ? close + 1u : close;
+    uint32_t v = 0, u = 0, n = 0;
+    while (r.next(u)) { v = r.unit == 1u ? v << 8 | u : n ? v : u; n++; }
+    if (r.unit == 1u && n == 1u) return (int64_t)(int8_t)v;  // `char` has a sign
+    return fl & TF_CHAR32 ? (int64_t)v : (int64_t)(int32_t)v;
+}
+
 // ============================================================
 // Token Kinds (C99 + essential glibc/GNU compatibility tokens)
 // ============================================================
@@ -354,7 +435,7 @@ enum TokKind : uint8_t {
     TK_COUNT
 };
 
-// Token flags
+// Flags of number tokens; those of strings and characters are TextFlags.
 enum TokFlags : uint16_t {
     TF_NONE     = 0,
     TF_UNSIGNED = 1 << 0,
@@ -362,7 +443,6 @@ enum TokFlags : uint16_t {
     TF_LLONG    = 1 << 2,
     TF_FLOAT32  = 1 << 3,
     TF_LDOUBLE  = 1 << 4,
-    TF_WIDE     = 1 << 5,
     TF_HEX      = 1 << 6,
 };
 
@@ -390,6 +470,20 @@ struct VfsLookupSlot {
     int32_t  file_id;       // -1 if empty
 };
 
+// Files that `#include MACRO` asked for and that the host has not loaded: what such a line means shows only after macro
+// expansion. The host loads them and compiles again.
+struct WantedInclude {
+    int32_t  from;        // file with the #include
+    uint8_t  quoted, next;
+    uint16_t len;
+    char     name[504];
+};
+struct WantedIncludes {
+    static constexpr uint32_t MAX = 64;
+    uint32_t      count;  // may be more than MAX
+    WantedInclude at[MAX];
+};
+
 struct GpuVfs {
     char*          d_data;          // all unique file contents concatenated
     uint32_t       data_size;
@@ -415,6 +509,8 @@ struct GpuVfs {
     // CLI -include forced header file IDs (processed before every TU)
     int32_t        force_inc_fids[8];
     uint32_t       num_force_inc;
+
+    WantedIncludes* d_wanted = nullptr;
 };
 
 // ============================================================
@@ -467,7 +563,8 @@ enum SyntaxError : uint8_t {
     SE_STRAY,      // a character that C does not have
     SE_DEEP,
     SE_OLD_NAME,   // {name: value}, the form of GNU C before C99
-    SE_NAMES       // more local names than the table holds
+    SE_NAMES,      // more local names than the table holds
+    SE_COMPLEX     // complex numbers, which are missing so far; headers may declare functions with them
 };
 
 // Why a function could not be compiled. FuncJob::error_code holds one of these in its low 8 bits and
@@ -476,7 +573,7 @@ enum FuncError : uint8_t {
     FE_NONE = 0,
     FE_UNDECLARED, FE_NO_MEMBER, FE_SEMI, FE_SYNTAX, FE_NO_LABEL, FE_STRAY_JUMP,
     FE_MANY_LOCALS, FE_MANY_JUMPS, FE_MANY_LABELS, FE_MANY_CASES, FE_MANY_ARGS, FE_DEEP, FE_ASM, FE_MANY_FIELDS, FE_ASSIGN,
-    FE_PARALLEL, FE_ATOMIC, FE_TASK_VLA, FE_ARRAY_INIT, FE_ASM_TEXT, FE_VLA, FE_VLA_JUMP, FE_INIT_TYPE, FE_INCOMPLETE, FE_ALIGN,
+    FE_PARALLEL, FE_ATOMIC, FE_TASK_VLA, FE_ARRAY_INIT, FE_ASM_TEXT, FE_ASM_REG, FE_VLA, FE_VLA_JUMP, FE_INIT_TYPE, FE_INCOMPLETE, FE_ALIGN,
     // SPIR-V
     FE_SPV_LARGE, FE_SPV_TYPE, FE_SPV_VECTOR, FE_SPV_POINTER, FE_SPV_SPACE, FE_SPV_OPERANDS, FE_SPV_ARGS, FE_SPV_BODY, FE_SPV_BUILTIN,
     FE_SPV_CONSTANT, FE_SPV_CASE, FE_SPV_GOTO, FE_SPV_GROUP, FE_SPV_RECURSION, FE_SPV_KERNEL, FE_SPV_LOCAL_INIT, FE_SPV_VARIABLE, FE_SPV_MEMORIES,

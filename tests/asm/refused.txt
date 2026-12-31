@@ -1,0 +1,5 @@
+.macro twice x|.macro
+frob %eax|frob
+mov $1, %xyz|%xyz
+.long 2f|2f
+mov $', %eax|mov
