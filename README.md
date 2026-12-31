@@ -3,37 +3,98 @@
 </p>
 
 <p align="center">
-  <strong>An experimental C99 / GNU-C compiler that runs its entire pipeline on an NVIDIA GPU.</strong>
+  <strong>A compiler of the HPC, by the HPC, for the HPC: a parallel C and C++ compiler for any CPU and for GPUs, that compiles programs for both.</strong>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+  <a href="https://github.com/Foadsf/gpucc/actions/workflows/release.yml"><img src="https://github.com/Foadsf/gpucc/actions/workflows/release.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Foadsf/gpucc/releases"><img src="https://img.shields.io/github/v/release/Foadsf/gpucc" alt="Release"></a>
 </p>
 
 <p align="center">
-  <a href="docs/architecture.md">Architecture</a> &middot;
-  <a href="docs/benchmarks.md">Benchmarks</a> &middot;
-  <a href="docs/linux-kernel.md">Linux Kernel Boot</a> &middot;
-  <a href="docs/daemon.md">Daemon Mode</a>
+  <a href="https://github.com/Foadsf/gpucc/releases">Downloads</a> &middot;
+  <a href="portable/README.md">What works in detail</a> &middot;
+  <a href="docs/self-hosting.md">Self-hosting</a> &middot;
+  <a href="docs/sycl.md">SYCL</a> &middot;
+  <a href="docs/architecture.md">Architecture</a>
 </p>
 
 ---
 
-> **This fork** runs gpucc without CUDA: the whole compiler on any CPU, and the first kernels on GPUs of
-> other vendors through SPIR-V. It compiles C programs with OpenMP, atomics, MPI, OpenCL, Vulkan and OpenGL, and
-> kernels in OpenCL C to SPIR-V for all three of these interfaces, without LLVM.
-> [Releases](https://github.com/Foadsf/gpucc/releases) have one self-contained
-> executable each for Linux, Windows, macOS and FreeBSD. What works and what does not:
-> [portable/README.md](portable/README.md).
-> Everything below describes the original and its measurements.
+**`gpucc`** is a C and C++ compiler whose stages (preprocessor, lexer, parser, code generators, ELF writer) are parallel
+kernels. [Kristian Klemon](https://github.com/kklemon/gpucc) wrote the original, a C compiler that runs on NVIDIA GPUs.
+This fork makes it independent of the vendor and extends it for high-performance computing:
 
-**`gpucc`** is an end-to-end C compiler written in CUDA where **preprocessing, lexing, structural indexing, type/declaration analysis, parsing, IR optimization, register allocation, x86-64 code generation, and ELF64 `.o` emission** all execute directly on the GPU.
+- **It runs anywhere.** The same kernels run on any CPU, or with CUDA on an NVIDIA GPU, from cards of 2013 on.
+  Part of the lexer also runs on OpenCL devices of any vendor.
+- **It compiles parallel programs.** C with OpenMP, MPI, threads and atomics, and programs that use OpenCL, Vulkan or OpenGL.
+- **It compiles kernels.** OpenCL C becomes SPIR-V for OpenCL, Vulkan and OpenGL, and SYCL programs become one
+  executable, all without LLVM.
+- **It is on its way to compiling itself** without any other compiler.
 
-The host CPU does zero C parsing or codegen: it copies deduplicated source bytes to VRAM once, launches the CUDA compiler kernels, and writes the resulting ELF64 objects to disk.
+> [!WARNING]
+> gpucc is experimental. It passes its test suites, but expect gaps, and do not use it for production builds.
 
-### What It Compiles
+## State
 
-Measured on an **NVIDIA RTX 3090** (warm daemon via `gpucc-client`) vs. **31-vCPU AMD EPYC 7H12** (`-j32`):
+| | State |
+|---|---|
+| **C99 / GNU C** | works; SQLite and Lua behave as with gcc |
+| **C++17** | a subset: templates, lambdas, virtual functions, exceptions. Objects link with those of g++ and clang++ |
+| **OpenMP 4.5** | works on the CPU, with a [few constructs missing](portable/README.md#compiling-programs-for-parallel-machines) |
+| **MPI, OpenCL, Vulkan, OpenGL** | programs in C work; tested on Intel, NVIDIA and Mesa's software devices |
+| **OpenCL C to SPIR-V** | works; on NVIDIA's old OpenGL driver (470) some large kernels compute wrong values, OpenCL and Vulkan are right |
+| **SYCL** | first stage: buffers, USM, `nd_range`, on OpenCL devices or the CPU |
+| **CUDA build** | all tests pass on a GeForce GT 735M (Kepler, 2 GB) |
+| **Self-hosting** | gpucc compiles its own kernels and runtime; the host half and the linker still need others, see [the plan](docs/self-hosting.md) |
+| **Generated code** | x86-64 Linux only; about as fast as `gcc -O0` |
+
+[portable/README.md](portable/README.md) has the details, what is tested where, and everything that is missing.
+
+## Download
+
+The [releases](https://github.com/Foadsf/gpucc/releases) have one self-contained executable per system: Linux (x86-64,
+AArch64, RISC-V, POWER), Windows, macOS and FreeBSD. Outside of x86-64 Linux gpucc is a cross-compiler: it always writes
+x86-64 Linux code. C++, SYCL and what is listed under "New since 0.2.0" in the
+[release notes](docs/release-notes.md) came after the last release, so they need a build from source for now.
+
+## Build
+
+```bash
+# On any CPU; needs only a C++17 compiler
+make -j4 -f portable/Makefile
+make -f portable/Makefile test
+
+# With CUDA for an NVIDIA GPU, whose architecture is detected
+make -j4
+make test
+```
+
+Cards before Volta need CUDA 11.8, see [Old NVIDIA cards](portable/README.md#old-nvidia-cards).
+
+## Use
+
+The CPU build is `build-portable/gpucc`, the CUDA build `build/gpucc`.
+
+```bash
+gpucc hello.c -o hello                                  # C
+gpucc program.cpp -o program                            # C++
+gpucc -fopenmp program.c -o program                     # OpenMP
+gpucc kernel.cl -o kernel.spv                           # OpenCL C to SPIR-V
+gpucc --outdir objs -Iinclude src/*.c                   # many files at once
+```
+
+Compiling (`-c`) needs no other tool. Linking still uses the system's `cc`.
+
+## Speed
+
+SQLite 3.50.4 in one file (262,916 lines) on a laptop of 2013 (i7-4500U, 2 cores), without a GPU: **gpucc 0.9 to 1.3 s,
+`gcc -O0` 8.4 s**.
+
+The original author's measurements of the CUDA version, not repeated here:
+
+On an **NVIDIA RTX 3090** (warm daemon via `gpucc-client`) vs. **31-vCPU AMD EPYC 7H12** (`-j32`):
 
 | Codebase | Files | LOC | `gpucc` (RTX 3090) | `gcc -j32` (EPYC) | Speedup | Verification |
 |---|---:|---:|---:|---:|---:|---|
@@ -44,30 +105,7 @@ Measured on an **NVIDIA RTX 3090** (warm daemon via `gpucc-client`) vs. **31-vCP
 
 Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**, and **mbedTLS**. See [docs/benchmarks.md](docs/benchmarks.md) for cold-start numbers, per-stage timings, and generated binary performance.
 
-> [!WARNING]
-> **`gpucc` is an experimental, very early-stage implementation.** It was built as a proof of concept to explore compiling real-world C codebases on a GPU. Expect rough edges, incomplete language coverage, and breaking changes. Do not use it for production builds (unless you're in a hurry and need to compile a bootable Linux kernel within a second for whatever reason; who am I to judge).
-
----
-
-## Quickstart
-
-**Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking.
-
-```bash
-# Build gpucc (auto-detects your GPU architecture via nvidia-smi)
-make -j$(nproc)
-
-# Run the C99, kernel-features, and inline-asm torture suites
-make test
-
-# Compile and link a C program directly
-./build/gpucc hello.c -o hello && ./hello
-
-# Compile a multi-file project into .o files with per-stage GPU profiling
-./build/gpucc --profile --outdir /tmp/objs -Iinclude src/*.c
-```
-
-For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](docs/daemon.md).
+For repeated builds with CUDA, [daemon mode](docs/daemon.md) avoids the start of about 150 ms.
 
 ---
 
@@ -94,6 +132,8 @@ For the full pipeline breakdown and the four explored GPU architectures (`--arch
 
 ## Booting Linux 6.12.6 in QEMU
 
+Also from the original, with the CUDA version:
+
 All **1,648 C files** of an expanded `x86_64` SMP Linux 6.12.6 kernel (SMP, PCI, ACPI, VirtIO, TCP/IP, ext4, overlayfs, cgroups, io_uring, 40 crypto drivers) compile on GPU and boot cleanly in QEMU (`-smp 2`):
 
 ```text
@@ -110,41 +150,36 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 
 ---
 
-## Current Limitations
+## Limitations
 
-- **Experimental research compiler**: Built to test how far full-GPU compilation can go, not a drop-in production replacement for GCC or Clang.
-- **`-O0` / `-O1` codegen tier**: Optimizes for compile speed (peepholes + loop-weighted register allocation), not `-O2`/`-O3` runtime throughput. Generated code is competitive with `gcc -O0` (and up to 50% smaller on `zstd`), but trails `gcc -O2` by ~2–7× on compute-heavy loops.
-- **Minimal diagnostics**: Targets valid C99 / GNU-C codebases and does not yet produce rich human-readable syntax error messages.
-- **Inline assembly**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU; the ~8% with complex directive/label GNU inline `asm` are lowered to compact slices, assembled in-process on the host CPU (`host_mini_x86_asm.hpp`), and merged in memory with zero `/usr/bin/as` forks.
-- **CUDA-only**: Requires an NVIDIA GPU (`sm_75`+ tested upstream, `sm_35` in this fork; auto-detected by `Makefile`).
-  Cards before Volta need CUDA 11.8, see [Old NVIDIA cards](portable/README.md#old-nvidia-cards).
-
----
+- **Little optimization.** gpucc compiles fast, but the programs run about as fast as with `gcc -O0`, 2 to 7 times slower than with `gcc -O2`.
+- **Only x86-64 Linux code**, on every system it runs on.
+- **C++ is a subset**, with a small library of its own. There is no `<iostream>`.
+- **Few checks of types.** Wrong syntax, undeclared names and full tables give a message with the line, but use another compiler to check a program.
+- **No debug information**, no `-E`, `-S` or `-M`.
 
 ## Roadmap
 
-- [ ] **Full C99 compliance**. Close remaining edge cases in preprocessor, types, and ABI lowering
-- [ ] **Broader C standards**. Fuller C11, C17, and C23 support
-- [ ] **Optimization levels**. `-O1` / `-O2` GPU IR passes, broader inlining, and improved register allocation
-- [ ] **GPU-native linking**. Move symbol resolution and ELF linking onto the GPU alongside compilation
-- [ ] **Debug symbols**. DWARF (`-g`) emission for `gdb` / profiling
-- [ ] **Better diagnostics**. Source-mapped error messages, warnings, and recovery
-- [ ] **Wider GPU support & tuning**. Optimize across more NVIDIA architectures, and explore AMD GPU support (HIP / ROCm)
-- [ ] **Expanded test suite**. Broader C conformance tests, fuzzing, and automated regression checks
-- [x] **C++, first stage**. The C++17 subset that gpucc's own kernels use ([details](portable/README.md#c))
-- [x] **C++ classes and errors**. Virtual functions, RTTI and exceptions, shared with g++ and clang++
-- [x] **SYCL, first stage**. Host program and kernels in one C++ file, on OpenCL devices or the processor ([details](portable/README.md#sycl))
-- [ ] **More SYCL**. Reductions, group algorithms, `vec`, sub-groups
-- [ ] **More C++**. Virtual base classes, pointers to members, `initializer_list`, more of the library
-
----
+- [x] The whole compiler on any CPU, and as one executable for the major systems
+- [x] OpenMP, MPI, OpenCL, Vulkan and OpenGL programs
+- [x] OpenCL C to SPIR-V
+- [x] C++: classes, templates, exceptions; SYCL, first stage
+- [x] gpucc compiles its own kernels and runtime
+- [ ] **Self-hosting**: the host half, then a linker, the C library, more processors and file formats ([plan](docs/self-hosting.md))
+- [ ] More C++: virtual base classes, pointers to members, more of the library
+- [ ] More SYCL: reductions, group algorithms, `vec`, sub-groups
+- [ ] OpenMP `target` on GPUs
+- [ ] More of the compiler itself on GPUs of other vendors
+- [ ] Optimization, debug information, full C11 to C23
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md) — GPU frontend/backend pipeline, Multi-PCH, and repository layout
-- [docs/benchmarks.md](docs/benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks
-- [docs/linux-kernel.md](docs/linux-kernel.md) — Compiling and booting Linux 6.12.6 in QEMU
-- [docs/daemon.md](docs/daemon.md) — Resident GPU daemon & zero-CUDA `gpucc-client`
+- [portable/README.md](portable/README.md): what works on which system, C++, SYCL, kernels, errors and limits
+- [docs/self-hosting.md](docs/self-hosting.md): the steps to a gpucc that needs no other compiler
+- [docs/sycl.md](docs/sycl.md): how SYCL works in gpucc
+- [docs/architecture.md](docs/architecture.md): the stages, the code generators, and the source files
+- [docs/release-notes.md](docs/release-notes.md): what is new since the last release
+- By the original author, for CUDA: [benchmarks](docs/benchmarks.md), [booting Linux 6.12.6](docs/linux-kernel.md), [daemon mode](docs/daemon.md)
 
 ## License
 

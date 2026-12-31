@@ -1,5 +1,8 @@
 # Architecture
 
+> Sections 1 to 3 are about the original CUDA version. How the same kernels run on a CPU is in
+> [portable/README.md](../portable/README.md#how-it-works).
+
 `gpucc` splits compilation into a **shared GPU-resident frontend** (`src/frontend.cu`) and a **GPU backend** (default: Architecture D in `src/arch_d.cu`).
 
 ---
@@ -87,15 +90,20 @@ src/
 ├── gpu_decl_pass.cuh       # Declaration pass, initializers & dead-function BFS
 ├── gpu_func_codegen.cuh    # C99/GNU-C parser, inline asm & IR builder
 ├── gpu_parse_lean.cuh      # Opt-in lean bulk parser variant
+├── gpu_syntax.cuh          # Syntax check of whole files, with messages
 ├── gpu_ir.cuh              # 16-byte IrOp IR, peephole optimizer & regalloc
 ├── gpu_x86_enc.cuh         # x86-64 / SSE2 / kernel-model machine-code encoder
 ├── gpu_elf.cuh             # Parallel GPU ELF64 .o emitter
-├── arch_cxx.cu             # C++ to C, with gpu_cxx.cuh and gpu_cxx_{decl,expr,stmt,eval,emit}.cuh; host_cxx.hpp starts it
+├── arch_cxx.cu             # C++ to C, with gpu_cxx.cuh and gpu_cxx_{decl,expr,stmt,eval,emit,virtual,throw,kernel}.cuh; host_cxx.hpp starts it
 ├── arch_spirv.cu           # OpenCL C to SPIR-V, with gpu_spirv.cuh, gpu_spirv_builtins.cuh and gpu_spirv_sycl.cuh
+├── gpu_stack.cuh           # Stack for kernels that recurse, on small NVIDIA cards
 ├── arch_d.cu               # Default Architecture D backend
 ├── arch_abc.cu             # Experimental Architectures A, B, and C backends
 ├── host_mini_x86_asm.hpp   # In-process AT&T x86-64 assembler for inline-asm slices
 ├── host_asm_emit.hpp       # Mini-GAS formatter & fallback driver
 ├── host_eh.hpp             # Tables for exceptions (.eh_frame, .gcc_except_table)
+├── host_diag.hpp           # Error messages with the line of the source
+├── host_omp.hpp            # OpenMP: rewrites C with #pragma omp into calls of libgomp
+├── host_os.hpp             # Files, processes and pipes on Linux, Windows, macOS and FreeBSD
 └── host_elf_merge.hpp      # In-memory ELF64 relocatable object merger
 ```

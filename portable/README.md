@@ -89,9 +89,9 @@ gpucc compiles C programs that use these interfaces. CI runs such programs with 
 | OpenMP 4.5, exceptions below | `-fopenmp`; linking needs GCC's `libgomp` | `tests/openmp.c` in all code generators; random programs compared with gcc |
 | Threads | C11 atomics, `__atomic` and `__sync` functions, `_Thread_local` | `tests/portable/atomics.c`; `tests/tls.c`, half compiled by gcc |
 | MPI | headers and libraries of the MPI at hand | Open MPI, 1 and 3 processes with 2 threads each |
-| OpenCL | `CL/cl.h`, `-lOpenCL` | Intel HD 4400 (Beignet), PoCL, Mesa llvmpipe |
-| Vulkan with SPIR-V | `vulkan/vulkan.h`, `-lvulkan` | Intel HD 4400, Mesa llvmpipe |
-| OpenGL 4.3 compute | EGL, no window needed | Intel HD 4400, Mesa llvmpipe |
+| OpenCL | `CL/cl.h`, `-lOpenCL` | Intel HD 4400 (Beignet), GeForce GT 735M, PoCL, Mesa llvmpipe |
+| Vulkan with SPIR-V | `vulkan/vulkan.h`, `-lvulkan` | Intel HD 4400, GeForce GT 735M, Mesa llvmpipe |
+| OpenGL 4.3 compute | EGL, no window needed | Intel HD 4400, GeForce GT 735M, Mesa llvmpipe |
 
 ```bash
 gpucc -fopenmp program.c -o program
@@ -204,8 +204,8 @@ kernel translates the C++ into C, which then takes the usual way through all fou
   class template, like `f(Box<T>)`, its name differs from g++'s.
 * **Library:** gpucc brings the headers that need no library: `<cstdint>`, `<cstring>` and the other C ones,
   `<type_traits>`, `<utility>`, `<new>`, `<typeinfo>`, `<exception>`, `<stdexcept>` (without `std::string`), a small
-  `<algorithm>`, and a small `<vector>` and `<string>` of its own, which objects of other compilers cannot take. There is
-  no `<iostream>`.
+  `<algorithm>`, and small ones of its own, which objects of other compilers cannot take: `<vector>`, `<string>`,
+  `<atomic>`, `<mutex>`, `<condition_variable>`, `<thread>` and `<chrono>`. There is no `<iostream>`.
 * **Exceptions:** `throw`, `try`, `catch`, function `try` blocks and `noexcept`, with the tables that g++ and clang++ use, so
   an exception can cross their code and that of gpucc in both directions. `-fno-exceptions` leaves them out. For C code
   that exceptions have to pass, such as a callback, use `-fexceptions`, as with gcc.
@@ -306,8 +306,9 @@ and C++ front ends, all code generators and the ELF writer, are C++ that gpucc c
 checks that the new compiler makes the same object files and messages as the first one, for all tests and also for its
 own kernels.
 
-So is the runtime that starts the kernels on threads. The other half of gpucc, which reads files and calls the linker, uses the C++ standard library and is
-still compiled by the system's C++ compiler. gpucc needs much more of the library for
-that; [docs/self-hosting.md](../docs/self-hosting.md) has the steps to a gpucc that needs no other compiler at all. The compiler that gpucc builds is about 3.4 times slower than the one by `g++ -O1`, because gpucc hardly optimizes.
+So is the runtime that starts the kernels on threads. The other half of gpucc, which reads files and calls the linker,
+uses much more of the C++ standard library and is still compiled by the system's C++ compiler.
+[docs/self-hosting.md](../docs/self-hosting.md) has the steps to a gpucc that needs no other compiler at all. The
+compiler that gpucc builds is about 3.4 times slower than the one by `g++ -O1`, because gpucc hardly optimizes.
 
 `make selfhost` checks the C part: `chevron.c`, `gpucc_client.c` and `gpucc_mpi.c`.
