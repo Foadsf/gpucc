@@ -922,11 +922,13 @@ struct SpvCompiler {
         if (too_deep(depth)) { fail(FE_DEEP); return SpvVal{}; }
         if (k == TK_INT || k == TK_CHAR) {
             const NumVal n = num_literal(k, cur.tok_val(), cur.tok_flags());
+            if (n.cx) fail(FE_SPV_TYPE);
             cur.pos++;
             return integer(n.ct == 0 ? TID_I32 : n.ct == 1 ? TID_U32 : n.ct == 2 ? TID_I64 : TID_U64, n.i);
         }
         if (k == TK_FLOAT) {
             const NumVal n = num_literal(k, cur.tok_val(), cur.tok_flags());
+            if (n.cx) fail(FE_SPV_TYPE);
             cur.pos++;
             const uint32_t tid = n.ct == 4 || !wants_double ? TID_F32 : TID_F64;
             return value(tid, real(tid, n.f));

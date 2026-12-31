@@ -12,14 +12,14 @@ failed() { echo "$1: exit code $2"; exit 1; }
 # With one worker the output is reproducible. The headers are the ones inside the executable.
 for f in portable/tools/chevron.c tests/portable/*.c tests/cxx/*.cpp tests/cxx/abi/*.cpp; do
   case $f in *.cpp) o=$out/$(basename "$f" .cpp).cxx.obj ;; *) o=$out/$(basename "$f" .c).o ;; esac   # .obj: not linked by compare.sh
-  GPURT_WORKERS=1 "$bin" -c -nostdinc "-I<gpucc>/libc" "$f" -o "$o" || failed "$f with one worker" $?
-  "$bin" -c -nostdinc "-I<gpucc>/libc" "$f" -o "$out/parallel.tmp" || failed "$f with all processors" $?
+  GPURT_WORKERS=1 "$bin" -c -nostdinc "-I<gpucc>/include" "-I<gpucc>/libc" "$f" -o "$o" || failed "$f with one worker" $?
+  "$bin" -c -nostdinc "-I<gpucc>/include" "-I<gpucc>/libc" "$f" -o "$out/parallel.tmp" || failed "$f with all processors" $?
 done
-GPURT_WORKERS=1 "$bin" -c -fopenmp -nostdinc "-I<gpucc>/libc" tests/openmp.c -o "$out/openmp.obj" || failed tests/openmp.c $?  # needs libgomp, so not run here
+GPURT_WORKERS=1 "$bin" -c -fopenmp -nostdinc "-I<gpucc>/include" "-I<gpucc>/libc" tests/openmp.c -o "$out/openmp.obj" || failed tests/openmp.c $?  # needs libgomp, so not run here
 rm -f "$out/parallel.tmp"
 # Files in assembly language, by gpucc's own assembler, and an archive
 for f in sections instructions; do GPUCC_AS=none "$bin" -c tests/asm/$f.s -o "$out/$f.obj" || failed tests/asm/$f.s $?; done
-GPURT_WORKERS=1 "$bin" -c -nostdinc "-I<gpucc>/libc" --emit-archive "$out/archive.obj" tests/portable/text.c tests/asm/sections.s tests/portable/static_address.c || failed "an archive" $?
+GPURT_WORKERS=1 "$bin" -c -nostdinc "-I<gpucc>/include" "-I<gpucc>/libc" --emit-archive "$out/archive.obj" tests/portable/text.c tests/asm/sections.s tests/portable/static_address.c || failed "an archive" $?
 
 # Wrong programs are refused, with the place, and leave no object file.
 n=0

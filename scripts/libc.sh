@@ -8,7 +8,7 @@ sys=$out/musl
 [ -x "$gpucc" ] && [ -d "$2" ] || { echo "usage: sh scripts/libc.sh GPUCC MUSL_SOURCE [OUTPUT_DIR]"; exit 2; }
 mkdir -p "$out" && sh scripts/musl.sh "$gpucc" "$2" "$sys" || exit 1
 failed=0
-build() { p=$1; shift; PATH=/nonexistent "$gpucc" -nostdinc "-I$sys/include" -static "--sysroot=$sys" "$@" -o "$out/$p"; }
+build() { p=$1; shift; PATH=/nonexistent "$gpucc" -static "--sysroot=$sys" "$@" -o "$out/$p"; }
 bad() { echo "FAILED  $1"; failed=1; }
 for f in tests/libc/*.c; do
   n=$(basename "$f" .c)

@@ -1099,6 +1099,7 @@
         if (!d) {
             if (q.name->len > 2 && q.name->s[0] == '_' && q.name->s[1] == '_') { Expr* b = builtin(q.name, tok); if (b) return b; }
             if (adl) { Expr* e = ex(E_OVERLOADS, basic[TY_VOID], 0, tok); e->name = q.name; e->flag = true; e->has_targs = q.has_targs; e->targs = q.targs; e->ntargs = q.ntargs; return e; }
+            if (is_name(q.tok, "_Complex") || is_name(q.tok, "__complex__") || is_name(q.tok, "__real__") || is_name(q.tok, "__imag__")) return wrong(q.tok, "gpucc knows complex numbers in C only");
             return wrong(q.tok, "this name is not declared:", q.name);
         }
         if (d->k == D_CONST) { if (d->t == t_dep) return wrong(tok, "this depends on a template parameter"); return int_ex(d->val, d->t, tok); }
@@ -1798,7 +1799,9 @@
         if (fl) {
             Expr* e = ex(E_FLOAT, basic[TY_DOUBLE], 0, tok);
             const char l = (char)(s[n - 1] | 32);
-            if (l == 'f' && (!hex || true)) e->t = basic[TY_FLOAT]; else if (l == 'l') e->t = basic[TY_LDOUBLE];
+            if (l == 'f') e->t = basic[TY_FLOAT]; else if (l == 'l') e->t = basic[TY_LDOUBLE];
+            const char z = l == 'f' || l == 'l' ? s[n - 2] : s[n - 1];
+            if (z != '.' && (z < '0' || z > '9')) return wrong(tok, "gpucc does not know the end of this number");
             e->f = float_value(s, n);
             if (e->t->k == TY_FLOAT) e->f = (double)(float)e->f;
             return e;

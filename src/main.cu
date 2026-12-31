@@ -1576,7 +1576,6 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
             objs.push_back(std::move(full));
         }
     }
-    if (!daemon && !had_clean_exit) set_env("GPUCC_CLEAN_EXIT", nullptr);
     if (rc == 0 && any_asm) {
         CliOpts part = comp_opt;
         part.out_dir = tmp_dir + "/s";
@@ -1602,6 +1601,15 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
             job.args.assign(args.begin(), args.end() - 2);
             for (const auto& lf : opt.link_flags) job.args.push_back(lf);
             job.sources = std::move(sources); job.out = exe_out; job.sysroot = opt.sysroot; job.cxx = any_cxx; job.openmp = opt.openmp;
+            job.support = [&]() -> std::string {
+                CliOpts part;
+                part.inputs.push_back(part.builtin_inc + "/support/arith.c");
+                part.arch = opt.arch; part.unwind = opt.unwind; part.compile_only = true;
+                part.out_dir = tmp_dir + "/support";
+                std::error_code ec;
+                std::filesystem::create_directory(part.out_dir, ec);
+                return run_compile(part, daemon) == 0 ? part.out_dir + "/arith.o" : "";
+            };
             rc = linker::link(job);
         } else {
             if (!opt.sysroot.empty()) args.push_back("--sysroot=" + opt.sysroot);
@@ -1615,6 +1623,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         }
     }
 
+    if (!daemon && !had_clean_exit) set_env("GPUCC_CLEAN_EXIT", nullptr);
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
     if (!daemon && !had_clean_exit) _exit(rc);

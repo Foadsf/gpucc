@@ -499,6 +499,7 @@ struct HostVfsBuilder {
         }
         struct stat st{};
         for (const std::string& d : dirs) if (::stat((d + "/stdio.h").c_str(), &st) == 0) return dirs;
+        if (!root.empty() && ::stat((root + "/include/stdio.h").c_str(), &st) == 0) return {root + "/include"};   // as scripts/musl.sh makes it
         if (root.empty()) {
             if (!GPUCC_HOST_IS_TARGET && ::stat("/usr/x86_64-linux-gnu/include/stdio.h", &st) == 0) return {"/usr/x86_64-linux-gnu/include"};
             if (embedded::find("libc/stdio.h")) return {std::string(embedded::ROOT) + "/libc"};

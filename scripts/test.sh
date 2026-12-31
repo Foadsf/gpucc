@@ -121,7 +121,7 @@ for a in ${ARCHS:-A B C D}; do
   check "lists-$a" program "lists-$a" --arch=$a tests/portable/lists.c &
   check "vla-$a" program "vla-$a" --arch=$a tests/portable/vla.c &
   check "atomics-$a" program "atomics-$a" --arch=$a tests/portable/atomics.c &
-  for t in align cleanup constructor labels macros not_reached static_address static_choice text; do check "$t-$a" program "$t-$a" --arch=$a tests/portable/$t.c; done &
+  for t in align cleanup constructor labels macros not_reached static_address static_choice text int128 complex tgmath; do check "$t-$a" program "$t-$a" --arch=$a tests/portable/$t.c; done &
   check "tls-$a" tls $a &
   check "refused-$a" refused $a &
   check "shared-$a" shared $a &

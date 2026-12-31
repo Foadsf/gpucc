@@ -93,6 +93,12 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("__gpucc_task"):          return (len == 12) ? TK_PARALLEL : TK_IDENT;
         case lex_kw_hash("__auto_type"):           return (len == 11) ? TK_AUTO_TYPE : TK_IDENT;
         case lex_kw_hash("_Complex"):              return (len == 8)  ? TK_COMPLEX : TK_IDENT;
+        case lex_kw_hash("__complex__"):           return (len == 11) ? TK_COMPLEX : TK_IDENT;
+        case lex_kw_hash("__complex"):             return (len == 9)  ? TK_COMPLEX : TK_IDENT;
+        case lex_kw_hash("__real__"):              return (len == 8)  ? TK_REAL : TK_IDENT;
+        case lex_kw_hash("__real"):                return (len == 6)  ? TK_REAL : TK_IDENT;
+        case lex_kw_hash("__imag__"):              return (len == 8)  ? TK_IMAG : TK_IDENT;
+        case lex_kw_hash("__imag"):                return (len == 6)  ? TK_IMAG : TK_IDENT;
         case lex_kw_hash("_Alignof"):              return (len == 8)  ? TK_ALIGNOF : TK_IDENT;
         case lex_kw_hash("_Alignas"):              return (len == 8)  ? TK_ALIGNAS : TK_IDENT;
         case lex_kw_hash("_Noreturn"):             return (len == 9)  ? TK_NORETURN : TK_IDENT;
@@ -150,6 +156,7 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("__builtin_huge_val"):    return (len == 18) ? TK_BUILTIN_INF : TK_IDENT;
         case lex_kw_hash("__builtin_nan"):         return (len == 13) ? TK_BUILTIN_NAN : TK_IDENT;
         case lex_kw_hash("__builtin_nanf"):        return (len == 14) ? TK_BUILTIN_NAN : TK_IDENT;
+        case lex_kw_hash("__builtin_complex"):     return (len == 17) ? TK_BUILTIN_COMPLEX : TK_IDENT;
         case lex_kw_hash("__builtin_choose_expr"): return (len == 21) ? TK_BUILTIN_CHOOSE_EXPR : TK_IDENT;
         case lex_kw_hash("__builtin_types_compatible_p"): return (len == 28) ? TK_BUILTIN_TYPES_COMPAT : TK_IDENT;
         case lex_kw_hash("__builtin_trap"):        return (len == 14) ? TK_BUILTIN_TRAP : TK_IDENT;
@@ -353,8 +360,14 @@ __device__ __noinline__ void parse_float_token(
 {
     uint16_t fl = 0;
     uint32_t end = len;
-    if (end > 0 && (s[end-1] == 'f' || s[end-1] == 'F')) { fl |= TF_FLOAT32; end--; }
-    else if (end > 0 && (s[end-1] == 'l' || s[end-1] == 'L')) { fl |= TF_LDOUBLE; end--; }
+    for (int suffix = 0; suffix < 2 && end > 0; suffix++) {  // one for the type, and i or j for an imaginary number
+        const char c = (char)(s[end - 1] | 32);
+        if ((c == 'i' || c == 'j') && !(fl & TF_IMAG)) fl |= TF_IMAG;
+        else if (c == 'f' && !(fl & (TF_FLOAT32 | TF_LDOUBLE))) fl |= TF_FLOAT32;
+        else if (c == 'l' && !(fl & (TF_FLOAT32 | TF_LDOUBLE))) fl |= TF_LDOUBLE;
+        else break;
+        end--;
+    }
     const bool is_f32 = (fl & TF_FLOAT32) != 0;
 
     auto exponent = [&](uint32_t i) -> int {

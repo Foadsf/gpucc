@@ -621,6 +621,18 @@ static __device__ __noinline__ void use_tls_section(TuEnv& env, DeclAttrInfo& at
 
 static __device__ __noinline__ uint32_t resolve_expr_type_id(TokCursor tc, TuEnv& env, const LocalTypedefTable* ltabs, int depth);
 
+// The first comma of [s, e) that is in no brackets, or e
+static __device__ __noinline__ uint32_t first_comma(const TokCursor& c, uint32_t s, uint32_t e) {
+    int depth = 0;
+    for (; s < e; s++) {
+        const uint8_t k = __ldg(c.kinds + s);
+        if (k == TK_LPAREN || k == TK_LBRACK || k == TK_LBRACE) depth++;
+        else if (k == TK_RPAREN || k == TK_RBRACK || k == TK_RBRACE) depth--;
+        else if (k == TK_COMMA && depth == 0) break;
+    }
+    return s;
+}
+
 // Type of an expression whose last operation is a binary one, UINT32_MAX for any other expression.
 static __device__ __noinline__ uint32_t resolve_binary_type(TokCursor tc, TuEnv& env, const LocalTypedefTable* ltabs, int depth) {
     uint32_t split = UINT32_MAX;
@@ -675,7 +687,7 @@ static __device__ __noinline__ uint32_t resolve_binary_type(TokCursor tc, TuEnv&
             meta = true;
             continue;
         } else if (k != TK_INC && k != TK_DEC && (operand || !(k == TK_STAR || k == TK_AMP || k == TK_PLUS || k == TK_MINUS ||
-                                                               k == TK_TILDE || k == TK_BANG || k == TK_EXTENSION))) {
+                                                               k == TK_TILDE || k == TK_BANG || k == TK_EXTENSION || k == TK_REAL || k == TK_IMAG))) {
             operand = true;
         }
         meta = false;
@@ -907,10 +919,19 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
             if (uop_sp < 16) uop_stk[uop_sp++] = (tc.kind() == TK_BANG) ? 3 : 2;
             tc.pos++; continue;
         }
+        if (tc.kind() == TK_REAL || tc.kind() == TK_IMAG) { if (uop_sp < 16) uop_stk[uop_sp++] = 4; tc.pos++; continue; }
+        if (tc.kind() == TK_BUILTIN_COMPLEX && tc.kind(1) == TK_LPAREN) {
+            const uint32_t part = resolve_expr_type_id(TokCursor{tc.ts, tc.pos + 2, first_comma(tc, tc.pos + 2, end_p), tc.dscr}, env, ltabs, depth + 1);
+            if (part >= TID_F32 && part <= TID_F80) res_tid = TID_C32 + (part - TID_F32);
+            tc.pos++;
+            tc.skip_balanced(TK_LPAREN, TK_RPAREN);
+            break;
+        }
         if (tc.kind() == TK_SIZEOF || tc.kind() == TK_ALIGNOF || tc.kind() == TK_BUILTIN_OFFSETOF) { res_tid = TID_U64; tc.pos = end_p; break; }
         if (tc.kind() == TK_FLOAT) {
             const uint16_t fl = tc.tok_flags();
             res_tid = (fl & TF_FLOAT32) ? TID_F32 : (fl & TF_LDOUBLE) ? TID_F80 : TID_F64;
+            if (fl & TF_IMAG) res_tid = TID_C32 + (res_tid - TID_F32);
             tc.pos++;
             break;
         }
@@ -1020,6 +1041,8 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
             }
         } else if (uop_stk[u] == 1) {
             res_tid = tu_make_ptr(env, res_tid);
+        } else if (uop_stk[u] == 4) {
+            if (ty_is_complex(env.types[res_tid])) res_tid = env.types[res_tid].base;
         } else {
             res_tid = (uop_stk[u] == 3) ? TID_I32 : ty_int_promote(env, res_tid);
         }
@@ -1037,7 +1060,7 @@ static __device__ __noinline__ uint32_t sizeof_operand_end(const TokCursor& at) 
     for (;; c.pos++) {
         const uint8_t k = c.kind();
         if (k != TK_STAR && k != TK_AMP && k != TK_PLUS && k != TK_MINUS && k != TK_TILDE && k != TK_BANG && k != TK_INC &&
-            k != TK_DEC && k != TK_EXTENSION && k != TK_SIZEOF && k != TK_ALIGNOF) break;
+            k != TK_DEC && k != TK_EXTENSION && k != TK_REAL && k != TK_IMAG && k != TK_SIZEOF && k != TK_ALIGNOF) break;
     }
     if (c.kind() == TK_LPAREN) {
         c.skip_balanced(TK_LPAREN, TK_RPAREN);
@@ -1067,7 +1090,7 @@ struct ConstEval {
     const LocalTypedefTable* ltabs = nullptr;
     bool       failed = false;
     uint8_t    last_ct = 0; // 0=I32, 1=U32, 2=I64, 3=U64
-    bool       saw_float = false; // the integer result cannot be used: see MixedConst
+    bool       saw_float = false; // or another number that has no place here, so that the result cannot be used: see MixedConst
 
     __device__ static __forceinline__ uint8_t ce_int_lit_ct(uint64_t uv, uint16_t fl) {
         bool is_u = (fl & TF_UNSIGNED) != 0;
@@ -1377,7 +1400,7 @@ struct ConstEval {
             cur.pos++;
             return v;
         }
-        if (k == TK_BUILTIN_INF || k == TK_BUILTIN_NAN) {
+        if (k == TK_BUILTIN_INF || k == TK_BUILTIN_NAN || k == TK_BUILTIN_COMPLEX) {
             cur.pos++;
             if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
             last_ct = 2;
@@ -1439,6 +1462,7 @@ struct ConstEval {
                 if (t.kind == TY_I64)       { last_ct = 2; return v; }
                 if (t.kind == TY_U64 || t.kind == TY_PTR) { last_ct = 3; return v; }
                 if (t.kind == TY_ENUM)      { last_ct = (t.size >= 8) ? 2 : 0; return (t.size >= 8) ? v : (int32_t)v; }
+                if (ty_is_pair(t)) saw_float = true;  // MixedConst has numbers of 128 bits too
                 last_ct = 2;
                 return v;
             }
@@ -1659,6 +1683,7 @@ struct ConstEval {
         if (k == TK_TILDE) { cur.pos++; int64_t v = eval_unary(); ce_apply_unary(32, v, last_ct); return v; }
         if (k == TK_BANG)  { cur.pos++; int64_t v = eval_unary(); ce_apply_unary(33, v, last_ct); return v; }
         if (k == TK_EXTENSION) { cur.pos++; return eval_unary(); }
+        if (k == TK_REAL || k == TK_IMAG) { cur.pos++; const int64_t v = eval_unary(); saw_float = true; return v; }
         return eval_primary();
     }
 
@@ -2240,21 +2265,104 @@ struct ConstEval {
     }
 };
 
-// Value of a constant expression that may contain floating-point numbers, with its C type.
+// An integer of 128 bits, in halves: not every compiler that builds this file has __int128 for the device.
+struct Wide {
+    uint64_t lo = 0, hi = 0;
+
+    __device__ __forceinline__ bool negative() const { return (hi >> 63) != 0; }
+    __device__ __forceinline__ Wide operator~() const { return {~lo, ~hi}; }
+    __device__ __forceinline__ Wide operator+(const Wide& o) const { return {lo + o.lo, hi + o.hi + (lo + o.lo < lo ? 1u : 0u)}; }
+    __device__ __forceinline__ Wide operator-() const { return ~*this + Wide{1, 0}; }
+    __device__ __forceinline__ bool operator==(const Wide& o) const { return lo == o.lo && hi == o.hi; }
+    __device__ __forceinline__ bool below(const Wide& o) const { return hi != o.hi ? hi < o.hi : lo < o.lo; }  // without signs
+    __device__ __noinline__ Wide operator*(const Wide& o) const {
+        const uint64_t a = lo & 0xFFFFFFFFu, b = lo >> 32, c = o.lo & 0xFFFFFFFFu, d = o.lo >> 32;
+        const uint64_t m = b * c + (a * c >> 32), n = a * d + (m & 0xFFFFFFFFu);
+        return {lo * o.lo, b * d + (m >> 32) + (n >> 32) + lo * o.hi + hi * o.lo};
+    }
+    __device__ __noinline__ Wide shl(uint32_t n) const { return n >= 64 ? Wide{0, lo << (n - 64)} : n ? Wide{lo << n, hi << n | lo >> (64 - n)} : *this; }
+    __device__ __noinline__ Wide shr(uint32_t n, bool keep_sign) const {
+        const uint64_t fill = keep_sign && negative() ? ~0ULL : 0ULL;
+        const uint64_t top = n % 64 ? hi >> n % 64 | fill << (64 - n % 64) : hi;
+        return n >= 64 ? Wide{top, fill} : n ? Wide{lo >> n | hi << (64 - n), top} : *this;
+    }
+    // Without signs; {0, 0} for a division by 0
+    __device__ __noinline__ Wide divided(const Wide& by, bool want_rest) const {
+        Wide q, r;
+        if (by == Wide{}) return q;
+        for (uint32_t bit = 128; bit-- > 0;) {
+            const bool carry = r.negative();
+            r = r.shl(1);
+            r.lo |= (bit >= 64 ? hi >> (bit - 64) : lo >> bit) & 1u;
+            if (!carry && r.below(by)) continue;
+            r = r + -by;
+            if (bit >= 64) q.hi |= 1ULL << (bit - 64); else q.lo |= 1ULL << bit;
+        }
+        return want_rest ? r : q;
+    }
+    // The 64 bits from the first one on, with all lost ones in the last: rounding that to float or double rounds the
+    // number itself. The number is this times 2^shift.
+    __device__ __noinline__ uint64_t leading(int& shift) const {
+        shift = 0;
+        if (hi == 0) return lo;
+        const uint32_t zeros = (uint32_t)__clzll((unsigned long long)hi);
+        shift = 64 - (int)zeros;
+        const Wide top = shl(zeros);
+        return top.hi | (top.lo ? 1u : 0u);
+    }
+    __device__ static __noinline__ Wide from(double f) {
+        uint64_t bits;
+        memcpy(&bits, &f, 8);
+        const int e = (int)(bits >> 52 & 0x7FF) - 1075;
+        Wide w{(bits & 0xFFFFFFFFFFFFFULL) | 1ULL << 52, 0};
+        if (e < -52) return Wide{};
+        w = e < 0 ? w.shr((uint32_t)-e, false) : e < 128 ? w.shl((uint32_t)e) : Wide{};
+        return bits >> 63 ? -w : w;
+    }
+};
+
+// Value of a constant expression that ConstEval cannot do, with its C type.
 struct NumVal {
     double  f = 0.0;
     int64_t i = 0;
-    uint8_t ct = 0; // as ConstEval::last_ct; 4=float, 5=double or long double
+    uint8_t ct = 0; // as ConstEval::last_ct; 4=float, 5=double or long double, 6=__int128, 7=unsigned __int128
+    bool    cx = false;  // a complex number with parts of this type
+    double  im = 0.0;
+    uint64_t hi = 0;     // of __int128: the other half
 
-    __device__ __forceinline__ bool is_fp() const { return ct >= 4; }
-    __device__ __forceinline__ double to_f64() const { return ct >= 4 ? f : ct == 3 ? (double)(uint64_t)i : (double)i; }
-    __device__ __forceinline__ float  to_f32() const { return ct >= 4 ? (float)f : ct == 3 ? (float)(uint64_t)i : (float)i; }
-    __device__ __forceinline__ bool   truth() const { return ct >= 4 ? f != 0.0 : i != 0; }
+    __device__ __forceinline__ bool is_fp() const { return ct == 4 || ct == 5; }
+    __device__ __forceinline__ bool is_wide() const { return ct >= 6; }
+    __device__ __forceinline__ bool is_unsigned() const { return ct == 1 || ct == 3 || ct == 7; }
+    __device__ __forceinline__ Wide wide() const { return is_wide() ? Wide{(uint64_t)i, hi} : is_fp() ? Wide::from(f) : Wide{(uint64_t)i, i < 0 && !is_unsigned() ? ~0ULL : 0ULL}; }
+    __device__ __forceinline__ double to_f64() const { return is_fp() ? f : is_wide() ? wide_to(false) : ct == 3 ? (double)(uint64_t)i : (double)i; }
+    __device__ __forceinline__ float  to_f32() const { return is_fp() ? (float)f : is_wide() ? (float)wide_to(true) : ct == 3 ? (float)(uint64_t)i : (float)i; }
+    __device__ __forceinline__ bool   truth() const { return is_fp() ? f != 0.0 || (cx && im != 0.0) : i != 0 || (is_wide() && hi != 0); }
     __device__ __forceinline__ int64_t to_i64() const {
-        if (ct < 4) return i;
+        if (!is_fp()) return i;
         if (f > -9223372036854775808.0 && f < 9223372036854775808.0) return (int64_t)f;
         if (f >= 9223372036854775808.0 && f < 18446744073709551616.0) return (int64_t)(uint64_t)f;
         return -9223372036854775807LL - 1LL;
+    }
+    __device__ __noinline__ double wide_to(bool f32) const {
+        Wide w = wide();
+        const bool minus = ct == 6 && w.negative();
+        if (minus) w = -w;
+        int shift = 0;
+        const uint64_t top = w.leading(shift);
+        const double d = ldexp(f32 ? (double)(float)top : (double)top, shift);
+        return minus ? -d : d;
+    }
+    __device__ __forceinline__ void set(const Wide& w) { i = (int64_t)w.lo; hi = w.hi; }
+    __device__ __noinline__ void negate() {
+        if (is_fp()) { f = -f; if (cx) im = -im; }
+        else if (is_wide()) set(-wide());
+        else ConstEval::ce_apply_unary(31, i, ct);
+    }
+    __device__ __noinline__ bool invert() {  // ~, which is the conjugate for complex numbers
+        if (is_fp()) { im = -im; return cx; }
+        if (is_wide()) set(~wide());
+        else ConstEval::ce_apply_unary(32, i, ct);
+        return true;
     }
 };
 
@@ -2265,19 +2373,28 @@ __device__ __forceinline__ NumVal num_literal(uint8_t k, uint64_t raw, uint16_t 
         memcpy(&v.f, &raw, 8);
         v.ct = (flags & TF_FLOAT32) ? 4 : 5;
         if (v.ct == 4) v.f = (double)(float)v.f;
-        if (neg) v.f = -v.f;
+        if (flags & TF_IMAG) { v.im = v.f; v.f = 0.0; v.cx = true; }
     } else {
         v.i = (int64_t)raw;
         v.ct = (k == TK_CHAR) ? ((flags & TF_CHAR32) ? 1 : 0) : ConstEval::ce_int_lit_ct(raw, flags);
-        if (neg) ConstEval::ce_apply_unary(31, v.i, v.ct);
     }
+    if (neg) v.negate();
     return v;
 }
 
-// Conversion to an arithmetic or pointer type; false for any other type.
+// Conversion to an arithmetic or pointer type; false for any other type. A size of 0 stands for the usual one.
 static __device__ __noinline__ bool num_cast(NumVal& v, uint8_t kind, uint32_t size) {
-    if (kind == TY_F32)                   { v.f = (double)v.to_f32(); v.ct = 4; return true; }
-    if (kind == TY_F64 || kind == TY_F80) { v.f = v.to_f64(); v.ct = 5; return true; }
+    if (kind == TY_COMPLEX) {
+        const bool f32 = size == 8;
+        const double im = v.cx ? v.im : 0.0;
+        v.f = f32 ? (double)v.to_f32() : v.to_f64();
+        v.im = f32 ? (double)(float)im : im;
+        v.ct = f32 ? 4 : 5; v.cx = true;
+        return true;
+    }
+    if (kind == TY_I128 || kind == TY_U128) { v.set(v.wide()); v.ct = kind == TY_I128 ? 6 : 7; v.cx = false; return true; }
+    if (kind == TY_F32)                   { v.f = (double)v.to_f32(); v.ct = 4; v.cx = false; return true; }
+    if (kind == TY_F64 || kind == TY_F80) { v.f = v.to_f64(); v.ct = 5; v.cx = false; return true; }
     int64_t i = (kind == TY_BOOL) ? (v.truth() ? 1 : 0) : v.to_i64();
     uint8_t ct = 0;
     switch (kind) {
@@ -2293,18 +2410,115 @@ static __device__ __noinline__ bool num_cast(NumVal& v, uint8_t kind, uint32_t s
         case TY_ENUM: if (size >= 8) ct = 2; else i = (int32_t)i; break;
         default: return false;
     }
-    v.i = i; v.ct = ct;
+    v.i = i; v.ct = ct; v.cx = false;
     return true;
+}
+
+// The type of a value as one number that grows with the rank of the type, and conversion to the type of such a number.
+// Complex types are those of their parts with 16 more.
+__device__ __forceinline__ uint8_t num_rank(uint8_t ct, bool cx) { return (uint8_t)((ct == 4 || ct == 5 ? ct + 4 : ct) + (cx ? 16 : 0)); }
+__device__ __forceinline__ uint8_t num_common(uint8_t a, uint8_t b) {
+    const uint8_t cx = (uint8_t)((a | b) & 16), x = a & 15, y = b & 15;
+    return (uint8_t)((x > y ? x : y) | cx);
+}
+static __device__ __noinline__ void num_to_rank(NumVal& v, uint8_t rank) {
+    const uint8_t r = rank & 15;
+    if (rank & 16) num_cast(v, TY_COMPLEX, r == 8 ? 8 : 16);
+    else num_cast(v, r == 9 ? TY_F64 : r == 8 ? TY_F32 : r == 7 ? TY_U128 : r == 6 ? TY_I128 : r == 3 ? TY_U64 : r == 2 ? TY_I64 : r == 1 ? TY_U32 : TY_I32, 0);
+}
+
+static __device__ __noinline__ bool num_wide_binary(uint8_t bop, NumVal& l, const NumVal& r) {
+    if (bop == 7 || bop == 8) {
+        const uint32_t n = (uint32_t)r.i;
+        if (l.is_wide()) l.set(bop == 7 ? l.wide().shl(n & 127) : l.wide().shr(n & 127, l.ct == 6));
+        else ConstEval::ce_apply_binary(bop, l.i, l.ct, r.i, 0);
+        return true;
+    }
+    const uint8_t ct = l.ct > r.ct ? l.ct : r.ct;
+    Wide a = l.wide(), b = r.wide();
+    if (bop >= 9 && bop <= 14) {
+        if (ct == 6) { a.hi ^= 1ULL << 63; b.hi ^= 1ULL << 63; }  // the order of the numbers with a sign
+        const bool less = a.below(b), more = b.below(a);
+        l.i = (bop == 9) ? less : (bop == 10) ? !more : (bop == 11) ? more : (bop == 12) ? !less : (bop == 13) ? a == b : !(a == b);
+        l.ct = 0;
+        return true;
+    }
+    Wide x;
+    switch (bop) {
+        case 2:  x = a * b; break;
+        case 3: case 4: {
+            const bool na = ct == 6 && a.negative(), nb = ct == 6 && b.negative();
+            x = (na ? -a : a).divided(nb ? -b : b, bop == 4);
+            if (bop == 4 ? na : na != nb) x = -x;
+            break;
+        }
+        case 5:  x = a + b; break;
+        case 6:  x = a + -b; break;
+        case 15: x = {a.lo & b.lo, a.hi & b.hi}; break;
+        case 16: x = {a.lo ^ b.lo, a.hi ^ b.hi}; break;
+        case 17: x = {a.lo | b.lo, a.hi | b.hi}; break;
+        default: return false;
+    }
+    l.set(x); l.ct = ct;
+    return true;
+}
+
+// As in FuncCompiler::emit_complex_op: a real operand is not made complex first, but for the divisor of a complex number.
+static __device__ __noinline__ bool num_complex_binary(uint8_t bop, NumVal& l, const NumVal& r) {
+    const bool f32 = l.ct != 5 && r.ct != 5;
+    const double a = f32 ? (double)l.to_f32() : l.to_f64(), c = f32 ? (double)r.to_f32() : r.to_f64();
+    const double b = l.cx ? l.im : 0.0, d = r.cx ? r.im : 0.0;
+    if (bop == 13 || bop == 14) { l.i = (a == c && b == d) == (bop == 13); l.ct = 0; l.cx = false; return true; }
+    double x, y;
+    auto part = [&](double v) { return f32 ? (double)(float)v : v; };
+    if (bop == 5) { x = a + c; y = !l.cx ? d : !r.cx ? b : b + d; }
+    else if (bop == 6) { x = a - c; y = !l.cx ? -d : !r.cx ? b : b - d; }
+    else if (bop == 2) {
+        if (!l.cx) { x = a * c; y = a * d; }
+        else if (!r.cx) { x = a * c; y = b * c; }
+        else { x = part(a * c) - part(b * d); y = part(a * d) + part(b * c); }
+    } else if (bop == 3 && !r.cx) { x = a / c; y = b / c; }
+    else if (bop == 3) {  // by the greater part of the divisor first, so that nothing overflows on the way
+        if (fabs(c) >= fabs(d)) { const double q = d / c, n = c + d * q; x = (a + b * q) / n; y = (b - a * q) / n; }
+        else { const double q = c / d, n = c * q + d; x = (a * q + b) / n; y = (b * q - a) / n; }
+    } else return false;
+    l.f = part(x); l.im = part(y); l.ct = f32 ? 4 : 5; l.cx = true;
+    return true;
+}
+
+// Writes a number as an object of a type. What a long double does not use is left as it is: 0.
+__device__ __forceinline__ void store_number(uint8_t* to, uint8_t kind, uint32_t size, const NumVal& v) {
+    const bool complex = kind == TY_COMPLEX;
+    if (kind == TY_F32 || (complex && size == 8)) {
+        const float parts[2] = {v.to_f32(), v.cx ? (float)v.im : 0.0f};
+        memcpy(to, parts, complex ? 8 : 4);
+    } else if (kind == TY_F64 || kind == TY_F80 || complex) {
+        const double re = v.to_f64(), im = v.cx ? v.im : 0.0;
+        memcpy(to, &re, 8);
+        if (complex) memcpy(to + size / 2, &im, 8);
+    } else if (kind == TY_I128 || kind == TY_U128) {
+        const Wide w = v.wide();
+        memcpy(to, &w.lo, 8);
+        memcpy(to + 8, &w.hi, 8);
+    } else {
+        const uint64_t u = (kind == TY_BOOL) ? (v.truth() ? 1 : 0) : (uint64_t)v.to_i64();
+        for (uint32_t b = 0; b < size && b < 8; b++) to[b] = (uint8_t)(u >> (b * 8));
+    }
 }
 
 // Operators as in ConstEval::eval_prec; false if there is no such operation.
 static __device__ __noinline__ bool num_binary(uint8_t bop, NumVal& l, const NumVal& r) {
     if (bop == 18 || bop == 19) {
         l.i = (bop == 18) ? (l.truth() && r.truth()) : (l.truth() || r.truth());
-        l.ct = 0;
+        l.ct = 0; l.cx = false;
         return true;
     }
-    if (!l.is_fp() && !r.is_fp()) { ConstEval::ce_apply_binary(bop, l.i, l.ct, r.i, r.ct); return true; }
+    if (l.cx || r.cx) return num_complex_binary(bop, l, r);
+    if (!l.is_fp() && !r.is_fp()) {
+        if (l.is_wide() || r.is_wide()) return num_wide_binary(bop, l, r);
+        ConstEval::ce_apply_binary(bop, l.i, l.ct, r.i, r.ct);
+        return true;
+    }
     const uint8_t ct = (l.ct == 5 || r.ct == 5) ? 5 : 4;
     const double a = (ct == 4) ? (double)l.to_f32() : l.to_f64();
     const double b = (ct == 4) ? (double)r.to_f32() : r.to_f64();
@@ -2322,7 +2536,7 @@ static __device__ __noinline__ bool num_binary(uint8_t bop, NumVal& l, const Num
     return true;
 }
 
-// Evaluates constant expressions that contain floating-point numbers. Slower than ConstEval, which is always tried first
+// Evaluates constant expressions that contain numbers for which NumVal is needed. Slower than ConstEval, which is always tried first
 // and which also does the parts without numbers (enumeration constants, sizeof, built-in functions).
 struct MixedConst {
     TokCursor& cur;
@@ -2335,15 +2549,29 @@ struct MixedConst {
         NumVal v;
         if (depth > DECL_DEPTH(32)) { failed = true; return v; }
         const uint8_t k = cur.kind();
-        if (k == TK_PLUS || k == TK_MINUS || k == TK_TILDE || k == TK_BANG || k == TK_EXTENSION) {
+        if (k == TK_PLUS || k == TK_MINUS || k == TK_TILDE || k == TK_BANG || k == TK_EXTENSION || k == TK_REAL || k == TK_IMAG) {
             cur.pos++; depth++;
             v = eval_unary();
             depth--;
-            if (k == TK_BANG) { v.i = !v.truth(); v.ct = 0; }
-            else if (k == TK_MINUS && v.is_fp()) v.f = -v.f;
-            else if (k == TK_MINUS) ConstEval::ce_apply_unary(31, v.i, v.ct);
-            else if (k == TK_TILDE && v.is_fp()) failed = true;
-            else if (k == TK_TILDE) ConstEval::ce_apply_unary(32, v.i, v.ct);
+            if (k == TK_BANG) { v.i = !v.truth(); v.ct = 0; v.cx = false; }
+            else if (k == TK_MINUS) v.negate();
+            else if (k == TK_TILDE && !v.invert()) failed = true;
+            else if (k == TK_REAL) v.cx = false;
+            else if (k == TK_IMAG) {
+                v.f = v.cx ? v.im : 0.0;
+                v.i = 0; v.hi = 0; v.cx = false;
+            }
+            return v;
+        }
+        if (k == TK_BUILTIN_COMPLEX) {
+            cur.pos++; depth++;
+            if (!cur.match(TK_LPAREN)) failed = true;
+            v = eval_cond();
+            if (!cur.match(TK_COMMA)) failed = true;
+            const NumVal im = failed ? NumVal{} : eval_cond();
+            if (!cur.match(TK_RPAREN) || !v.is_fp() || v.ct != im.ct) failed = true;
+            v.im = im.f; v.cx = true;
+            depth--;
             return v;
         }
         if (k == TK_FLOAT || k == TK_INT || k == TK_CHAR) {
@@ -2426,9 +2654,8 @@ struct MixedConst {
         if (!cur.match(TK_COLON)) failed = true;
         NumVal b = failed ? NumVal{} : eval_cond();
         depth--;
-        const uint8_t ct = a.ct > b.ct ? a.ct : b.ct;
         NumVal v = c.truth() ? a : b;
-        num_cast(v, ct == 5 ? TY_F64 : ct == 4 ? TY_F32 : ct == 3 ? TY_U64 : ct == 2 ? TY_I64 : ct == 1 ? TY_U32 : TY_I32, 0);
+        num_to_rank(v, num_common(num_rank(a.ct, a.cx), num_rank(b.ct, b.cx)));
         return v;
     }
 };
@@ -2468,7 +2695,7 @@ static __device__ __noinline__ bool num_eval_range(const uint8_t* kinds, const u
         if (op >= 200u) {
             if (vsp < 1) return false;
             NumVal& v = vst[vsp - 1];
-            if (op == 201u) { if (v.is_fp()) v.f = -v.f; else ConstEval::ce_apply_unary(31, v.i, v.ct); }
+            if (op == 201u) v.negate();
             else if (op != 200u) num_cast(v, op == 202u ? TY_I32 : op == 203u ? TY_F32 : TY_F64, 0);
             return true;
         }
@@ -3848,7 +4075,7 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
     uint16_t fl = 0, al = 0;
     bool has_void = false, has_bool = false, has_char = false, has_short = false;
     bool has_int = false, has_float = false, has_double = false;
-    bool has_signed = false, has_unsigned = false, has_int128 = false;
+    bool has_signed = false, has_unsigned = false, has_int128 = false, has_complex = false;
     int  long_cnt = 0;
     uint32_t custom_tid = UINT32_MAX;
     uint32_t lanes = 0;
@@ -3883,8 +4110,9 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
             case TK_REGISTER: fl |= SF_REGISTER; pos++; continue;
             case TK_CONST:    fl |= SF_CONST;   pos++; continue;
             case TK_VOLATILE: fl |= SF_VOLATILE; pos++; continue;
-            case TK_AUTO: case TK_RESTRICT: case TK_COMPLEX:
+            case TK_AUTO: case TK_RESTRICT:
                 pos++; continue;
+            case TK_COMPLEX:  has_complex = true; pos++; continue;
             case TK_VOID:     has_void = true; pos++; continue;
             case TK_BOOL:     has_bool = true; pos++; continue;
             case TK_CHAR_KW:  has_char = true; pos++; continue;
@@ -3896,7 +4124,7 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
             case TK_FLOAT64X: has_double = true; long_cnt = 1; pos++; continue;
             case TK_SIGNED:   has_signed = true; pos++; continue;
             case TK_UNSIGNED: has_unsigned = true; pos++; continue;
-            case TK_INT128:   has_int128 = true; pos++; continue;
+            case TK_INT128:   has_int128 = true; has_unsigned |= cur.src[__ldg(cur.offs + pos) + 2u] == 'u'; pos++; continue;
             case TK_BUILTIN_VA_LIST: custom_tid = TID_VA_LIST; pos++; continue;
             case TK_STRUCT:
             case TK_UNION: {
@@ -3987,7 +4215,7 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
                 // Only treat as typedef name if we haven't already seen a type specifier!
                 if (custom_tid == UINT32_MAX && !has_void && !has_bool && !has_char &&
                     !has_short && !has_int && !has_float && !has_double && !has_signed &&
-                    !has_unsigned && long_cnt == 0 && !has_int128) {
+                    !has_unsigned && long_cnt == 0 && !has_int128 && !has_complex) {
                     uint32_t off = __ldg(cur.offs + pos);
                     uint32_t len = __ldg(cur.lens + pos);
                     if (ltabs) {
@@ -4032,6 +4260,7 @@ done_specs:
     else if (has_int128) res_tid = has_unsigned ? TID_U128 : TID_I128;
     else if (long_cnt >= 1) res_tid = has_unsigned ? TID_U64 : TID_I64;
     else if (has_unsigned) res_tid = TID_U32;
+    if (has_complex) res_tid = has_float ? TID_C32 : has_double && long_cnt > 0 ? TID_C80 : TID_C64;
     if (lanes && res_tid >= TID_I8 && res_tid <= TID_F64) res_tid = tu_vec_tid(res_tid, lanes);
     if (fl & (SF_SEG_GS | SF_SEG_FS | SF_ATOMIC | SF_SPACE)) {
         if (res_tid < env.max_types && !env.types[res_tid].is_complete &&
@@ -4395,9 +4624,8 @@ static __device__ __noinline__ uint32_t parse_type_name(TokCursor& cur, TuEnv& e
 // ============================================================
 struct GlobalInitVal {
     int64_t  ival;
-    double   fval;
-    bool     is_float; // fval is valid
-    bool     is_u64;   // fval is the converted ival
+    NumVal   num;      // the same number with its type, if has_num
+    bool     has_num;
     bool     has_reloc;
     uint32_t reloc_target;
     uint8_t  reloc_tkind;
@@ -4467,8 +4695,8 @@ static __device__ __noinline__ bool chosen_value(const TokCursor& cur, TuEnv& en
         const uint32_t tid = resolve_expr_type_id(other, env, ltabs, depth + 1);
         if (tid != UINT32_MAX && ty_is_arith(env.types[tid])) {
             const TypeRec& t = env.types[tid];
-            const uint8_t o = t.kind == TY_F64 || t.kind == TY_F80 ? 5 : t.kind == TY_F32 ? 4 : t.size >= 8 ? (t.is_unsigned ? 3 : 2) : t.size == 4 && t.is_unsigned ? 1 : 0;
-            if (o > ct) ct = o;
+            const uint8_t o = ty_is_complex(t) ? (t.size == 8 ? 24 : 25) : ty_is_wide(t) ? (t.is_unsigned ? 7 : 6) : t.kind == TY_F64 || t.kind == TY_F80 ? 9 : t.kind == TY_F32 ? 8 : t.size >= 8 ? (t.is_unsigned ? 3 : 2) : t.size == 4 && t.is_unsigned ? 1 : 0;
+            ct = num_common(ct, o);
         }
         if (!yes) s = colon + 1;
         else if (empty) e = quest;
@@ -4708,12 +4936,9 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
             if (res.has_reloc) return res;
             part.pos = s;
             NumVal n = eval_const_num(part, env, ltabs, depth + 1);
-            if (n.ct > ct) ct = n.ct;
-            num_cast(n, ct == 5 ? TY_F64 : ct == 4 ? TY_F32 : ct == 3 ? TY_U64 : ct == 2 ? TY_I64 : ct == 1 ? TY_U32 : TY_I32, 0);
+            num_to_rank(n, num_common(ct, num_rank(n.ct, n.cx)));
             res.ival = n.to_i64();
-            res.is_float = n.is_fp() || n.ct == 3;
-            res.fval = n.to_f64();
-            res.is_u64 = n.ct == 3;
+            res.num = n; res.has_num = true;
             return res;
         }
     }
@@ -4855,8 +5080,7 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         while (outer_parens > 0 && cur.match(TK_RPAREN)) outer_parens--;
         uint8_t ak = cur.kind();
         if (outer_parens == 0 && (ak == TK_COMMA || ak == TK_RBRACE || ak == TK_SEMI || ak == TK_EOF)) {
-            res.is_float = true;
-            res.fval = n.f;
+            res.num = n; res.has_num = true;
             res.ival = n.to_i64();
             return res;
         }
@@ -4867,9 +5091,7 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
     const NumVal n = eval_const_num(cur, env, ltabs, depth + 1);
     if (names_object(cur, env, outer_save, cur.pos, ltabs)) env.decl_full |= 512u;
     res.ival = n.to_i64();
-    res.is_float = n.is_fp() || n.ct == 3;
-    res.fval = n.to_f64();
-    res.is_u64 = n.ct == 3;
+    res.num = n; res.has_num = true;
     return res;
 }
 
@@ -4887,19 +5109,9 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
         for (uint32_t i = 0; i < t.size; i++) dst[i] = 0;
         return;
     }
-    if (t.kind == TY_F32) {
-        float fv = v.is_u64 ? (float)(uint64_t)v.ival : v.is_float ? (float)v.fval : (float)v.ival;
-        uint32_t bits; memcpy(&bits, &fv, 4);
-        memcpy(dst, &bits, 4);
-    } else if (t.kind == TY_F64 || t.kind == TY_F80) {
-        double dv = v.is_float ? v.fval : (double)v.ival;
-        uint64_t bits; memcpy(&bits, &dv, 8);
-        memcpy(dst, &bits, 8);
-    } else {
-        uint64_t u = (uint64_t)v.ival;
-        if (t.kind == TY_BOOL) u = (v.is_float ? v.fval != 0.0 : u != 0) ? 1 : 0;
-        for (uint32_t i = 0; i < t.size && i < 8; i++) dst[i] = (uint8_t)((u >> (i * 8)) & 0xFF);
-    }
+    NumVal n = v.num;
+    if (!v.has_num) { n.i = v.ival; n.ct = 2; }
+    store_number(dst, t.kind, t.size, n);
 }
 
 // ============================================================
@@ -6214,27 +6426,7 @@ struct WarpDeclSmem {
 __device__ __forceinline__ void warp_store_numeric_val(
     uint8_t* dbase, uint32_t dcap, uint32_t eoff, uint8_t kind, uint32_t esz, const NumVal& v)
 {
-    if (!span_fits(eoff, esz, dcap)) return;
-    if (kind == TY_F32) {
-        float fv = v.to_f32();
-        uint32_t b32; memcpy(&b32, &fv, 4);
-        memcpy(dbase + eoff, &b32, 4);
-    } else if (kind == TY_F64 || kind == TY_F80) {
-        double dv = v.to_f64();
-        uint64_t b64; memcpy(&b64, &dv, 8);
-        memcpy(dbase + eoff, &b64, 8);
-    } else {
-        uint64_t u = (kind == TY_BOOL) ? (v.truth() ? 1 : 0) : (uint64_t)v.to_i64();
-        if (esz == 1)      dbase[eoff] = (uint8_t)u;
-        else if (esz == 2) {
-            if ((eoff & 1u) == 0) *(uint16_t*)(dbase + eoff) = (uint16_t)u;
-            else { dbase[eoff] = (uint8_t)u; dbase[eoff + 1] = (uint8_t)(u >> 8); }
-        } else if (esz == 4) {
-            uint32_t v32 = (uint32_t)u; memcpy(dbase + eoff, &v32, 4);
-        } else if (esz == 8) {
-            memcpy(dbase + eoff, &u, 8);
-        }
-    }
+    if (span_fits(eoff, esz, dcap)) store_number(dbase + eoff, kind, esz, v);
 }
 
 static __device__ __noinline__ void warp_exec_flat_numeric(
@@ -8297,7 +8489,7 @@ __device__ inline bool try_exec_fast_typedef_dev(
         if (pk == TK_SHORT) { hs = true; p++; continue; }
         if (pk == TK_INT_KW) { hi = true; p++; continue; }
         if (pk == TK_LONG) { lc++; p++; continue; }
-        if (pk == TK_INT128) { h128 = true; p++; continue; }
+        if (pk == TK_INT128) { h128 = true; hu |= ts.d_src[__ldg(ts.d_off + p) + 2u] == 'u'; p++; continue; }
         if (pk == TK_FLOAT_KW || pk == TK_FLOAT32) { hf = true; p++; continue; }
         if (pk == TK_DOUBLE || pk == TK_FLOAT64 || pk == TK_FLOAT32X) { hd = true; p++; continue; }
         if (pk == TK_FLOAT64X) { hd = true; lc = 1; p++; continue; }

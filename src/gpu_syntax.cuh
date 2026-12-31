@@ -36,14 +36,13 @@ struct SyntaxChecker {
     int      depth;
     int      in_params;
     int      in_block;
-    uint32_t complex_at;   // the last _Complex outside of functions
     int      in_loop;
     int      in_switch;
     bool     whole;        // check function bodies instead of skipping them
 
     enum Shape : uint8_t { PLAIN, FUNCTION, OTHER };
     enum Named : uint8_t { MUST, MAY, MUST_NOT };
-    struct Specs { bool type, is_typedef, any; uint8_t storage; };
+    struct Specs { bool type, is_typedef, any; uint8_t storage; bool complex_int; };
 
     // ---- Tokens. After an error there are none, so every loop ends.
     __device__ __forceinline__ uint8_t at(uint32_t p) const { return p < end ? __ldg(ts->d_kind + p) : (uint8_t)TK_EOF; }
@@ -226,7 +225,7 @@ struct SyntaxChecker {
     }
 
     // Everything before the declarators. The keywords of a type may come in any order, but not in any combination.
-    __device__ __noinline__ Specs specifiers() {
+    __device__ __noinline__ Specs specifier_list() {
         Specs s{false, false, false, 0};
         uint32_t seen = 0; // a bit for each keyword of a basic type
         int longs = 0, storage = 0;
@@ -274,9 +273,7 @@ struct SyntaxChecker {
                 case TK_DOUBLE:    bit = 1u << 7; break;
                 case TK_SIGNED:    bit = 1u << 8; break;
                 case TK_UNSIGNED:  bit = 1u << 9; break;
-                case TK_COMPLEX:
-                    if (in_block) { fail(SE_COMPLEX); return s; }
-                    complex_at = pos; bit = 1u << 10; break;
+                case TK_COMPLEX:   bit = 1u << 10; break;
                 case TK_INT128:    bit = 1u << 11; break;
                 case TK_FLOAT32: case TK_FLOAT64: case TK_FLOAT32X: case TK_FLOAT64X:
                     if (s.type && seen != 1u << 10) return s; // glibc: typedef float _Float32;
@@ -295,8 +292,15 @@ struct SyntaxChecker {
             if (all & SHORT) good = good && !(all & ~(SHORT | INT | SIGN | COMPLEX));
             if (!good) { fail(SE_TYPES); return s; }
             seen = all;
+            s.complex_int = (seen & COMPLEX) && ((seen & (1u << 2 | SHORT | INT | SIGN | 1u << 11)) || (seen & (LONG | 1u << 7)) == LONG);
             pos++; s.type = s.any = true;
         }
+    }
+    __device__ __forceinline__ Specs specifiers() {
+        const uint32_t from = pos;
+        const Specs s = specifier_list();
+        if (s.complex_int && error == SYNTAX_OK) { pos = from; fail(SE_COMPLEX); }
+        return s;
     }
     // `const x` is an int in old C, `foo x` and `const foo x` name an unknown type.
     __device__ __noinline__ bool has_type(const Specs& s) {
@@ -437,11 +441,9 @@ struct SyntaxChecker {
         if (match(TK_SEMI) || pragma()) return;
         if (kind() == TK_ASM) { asm_statement(); return; }
         const uint32_t first = pos;
-        complex_at = UINT32_MAX;
         while (kind() == TK_EXTENSION) pos++;
         if (kind() == TK_STATIC_ASSERT) { static_assertion(); return; }
         const Specs s = specifiers();
-        if (kind() == TK_SEMI && complex_at != UINT32_MAX) { pos = complex_at; fail(SE_COMPLEX); return; }
         if (match(TK_SEMI)) return;
         if (!s.type) {
             const uint8_t next = at(pos + 1);
@@ -454,7 +456,6 @@ struct SyntaxChecker {
         asm_label();
         attributes();
         const bool definition = shape == FUNCTION && !s.is_typedef && (kind() == TK_LBRACE || declaration_at(pos));
-        if (complex_at != UINT32_MAX && (definition || shape != FUNCTION) && error == SYNTAX_OK) { pos = complex_at; fail(SE_COMPLEX); return; }
         if (definition) {
             while (kind() != TK_LBRACE && declaration_at(pos)) { in_block++; local_declaration(); in_block--; } // f(a) int a; {...}
             if (kind() != TK_LBRACE) { fail(SE_EXPECTED, TK_LBRACE); return; }
@@ -514,7 +515,7 @@ struct SyntaxChecker {
         for (;;) {
             const uint8_t k = kind();
             switch (k) {
-                case TK_PLUS: case TK_MINUS: case TK_TILDE: case TK_BANG: case TK_STAR: case TK_AMP: case TK_INC: case TK_DEC: case TK_EXTENSION:
+                case TK_PLUS: case TK_MINUS: case TK_TILDE: case TK_BANG: case TK_STAR: case TK_AMP: case TK_INC: case TK_DEC: case TK_EXTENSION: case TK_REAL: case TK_IMAG:
                     pos++; continue;
                 case TK_LAND: // the address of a label
                     pos++;
@@ -772,9 +773,15 @@ __device__ inline bool syntax_number(const char* s, uint32_t n) {
     if (!real && !hex && !binary && s[0] == '0' && high > 7) return false;
     if (real) {
         if (i == n) return true;
-        const char l = (char)(s[i++] | 32);
+        char l = (char)(s[i++] | 32);
+        const bool imaginary = l == 'i' || l == 'j';  // before or behind the letter of the type
+        if (imaginary) {
+            if (i == n) return true;
+            l = (char)(s[i++] | 32);
+        }
         if (l == 'f') { while (i < n && s[i] >= '0' && s[i] <= '9') i++; if (i < n && s[i] == 'x') i++; }
         else if (l != 'l' && l != 'q' && l != 'w' && l != 'd') return false;
+        if (!imaginary && i < n && ((s[i] | 32) == 'i' || (s[i] | 32) == 'j')) i++;
         return i == n;
     }
     bool u = false, l = false;
@@ -803,7 +810,7 @@ __global__ void k_syntax_characters(TokenStreamSoA ts, const TuDesc* __restrict_
             break;
         }
         if (mine == SYNTAX_OK && (k == TK_INT || k == TK_FLOAT) && !syntax_number(ts.d_src + from, __ldg(ts.d_len + t)))
-            mine = ((uint64_t)t << 16) | SE_NUMBER;
+            mine = ((uint64_t)t << 16) | (k == TK_INT && ((ts.d_src[from + __ldg(ts.d_len + t) - 1u] | 32) == 'i' || (ts.d_src[from + __ldg(ts.d_len + t) - 1u] | 32) == 'j') ? SE_COMPLEX : SE_NUMBER);
     }
     if (mine != SYNTAX_OK) atomicMin(d_first + tu, (unsigned long long)mine);
 }
