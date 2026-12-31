@@ -2,6 +2,7 @@
 #include "host_diag.hpp"
 #include "host_vfs.hpp"
 #include "host_eh.hpp"
+#include "host_link.hpp"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -62,6 +63,7 @@ struct CliOpts {
     std::vector<std::string> inputs;
     std::vector<std::string> link_inputs;
     std::vector<std::string> link_flags;
+    bool own_linker = false, other_linker = false;   // -fuse-ld=
     bool openmp = false;
     std::vector<std::string> inc_dirs;
     std::vector<std::string> defines;
@@ -140,6 +142,8 @@ static void print_usage(FILE* fp) {
         "  -D<name[=val]>         Define preprocessor macro\n"
         "  -include <header>      Force-include header before compilation\n"
         "  -l<lib>, -L<dir>       Pass library / search path to linker\n"
+        "  -static                Make a program that needs no library, with gpucc's own linker\n"
+        "  -fuse-ld=<linker>      gpucc: that linker or none; others are passed to the system's C compiler\n"
         "  --sysroot=<dir>        Take the target's C library from <dir>\n"
         "  --profile              Print per-stage GPU pipeline timings\n"
         "  -h, --help             Show this help message\n"
@@ -239,6 +243,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
         else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") { opt.is_c11 = true; }
         else if ((a == "-l" || a == "-L") && i + 1 < argc) { opt.link_flags.push_back(a + argv[++i]); }
+        else if (a.rfind("-fuse-ld=", 0) == 0) { opt.own_linker = a == "-fuse-ld=gpucc"; opt.other_linker = !opt.own_linker; if (opt.other_linker) opt.link_flags.push_back(a); }
         else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
                  a == "-pthread" || a == "-static" || a == "-static-pie" || a == "-pie" || a == "-no-pie" || a == "-shared" || a == "-s" ||
                  a == "-nostdlib" || a == "-nostartfiles" || a == "-nodefaultlibs" || a == "-rdynamic") {
@@ -1488,6 +1493,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     if (!daemon && !had_clean_exit) set_env("GPUCC_CLEAN_EXIT", "1");
     int rc = 0;
     std::vector<std::string> objs;
+    std::unordered_map<std::string, std::string> sources;
     bool any_cxx = false;
     for (int cxx = 0; cxx < 2 && rc == 0; cxx++) {   // C and C++ files have different macros, so each kind is a run
         CliOpts part = comp_opt;
@@ -1504,6 +1510,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         for (uint32_t i = 0; i < (uint32_t)part.inputs.size(); i++) {
             std::string full, rel;
             make_obj_names(part.inputs[i], part.out_dir, i, stem_counts[fast_stem(part.inputs[i])] > 1, ".o", full, rel);
+            sources[full] = part.inputs[i];
             objs.push_back(std::move(full));
         }
     }
@@ -1516,13 +1523,28 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         for (const auto& li : opt.link_inputs) args.push_back(li);
         args.push_back("-o");
         args.push_back(exe_out);
-        if (!opt.sysroot.empty()) args.push_back("--sysroot=" + opt.sysroot);
-        for (const auto& lf : opt.link_flags) args.push_back(lf);
-        if (any_cxx) for (const char* l : {"-lstdc++", "-lm", "-ldl"}) args.push_back(l);
-        rc = host_os::run_first(host_os::linkers(), args);
-        if (rc < 0) {
-            fprintf(stderr, "gpucc: no C compiler for x86-64 Linux found to link with; use -c, or name one in GPUCC_CC\n");
+        // Static programs are gpucc's own work, unless an option needs another linker or the user names one.
+        const std::string* unknown = nullptr;
+        for (const auto& lf : opt.link_flags) if (!unknown && !linker::knows(lf)) unknown = &lf;
+        const bool is_static = opt.own_linker || std::find(opt.link_flags.begin(), opt.link_flags.end(), "-static") != opt.link_flags.end();
+        if (opt.own_linker && unknown) {
+            fprintf(stderr, "gpucc: gpucc's linker makes static programs and does not know this option: %s\n", unknown->c_str());
             rc = 1;
+        } else if (is_static && !unknown && !opt.other_linker && (opt.own_linker || !getenv("GPUCC_CC"))) {
+            linker::Job job;
+            job.args.assign(args.begin(), args.end() - 2);
+            for (const auto& lf : opt.link_flags) job.args.push_back(lf);
+            job.sources = std::move(sources); job.out = exe_out; job.sysroot = opt.sysroot; job.cxx = any_cxx; job.openmp = opt.openmp;
+            rc = linker::link(job);
+        } else {
+            if (!opt.sysroot.empty()) args.push_back("--sysroot=" + opt.sysroot);
+            for (const auto& lf : opt.link_flags) args.push_back(lf);
+            if (any_cxx) for (const char* l : {"-lstdc++", "-lm", "-ldl"}) args.push_back(l);
+            rc = host_os::run_first(host_os::linkers(), args);
+            if (rc < 0) {
+                fprintf(stderr, "gpucc: no C compiler for x86-64 Linux found to link with; use -static or -c, or name one in GPUCC_CC\n");
+                rc = 1;
+            }
         }
     }
 

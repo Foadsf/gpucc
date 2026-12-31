@@ -228,6 +228,14 @@ static void files() {
         CHECK(!none && !none.is_open());
     }
     CHECK(!fs::create_directory(d / "x" / "y", ec) && ec);
+    {
+        std::set<std::string> found;
+        for (const auto& e : fs::directory_iterator(d / "a")) found.insert(e.path().filename().string() + (e.is_directory() ? "/" : ""));
+        CHECK(found.size() == 2 && found.count("b/") && found.count("t.txt"));
+        int empty = 0;
+        for (fs::directory_iterator i(d / "a" / "b", ec), e; !ec && i != e; i.increment(ec)) empty++;
+        CHECK(empty == 0 && !ec && fs::directory_iterator(d / "none", ec) == fs::directory_iterator() && ec);
+    }
     CHECK(fs::weakly_canonical(d / "a" / ".." / "a" / "new" / "." / "z", ec) == fs::canonical(d) / "a/new/z" && !ec);
     CHECK(fs::remove_all(d, ec) == 4 && !ec && !fs::exists(d));
     fs::path p = "/usr/lib/x.tar.gz";

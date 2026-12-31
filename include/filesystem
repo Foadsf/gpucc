@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
+#include <iterator>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -160,6 +162,56 @@ inline path weakly_canonical(const path& p, error_code& e) {
     }
 }
 inline path weakly_canonical(const path& p) { error_code e; const path r = weakly_canonical(p, e); __check("weakly_canonical", p, e); return r; }
+// The names in a directory, in the order of the system. Copies share their place, as the standard says.
+class directory_entry {
+    std::filesystem::path p;
+public:
+    directory_entry() {}
+    explicit directory_entry(const std::filesystem::path& q) : p(q) {}
+    const std::filesystem::path& path() const { return p; }
+    bool exists() const { return filesystem::exists(p); }
+    bool is_directory() const { return filesystem::is_directory(p); }
+    bool is_regular_file() const { return filesystem::is_regular_file(p); }
+    uintmax_t file_size() const { return filesystem::file_size(p); }
+};
+class directory_iterator {
+    struct open_dir { DIR* d; path at; directory_entry e; ~open_dir() { closedir(d); } };
+    shared_ptr<open_dir> o;
+public:
+    typedef directory_entry value_type;
+    typedef const directory_entry* pointer;
+    typedef const directory_entry& reference;
+    typedef ptrdiff_t difference_type;
+    typedef input_iterator_tag iterator_category;
+    directory_iterator() {}
+    directory_iterator(const path& p, error_code& e) {
+        e.clear();
+        DIR* d = opendir(p.c_str());
+        if (!d) { e.assign(errno); return; }
+        o = make_shared<open_dir>();
+        o->d = d; o->at = p;
+        increment(e);
+    }
+    explicit directory_iterator(const path& p) { error_code e; *this = directory_iterator(p, e); __check("directory_iterator", p, e); }
+    directory_iterator& increment(error_code& e) {
+        e.clear();
+        for (;;) {
+            errno = 0;
+            struct dirent* q = readdir(o->d);
+            if (!q) { if (errno) e.assign(errno); o.reset(); return *this; }
+            if (strcmp(q->d_name, ".") == 0 || strcmp(q->d_name, "..") == 0) continue;
+            o->e = directory_entry(o->at / q->d_name);
+            return *this;
+        }
+    }
+    directory_iterator& operator++() { error_code e; increment(e); __check("directory_iterator", path(), e); return *this; }
+    reference operator*() const { return o->e; }
+    pointer operator->() const { return &o->e; }
+    friend bool operator==(const directory_iterator& a, const directory_iterator& b) { return a.o == b.o; }
+    friend bool operator!=(const directory_iterator& a, const directory_iterator& b) { return !(a.o == b.o); }
+};
+inline directory_iterator begin(directory_iterator i) { return i; }
+inline directory_iterator end(const directory_iterator&) { return directory_iterator(); }
 inline path temp_directory_path() { const char* t = getenv("TMPDIR"); return path(t && *t ? t : "/tmp"); }
 }
 }

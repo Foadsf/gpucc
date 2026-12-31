@@ -1,6 +1,7 @@
 #!/bin/sh
 # All tests that need a Linux machine with a C compiler and its libraries:  sh scripts/test.sh GPUCC [OUTPUT_DIR]
 # ARCHS="A D" runs only some code generators, DEPTH=200 nests C++ templates less deeply, for cards with a small stack.
+# LINK=-static links all programs with gpucc's own linker; without it, CC links.
 # CC links with gpucc's objects, so both must agree on calls, thread-local variables and OpenMP.
 gpucc=$1
 out=${2:-test-out}
@@ -17,14 +18,15 @@ check() {
   else echo "FAILED  $name"; tail -n 20 "$out/$name.log"; : > "$out/$name.failed"; fi
 }
 # program NAME ARGUMENTS...: compiles, links and runs
-program() { p=$1; shift; "$gpucc" "$@" -lm -pthread -o "$out/$p" && "$out/$p"; }
+program() { p=$1; shift; "$gpucc" "$@" $LINK -lm -pthread -o "$out/$p" && "$out/$p"; }
 threads() { for n in 1 2 4 13; do OMP_NUM_THREADS=$n "$1" || return 1; done; }
-openmp() { "$gpucc" "--arch=$1" -fopenmp tests/openmp.c -o "$out/openmp$1" && threads "$out/openmp$1"; }
+openmp() { "$gpucc" "--arch=$1" -fopenmp tests/openmp.c $LINK -o "$out/openmp$1" && threads "$out/openmp$1"; }
 # Half of the program by gpucc and half by CC, both ways, with addresses that are fixed and that are not.
 tls() {
   "$gpucc" "--arch=$1" -c -DOTHER tests/tls.c -o "$out/tls$1a.o" && "$gpucc" "--arch=$1" -c tests/tls.c -o "$out/tls$1b.o" &&
   "$cc" -w -c -DOTHER tests/tls.c -o "$out/tls$1c.o" && "$cc" -w -c tests/tls.c -o "$out/tls$1d.o" || return 1
   for pair in "a b" "a d" "c b"; do for how in -pie -no-pie; do
+    [ -z "$LINK" ] || { "$gpucc" $LINK "$out/tls$1${pair% *}.o" "$out/tls$1${pair#* }.o" -pthread -o "$out/tls$1" && "$out/tls$1" || return 1; }
     "$cc" $how "$out/tls$1${pair% *}.o" "$out/tls$1${pair#* }.o" -pthread -o "$out/tls$1" && "$out/tls$1" || return 1
   done; done
 }
@@ -36,11 +38,12 @@ cxx() {
   done
   for pair in "1 1" "1 2" "2 1"; do
     "$cxx" "$out/abi$1defs.${pair% *}.o" "$out/abi$1uses.${pair#* }.o" -o "$out/abi$1" && "$out/abi$1" || return 1
+    [ -z "$LINK" ] || { "$gpucc" $LINK "$out/abi$1defs.${pair% *}.o" "$out/abi$1uses.${pair#* }.o" -lstdc++ -lm -o "$out/abi$1" && "$out/abi$1" || return 1; }
   done
 }
 # SYCL on this processor, so without any driver; scripts/hpc.sh runs the same programs on devices
 sycl() {
-  for f in tests/sycl/*.cpp; do n=$(basename "$f" .cpp); "$gpucc" "--arch=$1" "$f" -o "$out/sycl-$n$1" && GPUCC_SYCL=host "$out/sycl-$n$1" || return 1; done
+  for f in tests/sycl/*.cpp; do n=$(basename "$f" .cpp); "$gpucc" "--arch=$1" "$f" $LINK -o "$out/sycl-$n$1" && GPUCC_SYCL=host "$out/sycl-$n$1" || return 1; done
 }
 refused() {
   n=0
@@ -75,6 +78,7 @@ check kernel_features program kernel_features -D__GNUC__=13 -funsigned-char test
 check asm program asm tests/asm_torture.c &
 check asm_file_scope program asm_file_scope tests/asm_file_scope.c &
 check refused_kernels refused_kernels &
+check link sh scripts/link.sh "$gpucc" "$out" &
 wait
 for a in ${ARCHS:-A B C D}; do
   asm=-DNO_ASM; [ $a = D ] && asm=

@@ -74,11 +74,16 @@ right place.
 the host code, for the system's compiler. `chevron --host` turns kernel definitions into declarations for the second part.
 `scripts/bootstrap.sh` needs no division: gpucc compiles every file whole, three stages are compared.
 
+**Linking.** `host_link.hpp` reads objects and archives, settles which definition of each name counts (archive members come in when
+a name is still missing), lays out three segments, and applies the relocations. Accesses through tables become direct ones, since
+nothing moves in a static program.
+
 ## 5. Source Layout
 
 ```text
 src/
 ├── main.cu                 # CLI, auto-linker, resident --daemon driver, wave scheduler
+├── host_link.hpp           # Linker for static x86-64 ELF programs
 ├── gpucc_client.c          # Zero-CUDA pure-C thin client for daemon mode
 ├── common.cuh              # Shared SoA token structs, GpuVfs, TuDesc, DFA monoid
 ├── compiler_api.hpp        # Frontend/backend interface & ABI flags
