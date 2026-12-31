@@ -21,6 +21,12 @@ check() {
 program() { p=$1; shift; "$gpucc" "$@" $LINK -lm -pthread -o "$out/$p" && "$out/$p"; }
 threads() { for n in 1 2 4 13; do OMP_NUM_THREADS=$n "$1" || return 1; done; }
 openmp() { "$gpucc" "--arch=$1" -fopenmp tests/openmp.c $LINK -o "$out/openmp$1" && threads "$out/openmp$1"; }
+# The runtime library: the one that -fopenmp links here, which is GNU's if that is installed, and gpucc's own
+openmp_runtime() {
+  "$gpucc" "--arch=$1" -fopenmp tests/openmp_runtime.c $LINK -o "$out/omprt$1" && threads "$out/omprt$1" || return 1
+  "$gpucc" -c include/support/openmp.c -o "$out/omprt$1.o" || return 1   # always by generator D, as when the linker needs it
+  for t in openmp openmp_runtime; do "$gpucc" "--arch=$1" -fopenmp tests/$t.c "$out/omprt$1.o" $LINK -o "$out/omprt$1" && threads "$out/omprt$1" || return 1; done
+}
 # Half of the program by gpucc and half by CC, both ways, with addresses that are fixed and that are not.
 tls() {
   "$gpucc" "--arch=$1" -c -DOTHER tests/tls.c -o "$out/tls$1a.o" && "$gpucc" "--arch=$1" -c tests/tls.c -o "$out/tls$1b.o" &&
@@ -146,6 +152,7 @@ for a in ${ARCHS:-A B C D}; do
   [ $a = D ] && check "sycl-$a" sycl $a &
   wait
   check "openmp-$a" openmp $a
+  check "openmp-runtime-$a" openmp_runtime $a
   check "vla-openmp-$a" program "vla-openmp-$a" --arch=$a -fopenmp tests/portable/vla.c
   check "align-openmp-$a" program "align-openmp-$a" --arch=$a -fopenmp tests/portable/align.c
 done

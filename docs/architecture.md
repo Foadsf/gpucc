@@ -76,7 +76,7 @@ the host code, for the system's compiler. `chevron --host` turns kernel definiti
 
 **Linking.** `host_link.hpp` reads objects and archives, settles which definition of each name counts (archive members come in when
 a name is still missing), lays out three segments, and applies the relocations. Accesses through tables become direct ones, since
-nothing moves in a static program. When names are missing that libgcc or libstdc++ would have, `support_for` says which files of
+nothing moves in a static program. When names are missing that libgcc, libstdc++ or libgomp would have, `support_for` says which files of
 `include/support` have them, and `main.cu` compiles those.
 
 ## 5. Source Layout
@@ -113,7 +113,7 @@ src/
 ├── host_asm_emit.hpp       # Mini-GAS formatter & fallback driver
 ├── host_eh.hpp             # Tables for exceptions (.eh_frame, .gcc_except_table)
 ├── host_diag.hpp           # Error messages with the line of the source
-├── host_omp.hpp            # OpenMP: rewrites C with #pragma omp into calls of libgomp
+├── host_omp.hpp            # OpenMP: rewrites C with #pragma omp into calls of libgomp's functions
 ├── host_os.hpp             # Files, processes and pipes on Linux, Windows, macOS and FreeBSD
 └── host_elf_merge.hpp      # In-memory ELF64 relocatable object merger
 ```

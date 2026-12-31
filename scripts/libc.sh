@@ -23,6 +23,10 @@ for f in tests/c99_torture.c tests/asm_torture.c tests/asm_file_scope.c tests/as
 done
 # The library by another name
 [ "$2" = -mmusl ] || { (cd "$out" && "$gpucc" -static --sysroot=../libc/musl "$OLDPWD/tests/c99_torture.c" -o relative && ./relative > /dev/null) && echo "ok      --sysroot with .." || bad "--sysroot with .."; }
+# OpenMP with gpucc's own runtime library
+for n in openmp openmp_runtime; do
+  build "o-$n" -fopenmp tests/$n.c && for t in 1 4 9; do OMP_NUM_THREADS=$t "$out/o-$n" > "$out/o-$n.txt" 2>&1 || break; done && echo "ok      $(tail -n 1 "$out/o-$n.txt")" || { bad "$n"; tail -n 5 "$out/o-$n.txt"; }
+done
 # C++: new, exceptions and type_info are gpucc's own too
 for f in tests/cxx/*.cpp; do
   n=$(basename "$f" .cpp)

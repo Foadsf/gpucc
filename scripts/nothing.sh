@@ -4,14 +4,15 @@
 [ -x "$1" ] || { echo "usage: sh scripts/nothing.sh GPUCC"; exit 2; }
 root=$(mktemp -d) || exit 1
 trap 'rm -rf "$root"' EXIT
-mkdir "$root/tmp" && cp "$1" "$root/gpucc" && cp tests/c99_torture.c tests/portable/tgmath.c tests/cxx/exceptions.cpp tests/cxx/library.cpp tests/cxx/threads.cpp "$root/" || exit 1
+mkdir "$root/tmp" && cp "$1" "$root/gpucc" && cp tests/c99_torture.c tests/portable/tgmath.c tests/cxx/exceptions.cpp tests/cxx/library.cpp tests/cxx/threads.cpp tests/openmp.c tests/openmp_runtime.c "$root/" || exit 1
 if command -v bwrap > /dev/null; then inside() { bwrap --unshare-all --bind "$root" / "$@"; }
 elif [ "$(id -u)" = 0 ]; then inside() { chroot "$root" "$@"; }
 else inside() { sudo chroot "$root" "$@"; }
 fi
 for f in "$root"/*.c "$root"/*.cpp; do
   f=${f##*/}
-  inside /gpucc "/$f" -o /program && inside /program > "$root/log" 2>&1 || { echo "FAILED  $f"; tail -n 5 "$root/log"; exit 1; }
+  case $f in openmp*) flag=-fopenmp ;; *) flag= ;; esac
+  inside /gpucc $flag "/$f" -o /program && inside /program > "$root/log" 2>&1 || { echo "FAILED  $f"; tail -n 5 "$root/log"; exit 1; }
   echo "ok      $f"
 done
 echo "$1 makes programs where there is nothing else"

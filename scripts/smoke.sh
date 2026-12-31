@@ -17,7 +17,10 @@ for f in portable/tools/chevron.c tests/portable/*.c tests/cxx/*.cpp tests/cxx/a
   "$bin" -c -mmusl "$f" -o "$out/parallel.tmp" || failed "$f with all processors" $?
   case $f in tests/cxx/abi/*) ;; *) GPURT_WORKERS=1 "$bin" -mmusl "$f" -o "${o%.obj}.run" || failed "$f as a program" $? ;; esac
 done
-GPURT_WORKERS=1 "$bin" -c -fopenmp -mmusl tests/openmp.c -o "$out/openmp.obj" || failed tests/openmp.c $?  # needs libgomp, so not linked here
+for n in openmp openmp_runtime; do
+  GPURT_WORKERS=1 "$bin" -c -fopenmp -mmusl tests/$n.c -o "$out/$n.obj" || failed tests/$n.c $?
+  GPURT_WORKERS=1 "$bin" -fopenmp -mmusl tests/$n.c -o "$out/$n.run" || failed "tests/$n.c as a program" $?
+done
 rm -f "$out/parallel.tmp"
 # Files in assembly language, by gpucc's own assembler, and an archive
 for f in sections instructions names; do GPUCC_AS=none "$bin" -c tests/asm/$f.s -o "$out/$f.obj" || failed tests/asm/$f.s $?; done

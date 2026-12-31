@@ -45,7 +45,8 @@ Each step ends with something that can be checked, and is useful alone.
    `LIBC=-mmusl sh scripts/bootstrap.sh ...` runs the three stages with what is inside, so **the gpucc that comes out has no code
    of any other compiler in it**. It passes all tests, has the same library inside, and makes that library again with the same
    bytes. The CI checks all this, and that gpucc writes the same programs on every system it runs on.
-   Still open: OpenMP programs need GCC's `libgomp`, and real x87 `long double` is missing.
+   OpenMP programs find their runtime there too, `openmp.c`, in place of GCC's `libgomp`.
+   Still open: real x87 `long double` is missing.
 4. **More processors:** AArch64 first, then RISC-V 64 and PowerPC 64. The intermediate code of generator D is the place
    to start from. *Check: the test suites under QEMU, and the three stages for each.*
 5. **More systems:** PE with import tables for Windows, Mach-O with a signature for macOS, FreeBSD. *Check: the tests under
