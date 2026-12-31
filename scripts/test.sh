@@ -71,8 +71,12 @@ shared() {
 # Files in assembly language, without any other assembler, in halves with those of CC, and what is refused
 assembler() {
   d=$out/assembler; rm -rf "$d"; mkdir -p "$d/own" "$d/cc" || return 1
-  GPUCC_AS=none PATH=/nonexistent "$gpucc" -c --outdir "$d/own" tests/asm/main.c tests/asm/sections.s tests/asm/instructions.s || return 1
-  for f in sections instructions; do "$cc" -c tests/asm/$f.s -o "$d/cc/$f.o" || return 1; done
+  GPUCC_AS=none PATH=/nonexistent "$gpucc" -c --outdir "$d/own" tests/asm/main.c tests/asm/sections.s tests/asm/instructions.s tests/asm/names.s || return 1
+  for f in sections instructions names; do
+    "$cc" -c tests/asm/$f.s -o "$d/cc/$f.o" || return 1
+    for half in own cc; do readelf -sW "$d/$half/$f.o" | awk '$5 != "LOCAL" && $8 && $8 != "_GLOBAL_OFFSET_TABLE_" { print $8, $3, $4, $5, $6 }' | sort > "$d/$half/$f.names"; done
+    diff "$d/own/$f.names" "$d/cc/$f.names" || return 1   # the names that other files see
+  done
   for half in own cc; do
     "$cc" -no-pie "$d/own/main.o" "$d/$half"/[is]*.o -pthread -o "$d/run-$half" && "$d/run-$half" > "$d/$half.txt" || { cat "$d/$half.txt"; return 1; }
   done
