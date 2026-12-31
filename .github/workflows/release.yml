@@ -238,6 +238,11 @@ jobs:
           echo "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4  musl.tar.gz" | sha256sum -c
           tar xzf musl.tar.gz
           sh scripts/libc.sh build-portable/boot/gpucc musl-1.2.5 test-boot
+      - name: gpucc makes itself with that library, without any code of another compiler
+        run: |
+          SYSROOT=test-boot/libc/musl sh scripts/bootstrap.sh build-portable/boot/gpucc build-portable/gen build-portable/embedded.c build-portable/alone
+          if strings -a build-portable/alone/gpucc | grep "GCC: (\|GNU C Library"; then exit 1; fi
+          LINK=-static sh scripts/test.sh build-portable/alone/gpucc test-alone
       - name: C++ objects link with those of clang++
         run: CXX=clang++ sh scripts/test.sh build-portable/gpucc test-clang
       - name: Same object files with the lexer on an OpenCL device (Mesa's, on the processor)

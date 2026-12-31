@@ -248,7 +248,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a.rfind("-fuse-ld=", 0) == 0) { opt.own_linker = a == "-fuse-ld=gpucc"; opt.other_linker = !opt.own_linker; if (opt.other_linker) opt.link_flags.push_back(a); }
         else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
                  a == "-pthread" || a == "-static" || a == "-static-pie" || a == "-pie" || a == "-no-pie" || a == "-shared" || a == "-s" ||
-                 a == "-nostdlib" || a == "-nostartfiles" || a == "-nodefaultlibs" || a == "-rdynamic") {
+                 a == "-nostdlib" || a == "-nostartfiles" || a == "-nodefaultlibs" || a == "-nostdlib++" || a == "-rdynamic") {
             opt.link_flags.push_back(a);
         }
         else if ((a == "-MF" || a == "-MT" || a == "-MQ" || a == "-x") && i + 1 < argc) { i++; }
@@ -1601,14 +1601,24 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
             job.args.assign(args.begin(), args.end() - 2);
             for (const auto& lf : opt.link_flags) job.args.push_back(lf);
             job.sources = std::move(sources); job.out = exe_out; job.sysroot = opt.sysroot; job.cxx = any_cxx; job.openmp = opt.openmp;
-            job.support = [&]() -> std::string {
-                CliOpts part;
-                part.inputs.push_back(part.builtin_inc + "/support/arith.c");
-                part.arch = opt.arch; part.unwind = opt.unwind; part.compile_only = true;
-                part.out_dir = tmp_dir + "/support";
+            job.support = [&](const std::vector<std::string>& files) {
+                std::vector<std::string> objects;
                 std::error_code ec;
-                std::filesystem::create_directory(part.out_dir, ec);
-                return run_compile(part, daemon) == 0 ? part.out_dir + "/arith.o" : "";
+                const std::string dir = tmp_dir + "/support";
+                std::filesystem::create_directory(dir, ec);
+                for (const bool cxx : {false, true}) {   // the two languages need runs of their own; always generator D, as some have `asm` outside functions
+                    CliOpts part;
+                    for (const std::string& f : files) if ((f.size() > 4 && f.compare(f.size() - 4, 4, ".cpp") == 0) == cxx) {
+                        part.inputs.push_back(part.builtin_inc + "/support/" + f);
+                        objects.push_back(dir + "/" + f.substr(0, f.find('.')) + ".o");
+                    }
+                    if (part.inputs.empty()) continue;
+                    if (cxx) part.compile_flags |= CF_CXX;
+                    part.unwind = opt.unwind; part.compile_only = true;
+                    part.out_dir = dir;
+                    if (run_compile(part, daemon) != 0) return std::vector<std::string>();
+                }
+                return objects;
             };
             rc = linker::link(job);
         } else {

@@ -19,5 +19,12 @@ for f in tests/c99_torture.c tests/asm_torture.c tests/asm_file_scope.c tests/as
   n=$(basename "${f%% *}" .c)
   build "p-$n" $f && "$out/p-$n" > "$out/p-$n.txt" 2>&1 && echo "ok      $(tail -n 1 "$out/p-$n.txt")" || { bad "$f"; tail -n 5 "$out/p-$n.txt"; }
 done
+# The library by another name
+(cd "$out" && "$gpucc" -static --sysroot=../libc/musl "$OLDPWD/tests/c99_torture.c" -o relative && ./relative > /dev/null) && echo "ok      --sysroot with .." || bad "--sysroot with .."
+# C++: new, exceptions and type_info are gpucc's own too
+for f in tests/cxx/*.cpp; do
+  n=$(basename "$f" .cpp)
+  build "x-$n" "$f" && "$out/x-$n" > "$out/x-$n.txt" 2>&1 && echo "ok      C++ $n" || { bad "$f"; tail -n 5 "$out/x-$n.txt"; }
+done
 [ $failed = 0 ] && echo "all programs run with gpucc's own C library"
 exit $failed

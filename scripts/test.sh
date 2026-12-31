@@ -41,6 +41,18 @@ cxx() {
     [ -z "$LINK" ] || { "$gpucc" $LINK "$out/abi$1defs.${pair% *}.o" "$out/abi$1uses.${pair#* }.o" -lstdc++ -lm -o "$out/abi$1" && "$out/abi$1" || return 1; }
   done
 }
+# gpucc's own C++ runtime against that of CXX: with code by CXX, and what a program says when nobody catches an exception
+runtime() {
+  r=$out/runtime$1
+  "$cxx" -std=c++17 -w -c tests/runtime/abi.cpp -o "$r.o" && "$cxx" "$r.o" -pthread -o "$r.1" && "$gpucc" "--arch=$1" -static -nostdlib++ "$r.o" -o "$r.2" || return 1
+  "$r.1" > "$r.1.txt"; a=$?
+  "$r.2" > "$r.2.txt"; [ $? = $a ] && cmp "$r.1.txt" "$r.2.txt" || return 1
+  "$cxx" -std=c++17 -w tests/runtime/uncaught.cpp -o "$r.3" && "$gpucc" "--arch=$1" -static -nostdlib++ tests/runtime/uncaught.cpp -o "$r.4" || return 1
+  for n in 0 1 2 3 4 5 6 7 8; do
+    (ulimit -c 0; "$r.3" $n; echo "exit $?") > "$r.3.txt" 2>&1; (ulimit -c 0; "$r.4" $n; echo "exit $?") > "$r.4.txt" 2>&1
+    grep -v "Abort" "$r.3.txt" > "$r.5.txt"; grep -v "Abort" "$r.4.txt" | cmp - "$r.5.txt" || { echo "uncaught $n"; return 1; }
+  done
+}
 # 100 files with the same headers at once, which gpucc then reads once for all: as objects and as an archive that ar and CC take
 shared() {
   d=$out/shared$1 asm=-DNO_ASM; [ $1 = D ] && asm=
@@ -126,6 +138,7 @@ for a in ${ARCHS:-A B C D}; do
   check "refused-$a" refused $a &
   check "shared-$a" shared $a &
   check "cxx-$a" cxx $a &
+  [ -z "$LINK" ] || check "runtime-$a" runtime $a &
   [ $a = D ] && check "sycl-$a" sycl $a &
   wait
   check "openmp-$a" openmp $a
