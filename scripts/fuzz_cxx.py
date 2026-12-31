@@ -14,6 +14,8 @@ import subprocess
 import sys
 import time
 
+# Else what a sanitizer finds looks like a failed check, which ends with 1 too
+os.environ.update(ASAN_OPTIONS='exitcode=99', UBSAN_OPTIONS='exitcode=99')
 TOKEN = re.compile(r'''\s+|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|0[xX][\w.+-]*p[\w+-]*|[\w.]*\d[eE][+-]\w+|\.?\d[\w.]*|\w+'''
                    r'''|\.\.\.|<<=|>>=|->|\+\+|--|&&|\|\||[-+*/%&|^<>=!]=|<<|>>|.''', re.S)
 POOL = ('int x 1 0 ( ) { } [ ] ; , : = * & && . :: struct class const constexpr static if else return + - ... typename template auto '

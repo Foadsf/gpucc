@@ -353,6 +353,7 @@ enum TokKind : uint8_t {
     TK_BUILTIN_POPCOUNTLL,
     TK_BUILTIN_INF,
     TK_BUILTIN_NAN,
+    TK_BUILTIN_COMPLEX,     // __builtin_complex
     TK_GENERIC,             // _Generic
     TK_AUTO_TYPE,           // __auto_type
     TK_BUILTIN_CHOOSE_EXPR, // __builtin_choose_expr
@@ -381,6 +382,8 @@ enum TokKind : uint8_t {
     TK_FLOAT64,        // _Float64
     TK_FLOAT32X,       // _Float32x
     TK_FLOAT64X,       // _Float64x
+    TK_REAL,           // __real__, one of the prefix operators
+    TK_IMAG,           // __imag__
 
     // Punctuators & Operators
     TK_LPAREN,      // (
@@ -443,6 +446,7 @@ enum TokFlags : uint16_t {
     TF_LLONG    = 1 << 2,
     TF_FLOAT32  = 1 << 3,
     TF_LDOUBLE  = 1 << 4,
+    TF_IMAG     = 1 << 5,   // 2.0i
     TF_HEX      = 1 << 6,
 };
 
@@ -564,7 +568,7 @@ enum SyntaxError : uint8_t {
     SE_DEEP,
     SE_OLD_NAME,   // {name: value}, the form of GNU C before C99
     SE_NAMES,      // more local names than the table holds
-    SE_COMPLEX     // complex numbers, which are missing so far; headers may declare functions with them
+    SE_COMPLEX     // complex numbers with integers as their parts, an extension of gcc
 };
 
 // Why a function could not be compiled. FuncJob::error_code holds one of these in its low 8 bits and
@@ -573,7 +577,7 @@ enum FuncError : uint8_t {
     FE_NONE = 0,
     FE_UNDECLARED, FE_NO_MEMBER, FE_SEMI, FE_SYNTAX, FE_NO_LABEL, FE_STRAY_JUMP,
     FE_MANY_LOCALS, FE_MANY_JUMPS, FE_MANY_LABELS, FE_MANY_CASES, FE_MANY_ARGS, FE_DEEP, FE_ASM, FE_MANY_FIELDS, FE_ASSIGN,
-    FE_PARALLEL, FE_ATOMIC, FE_TASK_VLA, FE_ARRAY_INIT, FE_ASM_TEXT, FE_ASM_REG, FE_VLA, FE_VLA_JUMP, FE_INIT_TYPE, FE_INCOMPLETE, FE_ALIGN,
+    FE_PARALLEL, FE_ATOMIC, FE_TASK_VLA, FE_ARRAY_INIT, FE_ASM_TEXT, FE_ASM_REG, FE_VLA, FE_VLA_JUMP, FE_INIT_TYPE, FE_OPERANDS, FE_COMPLEX_PARTS, FE_INCOMPLETE, FE_ALIGN,
     // SPIR-V
     FE_SPV_LARGE, FE_SPV_TYPE, FE_SPV_VECTOR, FE_SPV_POINTER, FE_SPV_SPACE, FE_SPV_OPERANDS, FE_SPV_ARGS, FE_SPV_BODY, FE_SPV_BUILTIN,
     FE_SPV_CONSTANT, FE_SPV_CASE, FE_SPV_GOTO, FE_SPV_GROUP, FE_SPV_RECURSION, FE_SPV_KERNEL, FE_SPV_LOCAL_INIT, FE_SPV_VARIABLE, FE_SPV_MEMORIES,

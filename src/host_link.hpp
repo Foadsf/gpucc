@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -111,7 +112,12 @@ struct Job {
     std::unordered_map<std::string, std::string> sources;   // object: the file that it was made from, for messages
     std::string out, sysroot;
     bool cxx = false, openmp = false;
+    std::function<std::string()> support;   // makes the object of include/support/arith.c; an empty name if that failed
 };
+
+// What gpucc's code calls for the operations of include/support/arith.c
+static const char* const SUPPORT[] = {"__udivti3", "__umodti3", "__divti3", "__modti3", "__floattidf", "__floattisf", "__floatuntidf", "__floatuntisf",
+                                      "__fixdfti", "__fixsfti", "__fixunsdfti", "__fixunssfti", "__muldc3", "__mulsc3", "__divdc3", "__divsc3"};
 
 // The link options that a static link by gpucc understands; anything else is work for another linker.
 inline bool knows(const std::string& a) {
@@ -1137,6 +1143,12 @@ struct Linker {
         return false;
     }
 
+    bool needs_support() const {   // without libgcc
+        if (!job.support || nerrors) return false;
+        for (const char* n : SUPPORT) { const auto it = names.find(n); if (it != names.end() && it->second->wanted && it->second->kind == S_UNDEF) return true; }
+        return false;
+    }
+
     int run() {
         bool start = true, libs = true, pthread = job.openmp;
         std::vector<std::string> own;
@@ -1164,6 +1176,7 @@ struct Linker {
             if (job.openmp) library("gomp", true);
             if (pthread) library("pthread", false);
             for (const char* l : {"gcc", "gcc_eh", "c", "dl"}) library(l, l[0] == 'c');
+            if (needs_support()) { const std::string o = job.support(); if (o.empty()) return 1; add(o); }
         }
         if (start) { start_file("crtend.o", false); start_file("crtn.o", false); }
         if (nerrors) return 1;

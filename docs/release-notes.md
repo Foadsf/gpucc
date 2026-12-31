@@ -32,14 +32,18 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
   of gcc and clang.
 * gpucc compiles, assembles and links itself, and the gpucc that comes out does it again with the same bytes:
   `make -f portable/Makefile bootstrap`.
-* **A C library made by gpucc alone:** `scripts/musl.sh` compiles, assembles and archives musl 1.2.5, without its complex
-  functions.
+* **A C library made by gpucc alone:** `scripts/musl.sh` compiles, assembles and archives musl 1.2.5.
+  `--sysroot=DIR` then finds its headers and libraries.
+* **Complex numbers** in C: all operators, `__real__` and `__imag__`, constants such as `2.0i`, `__builtin_complex`, static
+  initial values, arguments and results as gcc passes them, `<complex.h>`, and `<tgmath.h>`. Before, `double _Complex` was
+  silently a `double`.
+* **All of `__int128`:** arithmetic, comparisons, conversions, constants, `switch`, and `__builtin_add_overflow` and the like.
+  Before, only the low 64 bits counted in most operators, and `-x` or `~x` crashed.
 * **An assembler for files:** gpucc takes `.s` files, and assembles `asm("...")` outside functions itself. `asm` operands can be in SSE registers.
 * `--emit-archive` writes archives that `ar` and all linkers can read. Before, GNU `ar` called some of them malformed.
 * `L"..."`, `u"..."`, `U"..."`, `u8"..."` and the characters of these kinds, with `\u` and `\U`, also in C++ and `#if`. Before,
   many of them were wrong.
 * `#include MACRO` finds every file, however its name is made.
-* Complex numbers are refused with a message. Before, `double _Complex` was silently a `double`.
 * C++: `==` for `std::map`, `std::set` and the unordered ones.
 * C++: `<atomic>`, `<mutex>`, `<condition_variable>`, `<thread>` and `<chrono>`.
 * The CUDA build runs on cards from 2013 on (`make GPU_ARCH=sm_35`, tested on a GeForce GT 735M), and compiles structures
@@ -47,6 +51,13 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 
 **Wrong code of 0.2.0 fixed**
 
+* `unsigned x = 0; x--;` and then `x` as a 64-bit number was 0xffffffffffffffff instead of 0xffffffff.
+* `__builtin_add_overflow`, `sub` and `mul` were wrong if the three types were not the same, and `mul` called every
+  `unsigned long` product above 2^63 an overflow.
+* `va_arg` of a structure of up to 16 bytes read the wrong place.
+* A structure whose second half is only padding was passed in two registers instead of one, and arguments with an alignment
+  of 16 were not aligned on the stack.
+* `__uint128_t` was signed, and `unsigned long` became negative as an `__int128`.
 * Many files at once with the same headers: variables with registers (`register long r asm("r10")`), section names and aliases
   from a shared header could be those of other text, and the compiler could crash.
 * `'\377'` was 255 instead of -1, and `0.0 / 0.0` was a negative NaN.

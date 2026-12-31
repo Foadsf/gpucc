@@ -1,10 +1,9 @@
 #!/bin/sh
 # A C library made by gpucc alone:  sh scripts/musl.sh GPUCC MUSL_SOURCE OUTPUT_DIR
 # MUSL_SOURCE is the unpacked source of musl 1.2.5, https://musl.libc.org. The result is a directory for --sysroot:
-#   gpucc -nostdinc -I OUTPUT_DIR/include -static --sysroot=OUTPUT_DIR program.c -o program
+#   gpucc -static --sysroot=OUTPUT_DIR program.c -o program
 # gpucc's `long double` has the precision of `double`, so the library is built for such a type, as musl has it on ARM: its C
-# versions of the functions for long double take the place of those for the x87 unit. The functions of <complex.h> are left
-# out, because gpucc has no complex numbers yet.
+# versions of the functions for long double take the place of those for the x87 unit.
 [ $# = 3 ] || { echo "usage: sh scripts/musl.sh GPUCC MUSL_SOURCE OUTPUT_DIR"; exit 2; }
 gpucc=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 mkdir -p "$3" && out=$(cd "$3" && pwd) || exit 1
@@ -24,7 +23,7 @@ sed -f tools/mkalltypes.sed arch/$arch/bits/alltypes.h.in include/alltypes.h.in 
 echo "#define VERSION \"$(cat VERSION)\"" > "$out/private/version.h"
 
 # Sources: a file for this processor replaces the one of the same name for all of them.
-files=$(ls src/*/*.c src/malloc/mallocng/*.c | grep -v '^src/complex/')
+files=$(ls src/*/*.c src/malloc/mallocng/*.c)
 for f in src/*/$arch/*.[csS]; do
   case $f in src/math/*.s) continue ;; esac                        # x87
   grep -q '"[=+]*t"\|long double' "$f" && continue                  # x87

@@ -40,7 +40,7 @@ This fork makes it independent of the vendor and extends it for high-performance
 
 | | State |
 |---|---|
-| **C99 / GNU C** | works, without complex numbers; SQLite and Lua behave as with gcc |
+| **C99 / GNU C** | works, with complex numbers and `__int128`; SQLite and Lua behave as with gcc |
 | **C++17** | a subset: templates, lambdas, virtual functions, exceptions. Objects link with those of g++ and clang++ |
 | **OpenMP 4.5** | works on the CPU, with a [few constructs missing](portable/README.md#compiling-programs-for-parallel-machines) |
 | **MPI, OpenCL, Vulkan, OpenGL** | programs in C work; tested on Intel, NVIDIA and Mesa's software devices |
@@ -155,7 +155,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - **Little optimization.** gpucc compiles fast, but the programs run about as fast as with `gcc -O0`, 2 to 7 times slower than with `gcc -O2`.
 - **Only x86-64 Linux code**, on every system it runs on.
 - **C++ is a subset**, with a small library of its own. There is no `<iostream>`.
-- **No complex numbers**, only half of `__int128`, and `long double` is calculated as `double`.
+- `long double` is calculated as `double`, so `printf("%Lf")` of glibc does not work with it. Complex numbers are for C only.
 - **Few checks of types.** Wrong syntax, undeclared names and full tables give a message with the line, but use another compiler to check a program.
 - **No debug information**, no `-E`, `-S` or `-M`.
 
@@ -167,7 +167,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [x] C++: classes, templates, exceptions; SYCL, first stage
 - [x] gpucc compiles, assembles and links itself, checked in three stages
 - [x] A C library, musl, compiled, assembled and archived by gpucc alone
-- [ ] Complex numbers and all of `__int128`
+- [x] Complex numbers and all of `__int128`
 - [ ] **Self-hosting**: the support code under C++, more processors and file formats ([plan](docs/self-hosting.md))
 - [ ] More C++: virtual base classes, pointers to members, more of the library
 - [ ] More SYCL: reductions, group algorithms, `vec`, sub-groups

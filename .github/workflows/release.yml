@@ -254,6 +254,7 @@ jobs:
           python3 scripts/fuzz_cxx.py build-portable/gpucc 1 40 fuzz
           python3 scripts/fuzz_classes.py build-portable/gpucc 1 40 fuzz
           python3 scripts/fuzz_exceptions.py build-portable/gpucc 1 40 fuzz
+          python3 scripts/fuzz_numbers.py build-portable/gpucc 1 40 fuzz
 
   hpc:
     name: OpenMP, MPI, OpenCL, Vulkan and OpenGL programs

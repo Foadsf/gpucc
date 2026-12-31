@@ -890,6 +890,13 @@ __device__ inline void opt_regalloc_warp(
     auto is_prom_reg = [](uint8_t r) -> bool {
         return r == RBX || r == R12 || r == R13 || r == R14 || r == R15;
     };
+    // After a 32-bit store the register can still have more than 32 bits, as that of `l--` for unsigned l = 0. The reload
+    // removes them, so it is needed unless the instruction that made the value has done so.
+    auto writes_32 = [](const IrOp& o, uint8_t r) -> bool {
+        return o.r1 == r && (o.op == IR_MOV_RR32 || o.op == IR_MOV_RI32 || o.op == IR_MOV_RM32 || o.op == IR_ADD_RR32 || o.op == IR_SUB_RR32 ||
+                             o.op == IR_AND_RR32 || o.op == IR_OR_RR32 || o.op == IR_XOR_RR32 || o.op == IR_ADD_RI32 || o.op == IR_SUB_RI32 ||
+                             o.op == IR_AND_RI32 || o.op == IR_OR_RI32 || o.op == IR_XOR_RI32 || o.op == IR_IMUL_RR32 || o.op == IR_NEG32 || o.op == IR_NOT32);
+    };
     auto is_load_from_prom = [&](const IrOp& o) -> bool {
         return (o.op == IR_MOV_RR64 || o.op == IR_MOV_RR32 || o.op == IR_MOVSXD_RR) &&
                o.r1 == RAX && is_prom_reg(o.r2);
@@ -905,7 +912,8 @@ __device__ inline void opt_regalloc_warp(
             // 3A: Store-reload / copy-back elimination
             if (i + 1 < c_e && !is_tgt_c(i+1) &&
                 ((op == IR_MOV_RR64 && ops[i+1].op == IR_MOV_RR64) ||
-                 (op == IR_MOV_RR32 && ops[i+1].op == IR_MOV_RR32)) &&
+                 (op == IR_MOV_RR32 && ops[i+1].op == IR_MOV_RR32 &&
+                  (is_prom_reg(ops[i].r2) || (i > c_s && !is_tgt_c(i) && writes_32(ops[i-1], ops[i].r2))))) &&
                 ops[i].r1 == ops[i+1].r2 && ops[i].r2 == ops[i+1].r1) {
                 ops[i+1].op = IR_NOP;
                 continue;

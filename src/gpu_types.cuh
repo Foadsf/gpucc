@@ -28,10 +28,11 @@ enum TypeKind : uint8_t {
     TY_VA_LIST, // __builtin_va_list (24-byte SysV struct[1] array!)
     TY_I128,    // __int128 (16-byte SysV SYSV_INT+SYSV_INT)
     TY_U128,    // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_COMPLEX, // _Complex: two numbers of type `base`, the real part first
     TY_VEC      // float4 and so on in OpenCL C: array_len times base
 };
 
-// Builtin fixed type IDs (always present at indices 0..17 of every TU's type pool!)
+// Builtin fixed type IDs (always present at the start of every TU's type pool!)
 enum BuiltinTypeId : uint32_t {
     TID_VOID    = 0,
     TID_BOOL    = 1,
@@ -51,7 +52,10 @@ enum BuiltinTypeId : uint32_t {
     TID_VA_LIST = 15,
     TID_I128    = 16,
     TID_U128    = 17,
-    TID_FIRST_CUSTOM = 18
+    TID_C32     = 18,   // complex float; in the order of TID_F32, TID_F64, TID_F80
+    TID_C64     = 19,
+    TID_C80     = 20,
+    TID_FIRST_CUSTOM = 21
 };
 
 static constexpr uint8_t AS_ATOMIC = 3;
@@ -319,6 +323,8 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     set(TID_VA_LIST, TY_VA_LIST, 0, 24, 8); // SysV __va_list_tag[1] = 24 bytes!
     set(TID_I128,    TY_I128,    0, 16, 16);
     set(TID_U128,    TY_U128,    1, 16, 16);
+    for (uint32_t part = TID_F32; part <= TID_F80; part++)
+        set(TID_C32 + (part - TID_F32), TY_COMPLEX, 0, 2 * env.types[part].size, env.types[part].align, part);
     env.types[TID_VOID].ptr_tid = TID_VOIDPTR;
     env.types[TID_I8].ptr_tid   = TID_CHARPTR;
     env.num_types = TID_FIRST_CUSTOM;
@@ -424,8 +430,13 @@ __device__ __forceinline__ bool ty_is_int(const TypeRec& t) {
 __device__ __forceinline__ bool ty_is_float(const TypeRec& t) {
     return t.kind == TY_F32 || t.kind == TY_F64 || t.kind == TY_F80;
 }
+// Integers of 128 bits and complex numbers. The code computes with their address, as with that of a struct, so ty_is_int
+// and ty_is_float leave them out.
+__device__ __forceinline__ bool ty_is_wide(const TypeRec& t) { return t.kind == TY_I128 || t.kind == TY_U128; }
+__device__ __forceinline__ bool ty_is_complex(const TypeRec& t) { return t.kind == TY_COMPLEX; }
+__device__ __forceinline__ bool ty_is_pair(const TypeRec& t) { return ty_is_wide(t) || ty_is_complex(t); }
 __device__ __forceinline__ bool ty_is_arith(const TypeRec& t) {
-    return ty_is_int(t) || ty_is_float(t);
+    return ty_is_int(t) || ty_is_float(t) || ty_is_pair(t);
 }
 __device__ __forceinline__ bool ty_is_ptr(const TypeRec& t) {
     return t.kind == TY_PTR;
@@ -434,7 +445,7 @@ __device__ __forceinline__ bool ty_is_scalar(const TypeRec& t) {
     return ty_is_arith(t) || t.kind == TY_PTR;
 }
 __device__ __forceinline__ bool ty_is_agg(const TypeRec& t) {
-    return t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_I128 || t.kind == TY_U128;
+    return t.kind == TY_STRUCT || t.kind == TY_UNION || ty_is_pair(t);
 }
 
 // C99 Integer Promotion
@@ -445,12 +456,14 @@ __device__ __forceinline__ uint32_t ty_int_promote(const TuEnv& env, uint32_t ti
     return tid;
 }
 
-// C99 Usual Arithmetic Conversions
-__device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1, uint32_t t2) {
+// C99 Usual Arithmetic Conversions of real types
+__device__ __forceinline__ uint32_t ty_usual_real(const TuEnv& env, uint32_t t1, uint32_t t2) {
     uint8_t k1 = env.types[t1].kind, k2 = env.types[t2].kind;
     if (k1 == TY_F80 || k2 == TY_F80) return TID_F80;
     if (k1 == TY_F64 || k2 == TY_F64) return TID_F64;
     if (k1 == TY_F32 || k2 == TY_F32) return TID_F32;
+    if (k1 == TY_U128 || k2 == TY_U128) return TID_U128;
+    if (k1 == TY_I128 || k2 == TY_I128) return TID_I128;
     t1 = ty_int_promote(env, t1);
     t2 = ty_int_promote(env, t2);
     k1 = env.types[t1].kind; k2 = env.types[t2].kind;
@@ -458,6 +471,15 @@ __device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1
     if (k1 == TY_I64 || k2 == TY_I64) return TID_I64;
     if (k1 == TY_U32 || k2 == TY_U32) return TID_U32;
     return TID_I32;
+}
+
+// C99 Usual Arithmetic Conversions
+__device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1, uint32_t t2) {
+    if (ty_is_complex(env.types[t1]) || ty_is_complex(env.types[t2])) {
+        const uint32_t a = ty_is_complex(env.types[t1]) ? env.types[t1].base : t1, b = ty_is_complex(env.types[t2]) ? env.types[t2].base : t2;
+        return TID_C32 + (ty_usual_real(env, a, b) - TID_F32);  // one of them is a floating-point type
+    }
+    return ty_usual_real(env, t1, t2);
 }
 
 // Array/Function decay to pointer
@@ -482,7 +504,7 @@ enum SysvEightbyte : uint8_t {
 struct SysvClass {
     uint8_t lo; // bytes [0..7]
     uint8_t hi; // bytes [8..15]
-    uint8_t n_eightbytes; // 0 if MEM, 1 if <=8B, 2 if 9..16B
+    uint8_t n_eightbytes; // 0 if MEM, otherwise how many are passed
 };
 
 __device__ inline void sysv_merge_field(const TuEnv& env, uint32_t tid, uint32_t base_off, uint8_t cls[2], int depth = 0) {
@@ -502,9 +524,15 @@ __device__ inline void sysv_merge_field(const TuEnv& env, uint32_t tid, uint32_t
         }
         return;
     }
+    if (ty_is_complex(t)) {
+        sysv_merge_field(env, t.base, base_off, cls, depth + 1);
+        sysv_merge_field(env, t.base, base_off + t.size / 2, cls, depth + 1);
+        return;
+    }
     uint8_t c = (t.kind == TY_F32 || t.kind == TY_F64) ? SYSV_SSE : SYSV_INT;
     if (t.kind == TY_F80) c = SYSV_MEM;
     uint32_t eb = base_off / 8;
+    if (ty_is_wide(t)) sysv_merge_field(env, TID_U64, base_off + 8, cls, depth + 1);
     if (eb < 2) {
         if (cls[eb] == SYSV_NO_CLASS) cls[eb] = c;
         else if (cls[eb] != c) {
@@ -522,8 +550,8 @@ __device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
     sysv_merge_field(env, tid, 0, cls);
     if (cls[0] == SYSV_MEM || cls[1] == SYSV_MEM) return {SYSV_MEM, SYSV_MEM, 0};
     if (cls[0] == SYSV_NO_CLASS) cls[0] = SYSV_INT;
-    uint8_t n = (t.size > 8) ? 2 : 1;
-    if (n == 2 && cls[1] == SYSV_NO_CLASS) cls[1] = SYSV_INT;
+    // eight bytes of padding, as in struct { _Alignas(16) long x; }, are not passed
+    const uint8_t n = (t.size > 8 && cls[1] != SYSV_NO_CLASS) ? 2 : 1;
     return {cls[0], cls[1], n};
 }
 

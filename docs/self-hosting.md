@@ -16,7 +16,7 @@ and 3 must be identical byte for byte, for each target, and the test suites must
 | C++ library | the headers, in `include/` | what is under them: `new`, exceptions and `type_info` from libstdc++ |
 | Assembler | yes, for x86-64, also for files (`.s`) | files that need the preprocessor (`.S`) or macros |
 | Linker | yes, for static programs (`src/host_link.hpp`) | the system's `cc` for programs with shared libraries |
-| C library | yes, musl 1.2.5 from its source (`scripts/musl.sh`), but for `<complex.h>` | glibc or that of the system, unless `--sysroot` names the one by gpucc |
+| C library | yes, musl 1.2.5 from its source (`scripts/musl.sh`) | glibc or that of the system, unless `--sysroot` names the one by gpucc |
 | Processors | x86-64 | the releases for ARM, RISC-V and PowerPC come from zig, and there gpucc still makes x86-64 code |
 | File formats | ELF | PE (Windows) and Mach-O (macOS) come from zig |
 
@@ -34,12 +34,12 @@ Each step ends with something that can be checked, and is useful alone.
    for byte. The C library, and what is under `new`, exceptions and `type_info`, still come from the archives of the
    system: `libc.a`, `libstdc++.a`, `libgcc_eh.a`. The CI does this with glibc.
 3. **The libraries.** The one for C is **done**: `sh scripts/musl.sh gpucc musl-1.2.5 DIR` compiles, assembles and archives
-   musl with gpucc alone, in about 5 seconds, and `gpucc -nostdinc -I DIR/include -static --sysroot=DIR` makes programs with it.
-   `make -f portable/Makefile libc MUSL_SOURCE=...` compares four test programs (input and output, text, mathematics, system) with
+   musl with gpucc alone, in about 5 seconds, and `gpucc -static --sysroot=DIR` makes programs with it.
+   `make -f portable/Makefile libc MUSL_SOURCE=...` compares five test programs (input and output, text, mathematics, complex numbers, system) with
    what musl by gcc prints, and runs the C test suites; SQLite and Lua behave as with gcc and glibc.
-   Two things differ from musl by gcc: `long double` has the precision of `double`, as in musl for ARM, and the functions of
-   `<complex.h>` are missing, because gpucc has no complex numbers yet.
-   Still open: complex numbers, gpucc's own code under `new`, exceptions and `type_info`, and then compiler, linker, headers
+   One thing differs from musl by gcc: `long double` has the precision of `double`, as in musl for ARM. What libgcc does
+   for 128-bit integers and complex numbers is in `include/support/arith.c`, which gpucc compiles when a program needs it.
+   Still open: gpucc's own code under `new`, exceptions and `type_info`, and then compiler, linker, headers
    and libraries in one file. An experiment shows that this is near: gpucc linked with this musl makes the same object files,
    but `libstdc++.a` of the system asks for six functions that only glibc has. *Check: the stages on a system without any
    development package.*

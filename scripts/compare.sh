@@ -9,7 +9,7 @@ for d in "$@"; do
 done
 if [ "$(uname -sm)" = "Linux x86_64" ]; then
   for o in "$first"/*.o; do ${CC:-musl-gcc} -static -pthread "$o" -o "${o%.o}"; done
-  for p in run big init params values many atomics known; do "$first/$p"; done
+  for p in run big init params values many atomics known int128 complex tgmath; do "$first/$p"; done
   "$first/chevron" src/main.cu "$first/main.cpp"
   test -s "$first/main.cpp"
   echo "the programs in $first work"
