@@ -3,18 +3,18 @@
 # Stage 1 is GPUCC, which another compiler has built. It compiles all of gpucc's source to stage 2, and that compiles
 # the same source again. Both have to write the same objects, byte by byte, and the same program: gpucc is also the
 # assembler and the linker. The C library and what is under C++ (new, exceptions) come from the system's archives, or, with
-# SYSROOT=DIR, from the C library that scripts/musl.sh has put there and from gpucc itself: then nothing else has a part.
+# LIBC=--sysroot=DIR, from the C library that scripts/musl.sh has put there and from gpucc itself: then nothing else has a
+# part. LIBC=-mmusl takes the C library inside GPUCC, for which EMBEDDED_C must have one too.
 # `make bootstrap` calls it.
 first=$1; gen=$2; embedded=$3; out=$4
 units="frontend arch_abc arch_d arch_spirv arch_cxx main gpurt lex_opencl embedded"
 export GPURT_WORKERS=1   # makes the output reproducible
-sysroot=${SYSROOT:+--sysroot=$SYSROOT}
 # one COMPILER DIR UNIT
 one() {
   case $3 in
     gpurt) src=portable/src/gpurt.cpp ;; lex_opencl) src=portable/src/lex_opencl.c ;; embedded) src=$embedded ;; *) src=$gen/$3.cpp ;;
   esac
-  "$1" $sysroot -Iportable/include -I"$gen" -DGPUCC_EMBEDDED -DGPUCC_STATIC -c "$src" -o "$2/$3.o" > "$2/$3.log" 2>&1 || { echo "bootstrap: $1 cannot compile $src"; head -5 "$2/$3.log"; echo > "$2/failed"; }
+  "$1" $LIBC -Iportable/include -I"$gen" -DGPUCC_EMBEDDED -DGPUCC_STATIC -c "$src" -o "$2/$3.o" > "$2/$3.log" 2>&1 || { echo "bootstrap: $1 cannot compile $src"; head -5 "$2/$3.log"; echo > "$2/failed"; }
 }
 # stage COMPILER DIR: the biggest unit runs beside the others
 stage() {
@@ -29,7 +29,7 @@ stage "$first" "$out/2"
 # program COMPILER STAGE
 program() {
   objects=; for u in $units; do objects="$objects $out/$2/$u.o"; done
-  "$1" $sysroot -fuse-ld=gpucc $objects -o "$out/$2/gpucc" -lstdc++ -lm -pthread || exit 1
+  "$1" $LIBC -fuse-ld=gpucc $objects -o "$out/$2/gpucc" -lstdc++ -lm -pthread || exit 1
 }
 program "$first" 2
 stage "$out/2/gpucc" "$out/3"

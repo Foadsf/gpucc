@@ -487,25 +487,27 @@ struct HostVfsBuilder {
         return ::stat(d.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
     }
 
-    // C library headers for x86-64 Linux: from --sysroot, from this machine if it is one, from a cross
-    // toolchain, or the ones inside the executable.
+    // C library headers for x86-64 Linux: from --sysroot, or from this machine, where another one has them for a cross compiler
     static std::vector<std::string> system_inc_dirs(const std::string& sysroot) {
+        if (embedded::is_path(sysroot)) return {sysroot + "/include"};
         std::string root = sysroot;
         while (!root.empty() && root.back() == '/') root.pop_back();
         std::vector<std::string> dirs;
-        if (!root.empty() || GPUCC_HOST_IS_TARGET) {
-            for (const char* d : {"/usr/include/x86_64-linux-gnu", "/usr/include"})
-                if (dir_exists(root + d)) dirs.push_back(root + d);
+        if (root.empty() && !GPUCC_HOST_IS_TARGET) {
+            if (has_stdio({"/usr/x86_64-linux-gnu/include"})) dirs.push_back("/usr/x86_64-linux-gnu/include");
+            return dirs;
         }
-        struct stat st{};
-        for (const std::string& d : dirs) if (::stat((d + "/stdio.h").c_str(), &st) == 0) return dirs;
-        if (!root.empty() && ::stat((root + "/include/stdio.h").c_str(), &st) == 0) return {root + "/include"};   // as scripts/musl.sh makes it
-        if (root.empty()) {
-            if (!GPUCC_HOST_IS_TARGET && ::stat("/usr/x86_64-linux-gnu/include/stdio.h", &st) == 0) return {"/usr/x86_64-linux-gnu/include"};
-            if (embedded::find("libc/stdio.h")) return {std::string(embedded::ROOT) + "/libc"};
-        }
+        for (const char* d : {"/usr/include/x86_64-linux-gnu", "/usr/include"})
+            if (dir_exists(root + d)) dirs.push_back(root + d);
+        if (!root.empty() && !has_stdio(dirs) && has_stdio({root + "/include"})) return {root + "/include"};   // as scripts/musl.sh makes it
         return dirs;
     }
+    static bool has_stdio(const std::vector<std::string>& dirs) {
+        struct stat st{};
+        for (const std::string& d : dirs) if (::stat((d + "/stdio.h").c_str(), &st) == 0) return true;
+        return false;
+    }
+    static bool system_has_libc() { return has_stdio(system_inc_dirs("")); }
 
     static bool is_abs(const std::string& p) {
         if (!p.empty() && p[0] == '/') return true;

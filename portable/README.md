@@ -6,8 +6,8 @@ same files.
 
 ## Ready-made executables
 
-The [releases](https://github.com/Foadsf/gpucc/releases) have one file per system. It needs nothing else: the
-headers, C library headers for the target, and the OpenCL device code are inside.
+The [releases](https://github.com/Foadsf/gpucc/releases) have one file per system. It needs nothing else: its
+headers, a C library for the target, its linker and assembler, and the OpenCL device code are inside.
 
 | System | Processors | Tested in CI on |
 |---|---|---|
@@ -20,11 +20,16 @@ headers, C library headers for the target, and the OpenCL device code are inside
 **gpucc always generates code for x86-64 Linux.** Elsewhere it is a cross-compiler. All of them must write
 byte for byte the same object files, and CI compares them.
 
-* `-c` works everywhere. Linking needs a C compiler for the target: `cc`, `gcc` or `clang` on x86-64 Linux, and
-  `x86_64-linux-gnu-gcc` or similar elsewhere. `GPUCC_CC` names another one, `GPUCC_AS` another assembler, which
-  only unusual inline assembly needs.
-* C library headers come from `--sysroot=DIR`, else from the machine if it is x86-64 Linux, else from musl 1.2.5
-  inside the executable. `-nostdinc "-I<gpucc>/include" "-I<gpucc>/libc"` asks for the latter.
+* **`gpucc hello.c -o hello` works everywhere, with nothing else installed** (built from the source; the files of 0.2.0 need a
+  C compiler to link). The program is static and runs on any x86-64 Linux.
+* The C library, headers and code, comes from `--sysroot=DIR`, else from the machine if that is x86-64 Linux with a C
+  library's headers, or another system with those of a cross compiler in `/usr/x86_64-linux-gnu`, else from the inside of gpucc: musl 1.2.5,
+  [compiled by gpucc](#a-c-library-by-gpucc). **`-mmusl`** asks for the one inside. Give it for compiling and for linking.
+* With the machine's library, programs use its shared libraries, and its `cc`, `gcc` or `clang` links them; `-static` makes
+  gpucc link. `GPUCC_CC` names another compiler to link with, `GPUCC_AS` another assembler, which only unusual
+  inline assembly needs.
+* Not with the library inside: `-fopenmp`, which needs GCC's `libgomp`, and shared libraries, such as those of OpenCL and Vulkan.
+* `gpucc --licenses` shows the licenses of gpucc and musl. Programs with musl in them have to pass on its notice.
 * The macOS files have an ad-hoc signature, the Windows files none. Both systems may ask before they start a downloaded program.
 * The daemon needs Unix sockets and is not available on Windows. CI does not test it.
 
@@ -32,7 +37,8 @@ byte for byte the same object files, and CI compares them.
 
 ```bash
 make -j4 -f portable/Makefile            # the whole compiler on any CPU: a C++17 compiler, nothing else
-make -f portable/Makefile libc MUSL_SOURCE=DIR  # musl by gpucc from its source in DIR, and programs with it
+make -f portable/Makefile full MUSL_SOURCE=DIR  # with a C library inside: build-portable/full/gpucc. DIR has the source of musl 1.2.5
+make -f portable/Makefile libc MUSL_SOURCE=DIR  # tests that library
 make -f portable/Makefile test           # all tests: C99, asm, atomics, threads, OpenMP, wrong programs (LINK=-static: with gpucc's linker)
 make -f portable/Makefile hpc            # MPI, OpenCL, Vulkan and OpenGL programs on this computer's devices
 make -f portable/Makefile mpi            # gpucc-mpi, one gpucc per rank
@@ -267,16 +273,20 @@ preprocessor (`.S`).
 ## A C library by gpucc
 
 ```sh
-sh scripts/musl.sh build-portable/gpucc musl-1.2.5 sysroot   # the unpacked source from https://musl.libc.org; 5 seconds
-build-portable/gpucc -static --sysroot=sysroot hello.c -o hello
+make -f portable/Makefile full MUSL_SOURCE=musl-1.2.5        # the unpacked source from https://musl.libc.org
+build-portable/full/gpucc -mmusl hello.c -o hello
 ```
+
+This makes gpucc, then musl with it, and puts the library into a second executable, which gets 3.5 MB bigger. As a directory
+instead: `sh scripts/musl.sh build-portable/gpucc musl-1.2.5 DIR` takes about 5 seconds, and `-static --sysroot=DIR` uses it.
 
 No other compiler, assembler, linker or archiver takes part. The library has everything of musl, the
 functions of `<complex.h>` included. `long double` is a `double` in it, as in musl for ARM, so here `printf("%Lf")` works with gpucc's
 programs. Do not mix it with objects of other compilers that use `long double`. C++ programs
 work in the same way, with gpucc's own headers and runtime.
 
-`make -f portable/Makefile libc MUSL_SOURCE=musl-1.2.5` tests it.
+`make -f portable/Makefile libc MUSL_SOURCE=musl-1.2.5` tests it, and `scripts/nothing.sh` makes and runs programs in a
+file system with nothing but gpucc and their source.
 
 ## Errors and limits
 
@@ -369,8 +379,8 @@ own kernels.
 `make -f portable/Makefile bootstrap` goes further: gpucc compiles all of its source, also the half that reads files and
 calls the linker, with its own C++ library. The gpucc that comes out compiles everything once more, and all object files
 have to be the same, byte for byte. The program is linked by gpucc too, and has to be the same as well. The libraries under it are the
-system's, or with `SYSROOT=DIR` in the environment the C library that `scripts/musl.sh` has put there and gpucc's own C++ runtime:
-then the finished gpucc has no code of any other compiler in it. The CI does both.
+system's, or with `LIBC=-mmusl` in the environment those inside gpucc: then the finished gpucc has no code of any other
+compiler in it, has the same library inside again, and makes that library again from its source with the same bytes. The CI does both.
 [docs/self-hosting.md](../docs/self-hosting.md) has the steps to a gpucc that needs no other compiler at all. The
 compiler that gpucc builds is about 3.4 times slower than the one by `g++ -O1`, because gpucc hardly optimizes.
 

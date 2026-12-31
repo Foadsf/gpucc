@@ -73,7 +73,8 @@ struct CliOpts {
     std::string out_dir;
     std::string emit_archive;
     bool archive_begun = false;         // files in assembly language are in it already
-    std::string sysroot;                // --sysroot: where the target's headers and libraries are
+    std::string sysroot;                // --sysroot: where the target's headers and libraries are, or the place of those inside this executable
+    bool musl = false;                  // -mmusl: use the latter
     std::string builtin_inc = resolve_builtin_inc();
     GpuArchMode arch = ARCH_D_IR_PIPELINE;
     uint32_t batch_size = 96;
@@ -83,6 +84,7 @@ struct CliOpts {
     bool is_c11 = false;
     bool show_help = false;
     bool show_version = false;
+    bool show_licenses = false;
     bool bad_option = false;
     int spirv = -1; // SpvTarget, or -1 for x86-64
     bool mixed = false;  // files in C and in C++
@@ -147,9 +149,11 @@ static void print_usage(FILE* fp) {
         "  -static                Make a program that needs no library, with gpucc's own linker\n"
         "  -fuse-ld=<linker>      gpucc: that linker or none; others are passed to the system's C compiler\n"
         "  --sysroot=<dir>        Take the target's C library from <dir>\n"
+        "  -mmusl                 Use the C library inside gpucc and gpucc's own linker, as on systems without a C library\n"
         "  --profile              Print per-stage GPU pipeline timings\n"
         "  -h, --help             Show this help message\n"
         "  --version              Show the version\n"
+        "  --licenses             Show the licenses of gpucc and of the C library inside it\n"
         "\n"
         "Advanced & daemon options:\n"
         "  --arch=A|B|C|D         Select GPU backend architecture (default: D)\n"
@@ -185,9 +189,32 @@ static bool is_ignored_option(const std::string& a) {
 
 static int finish_without_compiling(const CliOpts& opt) {
     if (opt.show_version) { printf("gpucc %s\n", GPUCC_VERSION); return 0; }
+    if (opt.show_licenses) {
+        for (const char* n : {"LICENSE", "libc/COPYRIGHT"}) if (const gpucc_embedded_file* f = embedded::find(n)) {
+            printf("======== %s\n\n", n[0] == 'L' ? "gpucc" : "musl, the C library that programs get with -mmusl");
+            fwrite(f->data, 1, f->size, stdout);
+            printf("\n");
+        }
+        return 0;
+    }
     if (opt.bad_option) return 1;
     print_usage(opt.show_help ? stdout : stderr);
     return opt.show_help ? 0 : 1;
+}
+
+// The headers and the library always come from the same place: --sysroot, this machine, or the inside of this executable.
+static const char* choose_libc(CliOpts& opt) {
+    const std::string inside = embedded::libc();
+    if (!opt.musl) {
+        if (opt.sysroot.empty() && !HostVfsBuilder::system_has_libc()) opt.sysroot = inside;
+        return nullptr;
+    }
+    if (!opt.sysroot.empty()) return "-mmusl and --sysroot name two C libraries";
+    if (opt.other_linker) return "another linker cannot read the C library inside gpucc: leave out -mmusl or -fuse-ld";
+    if (inside.empty()) return "-mmusl: this gpucc was built without a C library inside; use --sysroot";
+    opt.sysroot = inside;
+    opt.own_linker = true;
+    return nullptr;
 }
 
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
@@ -204,6 +231,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a.empty()) continue;
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--version") { opt.show_version = true; return false; }
+        if (a == "--licenses") { opt.show_licenses = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
         if (a == "-c") { opt.compile_only = true; }
@@ -217,6 +245,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "--batch-size" && i + 1 < argc) { opt.batch_size = (uint32_t)atoi(argv[++i]); if (opt.batch_size < 1) opt.batch_size = 1; }
         else if (a == "--sysroot" && i + 1 < argc) { opt.sysroot = argv[++i]; }
         else if (a.rfind("--sysroot=", 0) == 0) { opt.sysroot = a.substr(10); }
+        else if (a == "-mmusl") { opt.musl = true; }
         else if (a == "--profile") { opt.profile = true; }
         else if (a == "--arch=A" || a == "--arch=a") { opt.arch = ARCH_A_TU_THREAD; }
         else if (a == "--arch=B" || a == "--arch=b") { opt.arch = ARCH_B_TU_WARP; }
@@ -303,6 +332,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                           : opt.mixed && !links(opt) ? "compile C and C++ files in runs of their own" : nullptr;
         if (wrong) { fprintf(stderr, "gpucc: %s\n", wrong); opt.bad_option = true; return false; }
     }
+    if (const char* wrong = opt.spirv < 0 ? choose_libc(opt) : nullptr) { fprintf(stderr, "gpucc: %s\n", wrong); opt.bad_option = true; return false; }
     if (!opt.inputs.empty() || opt.link_inputs.empty()) return !opt.inputs.empty();
     return true; // only object files: link them
 }
@@ -1589,10 +1619,12 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         for (const auto& li : opt.link_inputs) args.push_back(li);
         args.push_back("-o");
         args.push_back(exe_out);
-        // Static programs are gpucc's own work, unless an option needs another linker or the user names one.
+        // Static programs are gpucc's own work, unless an option needs another linker or the user names one. So are all
+        // programs with the C library inside gpucc.
         const std::string* unknown = nullptr;
         for (const auto& lf : opt.link_flags) if (!unknown && !linker::knows(lf)) unknown = &lf;
-        const bool is_static = opt.own_linker || std::find(opt.link_flags.begin(), opt.link_flags.end(), "-static") != opt.link_flags.end();
+        const bool inside = embedded::is_path(opt.sysroot);
+        const bool is_static = opt.own_linker || inside || std::find(opt.link_flags.begin(), opt.link_flags.end(), "-static") != opt.link_flags.end();
         if (opt.own_linker && unknown) {
             fprintf(stderr, "gpucc: gpucc's linker makes static programs and does not know this option: %s\n", unknown->c_str());
             rc = 1;
@@ -1614,7 +1646,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
                     }
                     if (part.inputs.empty()) continue;
                     if (cxx) part.compile_flags |= CF_CXX;
-                    part.unwind = opt.unwind; part.compile_only = true;
+                    part.unwind = opt.unwind; part.compile_only = true; part.sysroot = opt.sysroot;
                     part.out_dir = dir;
                     if (run_compile(part, daemon) != 0) return std::vector<std::string>();
                 }
@@ -1622,7 +1654,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
             };
             rc = linker::link(job);
         } else {
-            if (!opt.sysroot.empty()) args.push_back("--sysroot=" + opt.sysroot);
+            if (!opt.sysroot.empty() && !inside) args.push_back("--sysroot=" + opt.sysroot);
             for (const auto& lf : opt.link_flags) args.push_back(lf);
             if (any_cxx) for (const char* l : {"-lstdc++", "-lm", "-ldl"}) args.push_back(l);
             rc = host_os::run_first(host_os::linkers(), args);

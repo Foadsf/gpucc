@@ -1,4 +1,5 @@
 /* embed: writes files as a C table that ends up in the executable (struct gpucc_embedded_file, src/host_os.hpp).
+ * The bytes are string literals: compilers read these many times faster than lists of numbers.
  *   embed OUT.c NAME=FILE...     Sorted by NAME, for the binary search in the compiler. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,13 +26,19 @@ int main(int argc, char **argv)
     for (i = 0; i < n; i++) {
         char *file = strchr(argv[i + 2], 1);
         FILE *in;
-        int c;
+        int c, next;
         *file++ = 0;
         in = fopen(file, "rb");
         if (!in) { perror(file); return 1; }
-        fprintf(out, "static const unsigned char f%d[] __attribute__((aligned(8))) = {", i);
-        while ((c = getc(in)) != EOF) fprintf(out, "%s%d,", size[i]++ % 32 ? "" : "\n", c);
-        fprintf(out, "0};\n");
+        fprintf(out, "static const unsigned char f%d[] __attribute__((aligned(8))) = \"", i);
+        for (c = getc(in); c != EOF; c = next) {
+            next = getc(in);
+            if (size[i] && size[i] % 64 == 0) fprintf(out, "\"\n\"");
+            size[i]++;
+            if (c >= 32 && c < 127 && c != '"' && c != '\\' && c != '?') putc(c, out);
+            else fprintf(out, next >= '0' && next <= '7' ? "\\%03o" : "\\%o", (unsigned)c);
+        }
+        fprintf(out, "\";\n");
         fclose(in);
     }
     fprintf(out, "const struct gpucc_embedded_file gpucc_embedded[] = {\n");

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Checks an executable on the system it is made for:  sh scripts/smoke.sh PATH [OUTPUT_DIR]
-# The object files in OUTPUT_DIR must be the same on every system: scripts/compare.sh checks that.
+# The object files and programs in OUTPUT_DIR must be the same on every system: scripts/compare.sh checks that. The programs
+# are for x86-64 Linux, with the C library inside gpucc, so PATH has to be one that has it (`make full`).
 set -e
 bin=$1
 out=${2:-smoke-out}
@@ -9,17 +10,18 @@ mkdir -p "$out"
 failed() { echo "$1: exit code $2"; exit 1; }
 "$bin" --version
 
-# With one worker the output is reproducible. The headers are the ones inside the executable.
+# With one worker the output is reproducible.
 for f in portable/tools/chevron.c tests/portable/*.c tests/cxx/*.cpp tests/cxx/abi/*.cpp; do
-  case $f in *.cpp) o=$out/$(basename "$f" .cpp).cxx.obj ;; *) o=$out/$(basename "$f" .c).o ;; esac   # .obj: not linked by compare.sh
-  GPURT_WORKERS=1 "$bin" -c -nostdinc "-I<gpucc>/include" "-I<gpucc>/libc" "$f" -o "$o" || failed "$f with one worker" $?
-  "$bin" -c -nostdinc "-I<gpucc>/include" "-I<gpucc>/libc" "$f" -o "$out/parallel.tmp" || failed "$f with all processors" $?
+  case $f in *.cpp) o=$out/$(basename "$f" .cpp).cxx.obj ;; *) o=$out/$(basename "$f" .c).obj ;; esac
+  GPURT_WORKERS=1 "$bin" -c -mmusl "$f" -o "$o" || failed "$f with one worker" $?
+  "$bin" -c -mmusl "$f" -o "$out/parallel.tmp" || failed "$f with all processors" $?
+  case $f in tests/cxx/abi/*) ;; *) GPURT_WORKERS=1 "$bin" -mmusl "$f" -o "${o%.obj}.run" || failed "$f as a program" $? ;; esac
 done
-GPURT_WORKERS=1 "$bin" -c -fopenmp -nostdinc "-I<gpucc>/include" "-I<gpucc>/libc" tests/openmp.c -o "$out/openmp.obj" || failed tests/openmp.c $?  # needs libgomp, so not run here
+GPURT_WORKERS=1 "$bin" -c -fopenmp -mmusl tests/openmp.c -o "$out/openmp.obj" || failed tests/openmp.c $?  # needs libgomp, so not linked here
 rm -f "$out/parallel.tmp"
 # Files in assembly language, by gpucc's own assembler, and an archive
-for f in sections instructions; do GPUCC_AS=none "$bin" -c tests/asm/$f.s -o "$out/$f.obj" || failed tests/asm/$f.s $?; done
-GPURT_WORKERS=1 "$bin" -c -nostdinc "-I<gpucc>/include" "-I<gpucc>/libc" --emit-archive "$out/archive.obj" tests/portable/text.c tests/asm/sections.s tests/portable/static_address.c || failed "an archive" $?
+for f in sections instructions names; do GPUCC_AS=none "$bin" -c tests/asm/$f.s -o "$out/$f.obj" || failed tests/asm/$f.s $?; done
+GPURT_WORKERS=1 "$bin" -c -mmusl --emit-archive "$out/archive.obj" tests/portable/text.c tests/asm/sections.s tests/portable/static_address.c || failed "an archive" $?
 
 # Wrong programs are refused, with the place, and leave no object file.
 n=0

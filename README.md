@@ -47,7 +47,7 @@ This fork makes it independent of the vendor and extends it for high-performance
 | **OpenCL C to SPIR-V** | works; on NVIDIA's old OpenGL driver (470) some large kernels compute wrong values, OpenCL and Vulkan are right |
 | **SYCL** | first stage: buffers, USM, `nd_range`, on OpenCL devices or the CPU |
 | **CUDA build** | all tests pass on a GeForce GT 735M (Kepler, 2 GB) |
-| **Self-hosting** | gpucc compiles, assembles and links itself, and the result does it again with the same bytes. With [a C library that it makes too](portable/README.md#a-c-library-by-gpucc) (musl) and its own C++ runtime, no code of another compiler is left in it, on x86-64 Linux. Next: [other systems and processors](docs/self-hosting.md) |
+| **Self-hosting** | gpucc compiles, assembles and links itself, and the result does it again with the same bytes. [A C library that it makes too](portable/README.md#a-c-library-by-gpucc) (musl) and its own C++ runtime are inside: **one file makes C and C++ programs on a system that has nothing else**, and has no code of another compiler in it, on x86-64 Linux. Next: [other systems and processors](docs/self-hosting.md) |
 | **Generated code** | x86-64 Linux only; about as fast as `gcc -O0` |
 
 [portable/README.md](portable/README.md) has the details, what is tested where, and everything that is missing.
@@ -167,6 +167,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [x] C++: classes, templates, exceptions; SYCL, first stage
 - [x] gpucc compiles, assembles and links itself, checked in three stages
 - [x] A C library, musl, compiled, assembled and archived by gpucc alone
+- [x] That library inside the executable: one file that makes programs without anything else installed, `-mmusl`
 - [x] Complex numbers and all of `__int128`
 - [x] What is under C++: `new`, exceptions, `type_info`, so gpucc makes itself without any code of another compiler
 - [ ] **Self-hosting**: everything in one file, more processors and file formats ([plan](docs/self-hosting.md))
