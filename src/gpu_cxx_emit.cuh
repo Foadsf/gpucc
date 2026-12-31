@@ -578,7 +578,12 @@
         use(d);
         uses_atexit = true;
         if (e == v->t) { w("__cxa_atexit((void(*)(void*))"); wn(link_name(d)); w(",&"); wn(link_name(v)); w(",&__dso_handle);\n"); return; }
-        fail(v->tok, "gpucc does not know static arrays of objects with destructors:", v->name);
+        const uint32_t id = ++next_id;
+        Buf* was = o;
+        o = &text_vars;
+        w("static void _all"); wu(id); w("(void*_p){for(unsigned long _n="); wu(objects_in(v->t)); w(";_n--;)"); wn(link_name(d)); w("(("); type(ptr(e)); w(")_p+_n);}\n");
+        o = was;
+        w("__cxa_atexit(_all"); wu(id); w(",&"); wn(link_name(v)); w(",&__dso_handle);\n");
     }
     bool uses_atexit, startup;
     struct Temp { uint32_t id; Type* t; };
@@ -803,7 +808,7 @@
         at.k = PL_TEMP; at.i = id;
         put(&at, e);
         wc(',');
-        if (e->t->k == TY_CLASS && !trivial_dtor(e->t)) {
+        if (!is_ref(e->t) && !trivial_dtor(e->t)) {
             Buf* was = o;
             o = temps_to;
             w("_Bool _d"); wu(id); w("=0;");
@@ -819,10 +824,19 @@
     __device__ __noinline__ void finish_temps(List<Temp>& l, uint32_t from = 0) {
         while (l.n > from) {
             const Temp q = l.p[--l.n];
-            Func* d = dtor_of(q.t->cls);
-            use(d);
-            w("if(_d"); wu(q.id); w("){_d"); wu(q.id); w("=0;"); wn(link_name(d)); w("(&_t"); wu(q.id); w(");}\n");
+            finish_temp(q.id, q.t);
         }
+    }
+    __device__ __noinline__ void finish_temp(uint32_t id, Type* t) {
+        w("if(_d"); wu(id); w("){_d"); wu(id); w("=0;");
+        Type* e = t;
+        while (e->k == TY_ARRAY) e = e->base;
+        Func* d = dtor_of(e->cls);
+        use(d);
+        if (t->k == TY_ARRAY) { w("for(unsigned long _n="); wu(objects_in(t)); w(";_n--;)"); }
+        wn(link_name(d));
+        if (t->k == TY_ARRAY) { w("(("); type(ptr(e)); w(")_t"); wu(id); w("+_n"); } else { w("(&_t"); wu(id); }
+        w(");}\n");
     }
     // Can `e` stand in the braces of a declaration?
     __device__ __noinline__ bool simple(Expr* e) {

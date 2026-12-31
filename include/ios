@@ -1,0 +1,4 @@
+#ifndef _GPUCC_IOS
+#define _GPUCC_IOS
+#include <bits/streams.h>
+#endif

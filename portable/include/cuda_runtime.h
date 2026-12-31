@@ -2,15 +2,6 @@
 // Found instead of NVIDIA's header because portable/include comes first in the include path.
 #pragma once
 // Standard headers first: several use __noinline__ and friends as attribute names.
-#if defined(__GPUCC__)  // compiles the kernels, but not the driver with its containers
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <type_traits>
-#else
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -36,9 +27,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(__GPUCC__)  // gpucc has no vector types
 #include <immintrin.h>
-#endif
 #endif
 #include "gpurt.h"
 #if defined(_WIN32)
@@ -163,11 +153,7 @@ static inline const char* cudaGetErrorString(cudaError_t e) {
 }
 enum cudaMemcpyKind { cudaMemcpyHostToHost, cudaMemcpyHostToDevice, cudaMemcpyDeviceToHost, cudaMemcpyDeviceToDevice, cudaMemcpyDefault };
 typedef struct gpurt_stream* cudaStream_t;
-#if defined(__GPUCC__)
-struct gpurt_event { long t; };
-#else
 struct gpurt_event { std::chrono::steady_clock::time_point t; };
-#endif
 typedef gpurt_event* cudaEvent_t;
 enum { cudaStreamNonBlocking = 1, cudaEventDisableTiming = 2, cudaHostRegisterDefault = 0 };
 enum cudaLimit { cudaLimitStackSize };
@@ -200,7 +186,6 @@ static inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, cuda
 static inline cudaError_t cudaMemset(void* d, int v, size_t n) { if (n) memset(d, v, n); return cudaSuccess; }
 static inline cudaError_t cudaMemsetAsync(void* d, int v, size_t n, cudaStream_t = nullptr) { return cudaMemset(d, v, n); }
 
-#if !defined(__GPUCC__)
 static inline cudaError_t cudaEventCreate(cudaEvent_t* e) { *e = new gpurt_event{std::chrono::steady_clock::now()}; return cudaSuccess; }
 static inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned) { return cudaEventCreate(e); }
 static inline cudaError_t cudaEventDestroy(cudaEvent_t e) { delete e; return cudaSuccess; }
@@ -210,7 +195,6 @@ static inline cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t a, cudaEve
     *ms = std::chrono::duration<float, std::milli>(b->t - a->t).count();
     return cudaSuccess;
 }
-#endif
 static inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned) { *s = nullptr; return cudaSuccess; }
 static inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
 static inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned) { return cudaSuccess; }

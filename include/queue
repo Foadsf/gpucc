@@ -1,0 +1,50 @@
+#ifndef _GPUCC_QUEUE
+#define _GPUCC_QUEUE
+#include <algorithm>
+#include <deque>
+#include <functional>
+#include <vector>
+
+namespace std {
+inline namespace __gpucc {
+template <class T, class C = deque<T>> class queue {
+    C c;
+public:
+    typedef T value_type;
+    typedef size_t size_type;
+    typedef C container_type;
+    queue() {}
+    explicit queue(C from) : c(std::move(from)) {}
+    bool empty() const { return c.empty(); }
+    size_t size() const { return c.size(); }
+    T& front() { return c.front(); }
+    const T& front() const { return c.front(); }
+    T& back() { return c.back(); }
+    const T& back() const { return c.back(); }
+    void push(const T& v) { c.push_back(v); }
+    void push(T&& v) { c.push_back(std::move(v)); }
+    template <class... A> T& emplace(A&&... a) { return c.emplace_back(std::forward<A>(a)...); }
+    void pop() { c.pop_front(); }
+    void swap(queue& o) noexcept { c.swap(o.c); }
+};
+template <class T, class C = vector<T>, class Less = less<T>> class priority_queue {
+    C    c;
+    Less less_;
+public:
+    typedef T value_type;
+    typedef size_t size_type;
+    typedef C container_type;
+    priority_queue() : c(), less_() {}
+    explicit priority_queue(const Less& l) : c(), less_(l) {}
+    template <class I> priority_queue(I b, I e) : c(b, e), less_() { make_heap(c.begin(), c.end(), less_); }
+    bool empty() const { return c.empty(); }
+    size_t size() const { return c.size(); }
+    const T& top() const { return c.front(); }
+    void push(const T& v) { c.push_back(v); push_heap(c.begin(), c.end(), less_); }
+    void push(T&& v) { c.push_back(std::move(v)); push_heap(c.begin(), c.end(), less_); }
+    template <class... A> void emplace(A&&... a) { c.emplace_back(std::forward<A>(a)...); push_heap(c.begin(), c.end(), less_); }
+    void pop() { pop_heap(c.begin(), c.end(), less_); c.pop_back(); }
+};
+}
+}
+#endif

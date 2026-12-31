@@ -6198,7 +6198,7 @@ void gpu_run_backend_arch_d(
             CUDA_CHECK(cudaMemcpy(h_ptoks, d_skel_order, sizeof(uint32_t) * n_par_funcs, cudaMemcpyDeviceToHost));
             for (uint32_t i = 0; i < n_par_funcs; i++) pord[i] = i;
             if (n_par_funcs > 1u) {
-                std::sort(pord, pord + n_par_funcs, [&](uint32_t a, uint32_t b) { return h_ptoks[a] > h_ptoks[b]; });
+                std::sort(pord, pord + n_par_funcs, [&](uint32_t a, uint32_t b) { return h_ptoks[a] != h_ptoks[b] ? h_ptoks[a] > h_ptoks[b] : a < b; });
             }
             CUDA_CHECK(cudaMemcpy(d_skel_order, pord, sizeof(uint32_t) * n_par_funcs, cudaMemcpyHostToDevice));
         }
@@ -6210,7 +6210,7 @@ void gpu_run_backend_arch_d(
             CUDA_CHECK(cudaMemcpy(h_stoks, d_solo_toks, sizeof(uint32_t) * n_solo_total, cudaMemcpyDeviceToHost));
             uint32_t ord[SOLO_MAX_ITEMS];
             for (uint32_t i = 0; i < n_solo_total; i++) ord[i] = i;
-            std::sort(ord, ord + n_solo_total, [&](uint32_t a, uint32_t b) { return h_stoks[a] > h_stoks[b]; });
+            std::sort(ord, ord + n_solo_total, [&](uint32_t a, uint32_t b) { return h_stoks[a] != h_stoks[b] ? h_stoks[a] > h_stoks[b] : a < b; });
             uint32_t sorted_ids[SOLO_MAX_ITEMS];
             for (uint32_t i = 0; i < n_solo_total; i++) sorted_ids[i] = h_sids[ord[i]];
             CUDA_CHECK(cudaMemcpy(d_solo_ids, sorted_ids, sizeof(uint32_t) * n_solo_total, cudaMemcpyHostToDevice));
@@ -6812,7 +6812,7 @@ void gpu_run_backend_arch_d(
                 const auto& sb = st->mini_pack.tus[b];
                 uint64_t wa = (sa.top_asm_len > 0 ? 1000000ULL + (uint64_t)sa.top_asm_len : 0ULL) + (uint64_t)sa.func_cnt * 16ULL;
                 uint64_t wb = (sb.top_asm_len > 0 ? 1000000ULL + (uint64_t)sb.top_asm_len : 0ULL) + (uint64_t)sb.func_cnt * 16ULL;
-                return wa > wb;
+                return wa != wb ? wa > wb : a < b;
             });
 
             std::vector<uint32_t> pure_tus;

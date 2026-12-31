@@ -1,0 +1,4 @@
+#ifndef _GPUCC_OSTREAM
+#define _GPUCC_OSTREAM
+#include <bits/streams.h>
+#endif

@@ -148,4 +148,8 @@ $(SELF)/gpucc-$(SELFARCH): $(KERNELS:%=$(SELF)/%.$(SELFARCH).o) $(KERNELS:%=$(SE
 self: $(SELF)/gpucc-$(SELFARCH)
 	sh scripts/self.sh $(B)/gpucc $< $(SELF)/out-$(SELFARCH) $(INC) -- $(KERNELS:%=$(GEN)/%.cpp)
 
-.PHONY: pcuda mpi spirv opencl-test selfhost self
+# All of gpucc compiled by gpucc, also the driver, in three stages. $(CC) only links.
+bootstrap: $(B)/gpucc $(B)/embedded.c $(UNITS:%=$(GEN)/%.cpp) $(HDRS)
+	sh scripts/bootstrap.sh $(B)/gpucc $(GEN) $(B)/embedded.c $(B)/boot
+
+.PHONY: pcuda mpi spirv opencl-test selfhost self bootstrap

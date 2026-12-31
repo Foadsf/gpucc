@@ -39,6 +39,7 @@ make -f portable/Makefile opencl-test    # same object files with the lexer on t
 make -f portable/Makefile spirv          # lexer kernels as SPIR-V, and an OpenCL program that runs them
 make -f portable/Makefile pcuda ACPP=... # lexer kernels through AdaptiveCpp
 make -f portable/Makefile selfhost       # gpucc compiles its own C sources
+make -f portable/Makefile bootstrap      # gpucc compiles all of gpucc, and the result does it again: same bytes?
 ```
 
 `portable/spirv/lexer.spv` is checked in, so that only a change of the lexer kernels needs clang and `llvm-spirv`:
@@ -203,20 +204,21 @@ kernel translates the C++ into C, which then takes the usual way through all fou
   gap: when the *address* of a template function is taken whose parameters depend on `T` through an array or another
   class template, like `f(Box<T>)`, its name differs from g++'s.
 * **Library:** gpucc brings the headers that need no library: `<cstdint>`, `<cstring>` and the other C ones,
-  `<type_traits>`, `<utility>`, `<new>`, `<typeinfo>`, `<exception>`, `<stdexcept>` (without `std::string`), a small
-  `<algorithm>`, and small ones of its own, which objects of other compilers cannot take: `<vector>`, `<string>`,
-  `<atomic>`, `<mutex>`, `<condition_variable>`, `<thread>` and `<chrono>`. There is no `<iostream>`.
+  `<type_traits>`, `<utility>`, `<new>`, `<typeinfo>`, `<exception>`, `<stdexcept>` (without `std::string`), `<initializer_list>`,
+  `<iterator>` and `<algorithm>`, and small ones of its own, which objects of other compilers cannot take: `<string>`,
+  `<string_view>`, `<vector>`, `<deque>`, `<queue>`, `<map>`, `<set>`, `<unordered_map>`, `<unordered_set>`, `<memory>`,
+  `<functional>`, `<atomic>`, `<mutex>`, `<condition_variable>`, `<thread>`, `<chrono>`, `<fstream>`, `<sstream>` and
+  `<filesystem>`. They have what gpucc itself uses and a little more, not all of the standard. There is no `<iostream>`.
 * **Exceptions:** `throw`, `try`, `catch`, function `try` blocks and `noexcept`, with the tables that g++ and clang++ use, so
   an exception can cross their code and that of gpucc in both directions. `-fno-exceptions` leaves them out. For C code
   that exceptions have to pass, such as a callback, use `-fexceptions`, as with gcc.
 * **Refused with a message:** virtual base classes, pointers to members, inherited
   constructors, explicit instantiations, members of class templates defined outside of the class, pointers as template
-  arguments, `auto` parameters outside of lambdas, `initializer_list`, user-defined literals, template
-  lambdas, `[*this]`, static arrays of objects with destructors, `goto` beside objects with destructors, `alloca` in a
+  arguments, `auto` parameters outside of lambdas, user-defined literals, template
+  lambdas, `[*this]`, `goto` beside objects with destructors, `alloca` in a
   function with `try`, initial values for `new T[n]`, C++ with `-fopenmp`.
 * **Accepted, though wrong:** the use of private members, and a function that may throw for a pointer to a `noexcept` one:
   `noexcept` is not part of a function's type here.
-* `initializer_list` is missing in the library as well: `std::vector<int> v{1, 2, 3}` does not work.
 * `#x` in a macro shows numbers without their separators: `1000` for `1'000`.
 
 `tests/cxx` has the programs that test this, `tests/errors/cxx` the wrong ones.
@@ -306,8 +308,9 @@ and C++ front ends, all code generators and the ELF writer, are C++ that gpucc c
 checks that the new compiler makes the same object files and messages as the first one, for all tests and also for its
 own kernels.
 
-So is the runtime that starts the kernels on threads. The other half of gpucc, which reads files and calls the linker,
-uses much more of the C++ standard library and is still compiled by the system's C++ compiler.
+`make -f portable/Makefile bootstrap` goes further: gpucc compiles all of its source, also the half that reads files and
+calls the linker, with its own C++ library. The gpucc that comes out compiles everything once more, and all object files
+have to be the same, byte for byte. Only the linker and the libraries under it are still the system's.
 [docs/self-hosting.md](../docs/self-hosting.md) has the steps to a gpucc that needs no other compiler at all. The
 compiler that gpucc builds is about 3.4 times slower than the one by `g++ -O1`, because gpucc hardly optimizes.
 

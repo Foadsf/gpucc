@@ -1,0 +1,23 @@
+#ifndef _GPUCC_SSTREAM
+#define _GPUCC_SSTREAM
+#include <bits/streams.h>
+
+namespace std {
+inline namespace __gpucc {
+class istringstream : public istream {
+public:
+    istringstream() {}
+    explicit istringstream(const string& text) { s = text; }
+    string str() const { return s; }
+    void str(const string& text) { s = text; at = 0; }
+};
+class ostringstream : public ostream {
+public:
+    ostringstream() {}
+    explicit ostringstream(const string& text) { s = text; }
+    string str() const { return s; }
+    void str(const string& text) { s = text; }
+};
+}
+}
+#endif

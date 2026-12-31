@@ -1,0 +1,122 @@
+#ifndef _GPUCC_DEQUE
+#define _GPUCC_DEQUE
+#include <cstddef>
+#include <initializer_list>
+#include <iterator>
+#include <new>
+#include <stdexcept>
+#include <utility>
+
+// Blocks of objects and a table of the blocks. Adding at either end moves no object.
+namespace std {
+inline namespace __gpucc {
+template <class T> struct __block { static constexpr size_t size = sizeof(T) >= 256 ? 2 : 512 / sizeof(T); };
+template <class T, class R> class __deque_iterator {    // R: T or const T
+public:
+    T**    m;
+    size_t i;
+    typedef ptrdiff_t difference_type;
+    typedef T value_type;
+    typedef R* pointer;
+    typedef R& reference;
+    typedef random_access_iterator_tag iterator_category;
+    __deque_iterator() : m(nullptr), i(0) {}
+    __deque_iterator(T** t, size_t k) : m(t), i(k) {}
+    operator __deque_iterator<T, const T>() const { return __deque_iterator<T, const T>(m, i); }
+    R& operator*() const { return m[i / __block<T>::size][i % __block<T>::size]; }
+    R* operator->() const { return &**this; }
+    R& operator[](ptrdiff_t k) const { return *(*this + k); }
+    __deque_iterator& operator++() { i++; return *this; }
+    __deque_iterator operator++(int) { __deque_iterator r = *this; i++; return r; }
+    __deque_iterator& operator--() { i--; return *this; }
+    __deque_iterator operator--(int) { __deque_iterator r = *this; i--; return r; }
+    __deque_iterator& operator+=(ptrdiff_t k) { i += (size_t)k; return *this; }
+    __deque_iterator& operator-=(ptrdiff_t k) { i -= (size_t)k; return *this; }
+    __deque_iterator operator+(ptrdiff_t k) const { return __deque_iterator(m, i + (size_t)k); }
+    __deque_iterator operator-(ptrdiff_t k) const { return __deque_iterator(m, i - (size_t)k); }
+    ptrdiff_t operator-(const __deque_iterator& o) const { return (ptrdiff_t)(i - o.i); }
+    bool operator==(const __deque_iterator& o) const { return i == o.i; }
+    bool operator!=(const __deque_iterator& o) const { return i != o.i; }
+    bool operator<(const __deque_iterator& o) const { return i < o.i; }
+};
+template <class T> class deque {
+    static constexpr size_t B = __block<T>::size;
+    T**    m;               // blocks, nullptr where none is yet
+    size_t blocks, from, n; // the first object is number `from`
+    T* slot(size_t i) const { return m[i / B] + i % B; }
+    T* room(size_t i) { T*& q = m[i / B]; if (!q) q = (T*)::operator new(B * sizeof(T)); return q + i % B; }
+    void widen(bool front) {     // more of the table at one end; the blocks stay
+        if (!front && from >= B && from / B >= blocks / 2) {     // the other end has enough
+            const size_t k = from / B;
+            T** t = new T*[blocks];
+            for (size_t i = 0; i < blocks; i++) t[i] = m[(i + k) % blocks];
+            delete[] m;
+            m = t;
+            from -= k * B;
+            return;
+        }
+        const size_t more = blocks ? blocks : 4, add = front ? more : 0;
+        T** t = new T*[blocks + more]();
+        for (size_t i = 0; i < blocks; i++) t[add + i] = m[i];
+        delete[] m;
+        m = t; blocks += more; from += add * B;
+    }
+    void start() { m = nullptr; blocks = from = n = 0; }
+    void take(deque& o) { m = o.m; blocks = o.blocks; from = o.from; n = o.n; o.start(); }
+    void free_all() { clear(); for (size_t i = 0; i < blocks; i++) ::operator delete((void*)m[i]); delete[] m; }
+public:
+    typedef T value_type;
+    typedef size_t size_type;
+    typedef ptrdiff_t difference_type;
+    typedef T& reference;
+    typedef const T& const_reference;
+    typedef __deque_iterator<T, T> iterator;
+    typedef __deque_iterator<T, const T> const_iterator;
+    typedef std::reverse_iterator<iterator> reverse_iterator;
+    typedef std::reverse_iterator<const_iterator> const_reverse_iterator;
+    deque() noexcept { start(); }
+    explicit deque(size_t k) { start(); resize(k); }
+    deque(size_t k, const T& v) { start(); resize(k, v); }
+    template <class I, class = typename enable_if<!is_integral<I>::value>::type> deque(I b, I e) { start(); for (; b != e; ++b) emplace_back(*b); }
+    deque(initializer_list<T> l) { start(); for (const T* p = l.begin(); p != l.end(); ++p) push_back(*p); }
+    deque(const deque& o) { start(); for (size_t i = 0; i < o.n; i++) push_back(o[i]); }
+    deque(deque&& o) noexcept { take(o); }
+    ~deque() { free_all(); }
+    deque& operator=(const deque& o) { if (this != &o) { deque t(o); free_all(); take(t); } return *this; }
+    deque& operator=(deque&& o) noexcept { if (this != &o) { free_all(); take(o); } return *this; }
+    void swap(deque& o) noexcept { deque t(std::move(o)); o = std::move(*this); *this = std::move(t); }
+    void clear() noexcept { while (n) pop_back(); from = blocks / 2 * B; }
+    template <class... A> T& emplace_back(A&&... a) { if (from + n >= blocks * B) widen(false); T* q = new ((void*)room(from + n)) T(std::forward<A>(a)...); n++; return *q; }
+    template <class... A> T& emplace_front(A&&... a) { if (!from) widen(true); T* q = new ((void*)room(from - 1)) T(std::forward<A>(a)...); from--; n++; return *q; }
+    void push_back(const T& v) { emplace_back(v); }
+    void push_back(T&& v) { emplace_back(std::move(v)); }
+    void push_front(const T& v) { emplace_front(v); }
+    void push_front(T&& v) { emplace_front(std::move(v)); }
+    void pop_back() { slot(from + --n)->~T(); }
+    void pop_front() { slot(from++)->~T(); if (!--n) from = blocks / 2 * B; }
+    void resize(size_t k) { while (n > k) pop_back(); while (n < k) emplace_back(); }
+    void resize(size_t k, const T& v) { while (n > k) pop_back(); while (n < k) push_back(v); }
+    size_t size() const noexcept { return n; }
+    bool empty() const noexcept { return n == 0; }
+    T& operator[](size_t i) { return *slot(from + i); }
+    const T& operator[](size_t i) const { return *slot(from + i); }
+    T& at(size_t i) { if (i >= n) throw out_of_range("deque::at"); return *slot(from + i); }
+    const T& at(size_t i) const { if (i >= n) throw out_of_range("deque::at"); return *slot(from + i); }
+    T& front() { return *slot(from); }
+    const T& front() const { return *slot(from); }
+    T& back() { return *slot(from + n - 1); }
+    const T& back() const { return *slot(from + n - 1); }
+    iterator begin() noexcept { return iterator(m, from); }
+    iterator end() noexcept { return iterator(m, from + n); }
+    const_iterator begin() const noexcept { return const_iterator(m, from); }
+    const_iterator end() const noexcept { return const_iterator(m, from + n); }
+    const_iterator cbegin() const noexcept { return begin(); }
+    const_iterator cend() const noexcept { return end(); }
+    reverse_iterator rbegin() { return reverse_iterator(end()); }
+    reverse_iterator rend() { return reverse_iterator(begin()); }
+    iterator erase(const_iterator i) { const size_t k = i.i - from; for (size_t j = k; j + 1 < n; j++) (*this)[j] = std::move((*this)[j + 1]); pop_back(); return begin() + (ptrdiff_t)k; }
+};
+template <class T> bool operator==(const deque<T>& a, const deque<T>& b) { if (a.size() != b.size()) return false; for (size_t i = 0; i < a.size(); i++) if (!(a[i] == b[i])) return false; return true; }
+}
+}
+#endif

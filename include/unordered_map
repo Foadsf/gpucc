@@ -1,0 +1,45 @@
+#ifndef _GPUCC_UNORDERED_MAP
+#define _GPUCC_UNORDERED_MAP
+#include <bits/table.h>
+#include <stdexcept>
+
+namespace std {
+inline namespace __gpucc {
+template <class K, class T, class Hash = hash<K>, class Same = equal_to<K>> class unordered_map : public __table<K, pair<const K, T>, __key_first, Hash, Same, false, false> {
+    typedef __table<K, pair<const K, T>, __key_first, Hash, Same, false, false> base;
+public:
+    typedef T mapped_type;
+    typedef pair<const K, T> value_type;
+    typedef typename base::iterator iterator;
+    typedef typename base::const_iterator const_iterator;
+    unordered_map() {}
+    unordered_map(initializer_list<value_type> l) { insert(l.begin(), l.end()); }
+    template <class I> unordered_map(I b, I e) { insert(b, e); }
+    T& operator[](const K& k) { return this->__with_key(k, k, T()).first->second; }
+    T& operator[](K&& k) { return this->__with_key(k, std::move(k), T()).first->second; }
+    T& at(const K& k) { iterator i = this->find(k); if (i == this->end()) throw out_of_range("unordered_map::at"); return i->second; }
+    const T& at(const K& k) const { const_iterator i = this->find(k); if (i == this->end()) throw out_of_range("unordered_map::at"); return i->second; }
+    pair<iterator, bool> insert(const value_type& v) { return this->__with_key(v.first, v); }
+    pair<iterator, bool> insert(value_type&& v) { return this->__with_key(v.first, std::move(v)); }
+    template <class I> void insert(I b, I e) { for (; b != e; ++b) this->__emplace(*b); }
+    void insert(initializer_list<value_type> l) { insert(l.begin(), l.end()); }
+    template <class... A> pair<iterator, bool> emplace(A&&... a) { return this->__emplace(std::forward<A>(a)...); }
+    template <class... A> pair<iterator, bool> try_emplace(const K& k, A&&... a) { return this->__with_key(k, k, T(std::forward<A>(a)...)); }
+    template <class U> pair<iterator, bool> insert_or_assign(const K& k, U&& v) { iterator i = this->find(k); if (i == this->end()) return emplace(k, std::forward<U>(v)); i->second = std::forward<U>(v); return pair<iterator, bool>(i, false); }
+};
+template <class K, class T, class Hash = hash<K>, class Same = equal_to<K>> class unordered_multimap : public __table<K, pair<const K, T>, __key_first, Hash, Same, true, false> {
+    typedef __table<K, pair<const K, T>, __key_first, Hash, Same, true, false> base;
+public:
+    typedef T mapped_type;
+    typedef pair<const K, T> value_type;
+    typedef typename base::iterator iterator;
+    unordered_multimap() {}
+    unordered_multimap(initializer_list<value_type> l) { insert(l.begin(), l.end()); }
+    iterator insert(const value_type& v) { return this->__with_key(v.first, v).first; }
+    iterator insert(value_type&& v) { return this->__with_key(v.first, std::move(v)).first; }
+    template <class I> void insert(I b, I e) { for (; b != e; ++b) this->__emplace(*b); }
+    template <class... A> iterator emplace(A&&... a) { return this->__emplace(std::forward<A>(a)...).first; }
+};
+}
+}
+#endif

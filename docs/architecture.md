@@ -72,6 +72,7 @@ right place.
 
 **Building gpucc with itself.** `GPUCC_PART` divides each `.cu` file: with 1, only the kernels remain, for gpucc; with 2, only
 the host code, for the system's compiler. `chevron --host` turns kernel definitions into declarations for the second part.
+`scripts/bootstrap.sh` needs no division: gpucc compiles every file whole, three stages are compared.
 
 ## 5. Source Layout
 

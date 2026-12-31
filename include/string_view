@@ -1,0 +1,93 @@
+#ifndef _GPUCC_STRING_VIEW
+#define _GPUCC_STRING_VIEW
+#include <cstddef>
+#include <cstring>
+#include <iterator>
+#include <utility>
+
+// A small std::string_view of gpucc's own, as in <string>.
+namespace std {
+// These work on n characters at p. `none` is npos.
+struct __text {
+    static constexpr size_t none = (size_t)-1;
+    static constexpr size_t length(const char* s) { size_t n = 0; while (s[n]) n++; return n; }
+    static size_t find(const char* p, size_t n, const char* s, size_t k, size_t from) {
+        if (from > n || k > n - from) return none;
+        if (!k) return from;
+        const char *q = p + from, *last = p + (n - k);
+        while (q <= last && (q = (const char*)memchr(q, s[0], (size_t)(last - q) + 1))) { if (!memcmp(q, s, k)) return (size_t)(q - p); q++; }
+        return none;
+    }
+    static size_t find(const char* p, size_t n, char c, size_t from) {
+        if (from >= n) return none;
+        const char* q = (const char*)memchr(p + from, c, n - from);
+        return q ? (size_t)(q - p) : none;
+    }
+    static size_t rfind(const char* p, size_t n, const char* s, size_t k, size_t from) {
+        if (k > n) return none;
+        for (size_t i = from < n - k ? from : n - k;; i--) { if (!memcmp(p + i, s, k)) return i; if (!i) return none; }
+    }
+    static bool in(char c, const char* s, size_t k) { for (size_t i = 0; i < k; i++) if (s[i] == c) return true; return false; }
+    // The first or last character that is (or is not) one of those in s
+    static size_t first(const char* p, size_t n, const char* s, size_t k, size_t from, bool want) { for (size_t i = from; i < n; i++) if (in(p[i], s, k) == want) return i; return none; }
+    static size_t last(const char* p, size_t n, const char* s, size_t k, size_t from, bool want) { for (size_t i = from < n ? from + 1 : n; i-- > 0;) if (in(p[i], s, k) == want) return i; return none; }
+    static int compare(const char* a, size_t n, const char* b, size_t k) { const size_t m = n < k ? n : k; const int d = m ? memcmp(a, b, m) : 0; return d ? d : n < k ? -1 : n > k; }
+};
+
+inline namespace __gpucc {
+class string_view {
+    const char* p;
+    size_t      n;
+public:
+    using value_type = char;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using iterator = const char*;
+    using const_iterator = const char*;
+    using reference = const char&;
+    using const_reference = const char&;
+    using const_reverse_iterator = std::reverse_iterator<const char*>;
+    static constexpr size_t npos = (size_t)-1;
+    constexpr string_view() noexcept : p(nullptr), n(0) {}
+    constexpr string_view(const char* s) : p(s), n(__text::length(s)) {}
+    constexpr string_view(const char* s, size_t k) : p(s), n(k) {}
+    constexpr const char* data() const noexcept { return p; }
+    constexpr size_t size() const noexcept { return n; }
+    constexpr size_t length() const noexcept { return n; }
+    constexpr bool empty() const noexcept { return n == 0; }
+    constexpr const char& operator[](size_t i) const { return p[i]; }
+    constexpr const char& front() const { return p[0]; }
+    constexpr const char& back() const { return p[n - 1]; }
+    constexpr const char* begin() const noexcept { return p; }
+    constexpr const char* end() const noexcept { return p + n; }
+    constexpr const char* cbegin() const noexcept { return p; }
+    constexpr const char* cend() const noexcept { return p + n; }
+    const_reverse_iterator rbegin() const { return const_reverse_iterator(p + n); }
+    const_reverse_iterator rend() const { return const_reverse_iterator(p); }
+    constexpr void remove_prefix(size_t k) { p += k; n -= k; }
+    constexpr void remove_suffix(size_t k) { n -= k; }
+    constexpr string_view substr(size_t at = 0, size_t k = npos) const { if (at > n) at = n; return string_view(p + at, k < n - at ? k : n - at); }
+    void swap(string_view& o) noexcept { string_view t = *this; *this = o; o = t; }
+    int compare(string_view o) const { return __text::compare(p, n, o.p, o.n); }
+    size_t find(string_view s, size_t from = 0) const { return __text::find(p, n, s.p, s.n, from); }
+    size_t find(char c, size_t from = 0) const { return __text::find(p, n, c, from); }
+    size_t rfind(string_view s, size_t from = npos) const { return __text::rfind(p, n, s.p, s.n, from); }
+    size_t rfind(char c, size_t from = npos) const { return __text::rfind(p, n, &c, 1, from); }
+    size_t find_first_of(string_view s, size_t from = 0) const { return __text::first(p, n, s.p, s.n, from, true); }
+    size_t find_first_of(char c, size_t from = 0) const { return find(c, from); }
+    size_t find_last_of(string_view s, size_t from = npos) const { return __text::last(p, n, s.p, s.n, from, true); }
+    size_t find_last_of(char c, size_t from = npos) const { return rfind(c, from); }
+    size_t find_first_not_of(string_view s, size_t from = 0) const { return __text::first(p, n, s.p, s.n, from, false); }
+    size_t find_first_not_of(char c, size_t from = 0) const { return __text::first(p, n, &c, 1, from, false); }
+    size_t find_last_not_of(string_view s, size_t from = npos) const { return __text::last(p, n, s.p, s.n, from, false); }
+    size_t find_last_not_of(char c, size_t from = npos) const { return __text::last(p, n, &c, 1, from, false); }
+};
+inline bool operator==(string_view a, string_view b) { return a.size() == b.size() && (!a.size() || !memcmp(a.data(), b.data(), a.size())); }
+inline bool operator!=(string_view a, string_view b) { return !(a == b); }
+inline bool operator<(string_view a, string_view b) { return a.compare(b) < 0; }
+inline bool operator>(string_view a, string_view b) { return a.compare(b) > 0; }
+inline bool operator<=(string_view a, string_view b) { return a.compare(b) <= 0; }
+inline bool operator>=(string_view a, string_view b) { return a.compare(b) >= 0; }
+}
+}
+#endif

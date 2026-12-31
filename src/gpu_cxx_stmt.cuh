@@ -294,7 +294,7 @@
         Stmt* s = st(ST_VAR, tok);
         s->var = v;
         push(l, s);
-        if (is_ref(t)) extend(v);
+        extend(v);
         return v;
     }
     __device__ __noinline__ void range_for(List<Stmt*>& l, uint32_t end, uint32_t tok) {
@@ -308,7 +308,7 @@
         Expr* r = kind() == P_LBC ? list() : expression();
         if (!bad() && p != end) fail("expected ')'");
         if (bad()) return;
-        if (r->k == E_LIST) { fail(r->tok, "gpucc does not know a list here"); return; }
+        if (r->k == E_LIST) { Type* t = list_type(r); if (bad()) return; r = from_list(r, t); if (bad()) return; }
         Type* rt = auto_type(rref(t_auto), r);
         Expr* o = var_ex(hidden("range", rt, bind_ref(r, rt), tok, l), tok);
         Expr *b, *e;
@@ -352,7 +352,7 @@
             Stmt* q = st(ST_VAR, tok);
             q->var = v;
             push(body, q);
-            if (is_ref(v->t)) extend(v);
+            extend(v);
         }
         if (bad()) return;
         if (kind() != P_COLON) { fail("expected ':'"); return; }
@@ -430,16 +430,19 @@
 
     // ---- initial values
     __device__ __noinline__ void extend(Var* v) {   // const T& r = value: the value lives as long as r
-        Expr* b = v->e;
-        if (!b || b->k != E_BOUND) return;
-        Expr* o = b->a;
-        while (o->k == E_MEMBER) o = o->a;
+        Expr* o = v->e;
+        if (!o) return;
+        if (o->k == E_BOUND) { o = o->a; while (o->k == E_MEMBER) o = o->a; }
+        else if (o->k == E_AGG && !is_ref(v->t) && listed(v->t) && o->list[0]->k == E_DECAY) o = o->list[0]->a;   // the array of an initializer_list, too
+        else return;
         if (o->k != E_TEMP) return;
-        if (v->fn && !v->is_static && trivial_dtor(o->t)) return;
+        const bool list = o->a->k == E_AGG && listed(o->t);
+        if (v->fn && !v->is_static && trivial_dtor(o->t) && !list) return;
         Var* h = new_var(v->name, o->t->unq, v->tok);
         h->e = o->a; h->checked = true; h->no_name = true; h->is_static = v->is_static || !v->fn; h->fn = v->fn; h->defined = true; h->scope = v->scope;
         v->ext = h;
         o->k = E_VAR; o->var = h; o->a = nullptr; o->vc = 1;
+        if (list) extend(h);
     }
     __device__ __noinline__ void initial_value(Var* v) {   // behind the declarator
         const uint32_t tok = v->tok;
@@ -451,7 +454,8 @@
             if (k == P_ASSIGN) p++;
             e = kind() == P_LBC ? list() : assignment();
             if (bad()) return;
-            if (t->k == TY_AUTO && t->tm) t = e->k == E_LIST ? class_for(t, e->list, e->n, tok) : class_for(t, &e, 1, tok);
+            if (t->k == TY_AUTO && t->tm) t = e->k == E_LIST ? class_for(t, e->list, e->n, tok, e) : class_for(t, &e, 1, tok);
+            else if (k == P_ASSIGN && e->k == E_LIST && t->k == TY_AUTO) t = qual(list_type(e), t->cv);
             else if (bare_auto(t)) { t = auto_type(t, e); if (e->k == E_LIST && e->n == 1) e = e->list[0]; }
             if (bad()) return;
             if (t->k == TY_ARRAY && e->k == E_STR && size_of(t->base) == size_of(e->t->base)) e = string_array(e, t);
@@ -485,7 +489,7 @@
         v->e = e;
         v->checked = true;
         v->evaluating = false;
-        if (is_ref(t)) extend(v);
+        extend(v);
         if (v->is_constexpr && !bad()) {
             const char* why = constant_problem;
             constant_problem = nullptr;

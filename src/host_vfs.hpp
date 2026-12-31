@@ -1351,7 +1351,8 @@ struct HostVfsBuilder {
         }
         std::sort(raw_cands.begin(), raw_cands.end(), [&](const Cand& a, const Cand& b) {
             if (a.score != b.score) return a.score > b.score;
-            return direct_freq[a.fid] > direct_freq[b.fid];
+            if (direct_freq[a.fid] != direct_freq[b.fid]) return direct_freq[a.fid] > direct_freq[b.fid];
+            return a.fid < b.fid;
         });
         // Deduplicate exact-identical closures (keep highest-direct_freq representative)
         std::vector<Cand> cands;
@@ -1452,7 +1453,7 @@ struct HostVfsBuilder {
                     }
                     if (top_c.size() > 24) {
                         std::partial_sort(top_c.begin(), top_c.begin() + 24, top_c.end(),
-                                          [](const auto& a, const auto& b) { return a.first > b.first; });
+                                          [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
                         top_c.resize(24);
                     }
                     for (const auto& tc : top_c) tasks.push_back({p, tc.second});
@@ -1592,7 +1593,7 @@ struct HostVfsBuilder {
                 std::sort(comp_fids.begin(), comp_fids.end(), [&](int32_t a, int32_t b) {
                     double pa = direct_freq[a] ? ((double)direct_pos_sum[a] / (double)direct_freq[a]) : 1e9;
                     double pb = direct_freq[b] ? ((double)direct_pos_sum[b] / (double)direct_freq[b]) : 1e9;
-                    return pa < pb;
+                    return pa != pb ? pa < pb : a < b;
                 });
             }
 

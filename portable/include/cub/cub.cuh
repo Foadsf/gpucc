@@ -2,15 +2,11 @@
 // (temp == nullptr asks for the temp size); sorts are stable, as in CUB.
 #pragma once
 #include <cuda_runtime.h>
-#if !defined(__GPUCC__)
 #include <algorithm>
 #include <type_traits>
 #include <vector>
-#endif
 
 namespace cub {
-
-#if !defined(__GPUCC__)  // gpucc has no std::vector yet, and compiles only kernels with this
 
 struct DeviceScan {
     template <class I, class O, class Op, class T, class N>
@@ -82,7 +78,6 @@ private:
     }
 };
 
-#endif
 
 // Block-wide collectives: every thread of the block calls them.
 template <class T, int N> struct BlockScan {

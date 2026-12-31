@@ -12,7 +12,8 @@ and 3 must be identical byte for byte, for each target, and the test suites must
 |---|---|---|
 | Kernels (preprocessor, C, C++, code generators, SPIR-V, ELF writer) | yes, checked by `make -f portable/Makefile self` | |
 | Runtime that starts the kernels on threads (`gpurt.cpp`) | yes, checked in the same way | |
-| Host half (`main.cu`, `host_*.hpp`) | no | g++, clang or zig, with their C++ library |
+| Host half (`main.cu`, `host_*.hpp`) | yes, checked by `make -f portable/Makefile bootstrap` | |
+| C++ library | the headers, in `include/` | what is under them: `new`, exceptions and `type_info` from libstdc++ |
 | Assembler | yes, for x86-64 | |
 | Linker | no | the system's `cc` |
 | C library | no | glibc, musl, or that of the system |
@@ -23,13 +24,13 @@ and 3 must be identical byte for byte, for each target, and the test suites must
 
 Each step ends with something that can be checked, and is useful alone.
 
-1. **The host half on Linux, x86-64.** gpucc's own headers in `include/` get what the host half uses. Done: `atomic`,
-   `mutex`, `condition_variable`, `thread`, `chrono`. Missing: `functional`, `memory`, `iterator`, `string_view`, `map`,
-   `set`, `unordered_map`, `unordered_set`, `queue`, `deque`, `fstream`, `sstream`, `filesystem`, and `initializer_list`
-   in the language. *Check: the three stages, still linked by `cc`.*
+1. **The host half on Linux, x86-64. Done.** gpucc compiles all of its own source, with its own headers, and
+   `make -f portable/Makefile bootstrap` checks the three stages; `cc` still links.
    Two runs of gpucc with several threads give files with another order inside, so the stages are compared with
-   `GPURT_WORKERS=1` until the order no longer depends on the threads.
-2. **A linker.** ELF objects and archives become a static executable. *Check: the three stages with a static C library
+   `GPURT_WORKERS=1` until the order no longer depends on the threads. The vector instructions with which the host half
+   reads files faster are left out when gpucc compiles it, because gpucc has no vector types.
+2. **A linker.** ELF objects and archives become a static executable. The functions under `new`, exceptions and `type_info`
+   have to come from gpucc as well, or from an archive that it can link. *Check: the three stages with a static C library
    (musl) and no `cc`; all test programs behave as before.*
 3. **The C library.** gpucc compiles musl, so one file holds compiler, linker, headers and library. *Check: the stages on
    a system without any development package.*
@@ -40,6 +41,6 @@ Each step ends with something that can be checked, and is useful alone.
 6. **Releases made by gpucc alone.** The CI builds every file from one gpucc and compares it with the stage before.
 
 "Hardware agnostic" also means that the compiler itself runs its kernels on what is there: any processor today, NVIDIA cards
-with a build by `nvcc`, four of the lexer kernels through OpenCL. gpucc can make SPIR-V of its own kernels only when
+with a build by `nvcc`, and four of the lexer kernels through OpenCL. gpucc can make SPIR-V of its own kernels only when
 that supports what they use, first of all recursion, which shaders and OpenCL kernels do not allow. That is a line of
-work of its own, after step 1.
+work of its own.

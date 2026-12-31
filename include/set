@@ -1,0 +1,36 @@
+#ifndef _GPUCC_SET
+#define _GPUCC_SET
+#include <bits/tree.h>
+
+namespace std {
+inline namespace __gpucc {
+template <class K, class Less = less<K>> class set : public __tree<K, K, __itself, Less, false, true> {
+    typedef __tree<K, K, __itself, Less, false, true> base;
+public:
+    typedef typename base::iterator iterator;
+    set() {}
+    explicit set(const Less& l) : base(l) {}
+    set(initializer_list<K> l) { insert(l.begin(), l.end()); }
+    template <class I> set(I b, I e) { insert(b, e); }
+    set& operator=(initializer_list<K> l) { this->clear(); insert(l.begin(), l.end()); return *this; }
+    pair<iterator, bool> insert(const K& v) { return this->__insert(v, v); }
+    pair<iterator, bool> insert(K&& v) { return this->__insert(v, std::move(v)); }
+    template <class I> void insert(I b, I e) { for (; b != e; ++b) this->__emplace(*b); }
+    void insert(initializer_list<K> l) { insert(l.begin(), l.end()); }
+    template <class... A> pair<iterator, bool> emplace(A&&... a) { return this->__emplace(std::forward<A>(a)...); }
+};
+template <class K, class Less = less<K>> class multiset : public __tree<K, K, __itself, Less, true, true> {
+    typedef __tree<K, K, __itself, Less, true, true> base;
+public:
+    typedef typename base::iterator iterator;
+    multiset() {}
+    multiset(initializer_list<K> l) { insert(l.begin(), l.end()); }
+    template <class I> multiset(I b, I e) { insert(b, e); }
+    iterator insert(const K& v) { return this->__insert(v, v).first; }
+    iterator insert(K&& v) { return this->__insert(v, std::move(v)).first; }
+    template <class I> void insert(I b, I e) { for (; b != e; ++b) this->__emplace(*b); }
+    template <class... A> iterator emplace(A&&... a) { return this->__emplace(std::forward<A>(a)...).first; }
+};
+}
+}
+#endif

@@ -6,7 +6,7 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 * **SYCL, first stage:** a C++ file with `<sycl/sycl.hpp>` becomes one program with its kernels as SPIR-V inside. It uses
   the OpenCL of the computer, or runs the kernels on the processor. No SYCL library is needed.
 * C++, first stage: the part of C++17 that gpucc's own kernels use. Objects link with those of g++ and clang++. No
-  `<iostream>` yet; `<vector>` and `<string>` are small ones of gpucc's own.
+  `<iostream>` yet; the containers, strings, streams and `<filesystem>` are small ones of gpucc's own.
 * C++: virtual functions, `dynamic_cast` and `typeid`, with the tables and thunks of the Itanium ABI. Classes can be
   shared with g++ and clang++ in both directions. Virtual base classes are refused.
 * C++: exceptions, which can cross code of g++, clang++ and gpucc in both directions, `std::nothrow`, `<stdexcept>` and
@@ -27,7 +27,9 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 * Fixed on macOS: memory that kernels share could be misaligned by 8 bytes, depending on the build.
 * Fixed in kernels for Vulkan and OpenGL: `%` with negative numbers, and functions that get two pointers to the same
   array, such as `swap(t, t + 1)`, depended on the driver and were wrong on NVIDIA's.
-* gpucc compiles all of its own kernels and the runtime that starts them: `make -f portable/Makefile self`.
+* C++: `std::initializer_list`, and static arrays of objects with destructors.
+* gpucc compiles all of its own source, and the gpucc that comes out does it again with the same bytes:
+  `make -f portable/Makefile bootstrap`.
 * C++: `<atomic>`, `<mutex>`, `<condition_variable>`, `<thread>` and `<chrono>`.
 * The CUDA build runs on cards from 2013 on (`make GPU_ARCH=sm_35`, tested on a GeForce GT 735M), and compiles structures
   with up to 1,024 members. It still has to be built with `nvcc`.

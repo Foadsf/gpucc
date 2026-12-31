@@ -154,7 +154,7 @@
             return C_CONVERSION;
         }
         if (to->k == TY_PTR) {
-            if (is_zero(e)) return C_CONVERSION;
+            if (is_zero(e) || f->k == TY_NULLPTR) return C_CONVERSION;
             if (f->k != TY_PTR) return C_NO;
             if (quals_fit(f->base, to->base)) return C_QUAL;
             if (f->base->cv & ~to->base->cv) return C_NO;
@@ -187,7 +187,8 @@
             complete(c);
             if (!c->complete) return C_NO;
             if (e->n == 1 && e->list[0]->k != E_LIST && e->list[0]->t->k == TY_CLASS && e->list[0]->t->cls == c) return C_EXACT;
-            if (!aggregate(c)) { if (e->n == 0) return C_USER; Conv got{}; return pick_ctor(c, e->list, e->n, false, got) ? C_USER : C_NO; }
+            if (Type* el = listed(to)) { int r = C_EXACT; for (uint32_t i = 0; i < e->n && r < C_NO; i++) { const int q = rank(e->list[i], el); if (q > r) r = q; } return r; }
+            if (!aggregate(c)) { if (e->n == 0) return C_USER; Conv got{}; return pick_list_ctor(c, e, false) || pick_ctor(c, e->list, e->n, false, got) ? C_USER : C_NO; }
             uint32_t at = 0;
             for (uint32_t i = 0; i < c->nfields && at < e->n; i++) { if (rank(e->list[at], c->fields[i]->t) == C_NO && !(c->fields[i]->t->k == TY_CLASS || c->fields[i]->t->k == TY_ARRAY)) return C_NO; at++; }
             return at < e->n && !has_nested(c) ? C_NO : C_USER;
@@ -405,15 +406,65 @@
     bool abstract_ok;           // for a base
     bool no_dispatch;           // in an operator= made here
 
+    // ---- std::initializer_list, which is a pointer to a hidden array and its length
+    __device__ __noinline__ Template* list_template() {
+        Decl* s = find(global, intern("std"));
+        Decl* d = s && s->k == D_NS ? find_in_ns(s->ns, intern("initializer_list")) : nullptr;
+        return d && d->k == D_TEMPLATE && d->tm->k == 1 ? d->tm : nullptr;
+    }
+    // The T of initializer_list<T>, nullptr for all other types
+    __device__ __noinline__ Type* listed(Type* t) {
+        if (t->k != TY_CLASS || !t->cls->tm || t->cls->ntargs != 1 || t->cls->targs[0].k != TArg::TYPE) return nullptr;
+        return t->cls->tm->name == intern("initializer_list") && t->cls->tm == list_template() ? t->cls->targs[0].t : nullptr;
+    }
+    __device__ __noinline__ bool takes_list(Func* f) {
+        if (!f->nparams || f->params[0].pack || (f->nparams > 1 && !f->params[1].def)) return false;
+        Type* t = f->params[0].t;
+        if (is_ref(t)) t = t->base;
+        return t->k == TY_SPEC ? t->tm->name == intern("initializer_list") && t->tm == list_template() : listed(t) != nullptr;
+    }
+    // Of the constructors for T{...}, those that take the whole list go first.
+    __device__ __noinline__ Func* pick_list_ctor(Class* c, Expr* l, bool direct) {
+        if (!c->ctors || !list_template()) return nullptr;
+        Set s{};
+        for (Decl* d = find(c->scope, intern("{}")); d; d = d->next) if (takes_list(d->k == D_FUNC ? d->fn : d->tm->pat)) candidate(s, d, nullptr, nullptr, &l, 1, direct);
+        return best_of(s, &l, l->tok, c->name, !direct);
+    }
+    __device__ __noinline__ Expr* make_list(Expr* l, Type* t, Type* el) {
+        complete(t->cls);
+        Expr* e = ex(E_AGG, t->unq, 0, l->tok);
+        if (t->cls->nfields != 2) return wrong(l->tok, "gpucc does not know this", t->cls->name);
+        e->n = 2; e->list = make<Expr*>(3);
+        Expr* a = ex(E_AGG, array(el->unq, l->n), 0, l->tok);
+        a->n = l->n; a->list = make<Expr*>(l->n + 1);
+        for (uint32_t i = 0; i < l->n && !bad(); i++) { Expr* x = l->list[i]; if (x->k != E_LIST && el->k != TY_CLASS) narrowing(x, el); a->list[i] = convert(x, el); }
+        if (bad()) return error(l->tok);
+        Type* first = ptr(qual(el, CV_CONST));
+        e->list[0] = l->n ? ex(E_DECAY, first, 0, l->tok, materialize(a)) : ex(E_NULL, first, 0, l->tok);
+        e->list[1] = int_ex(l->n, basic[TY_ULONG], l->tok);
+        return e;
+    }
+    // The type of `auto x = {...}`
+    __device__ __noinline__ Type* list_type(Expr* l) {
+        Template* tm = list_template();
+        if (!tm) { fail(l->tok, "this needs #include <initializer_list>"); return basic[TY_VOID]; }
+        if (!l->n) { fail(l->tok, "the type of an empty list is not known"); return basic[TY_VOID]; }
+        TArg v{};
+        v.k = TArg::TYPE; v.t = auto_type(t_auto, l->list[0]);
+        for (uint32_t i = 1; i < l->n && !bad(); i++) if (auto_type(t_auto, l->list[i]) != v.t) fail(l->list[i]->tok, "the values of this list have different types");
+        return bad() ? basic[TY_VOID] : instance_type(tm, &v, 1);
+    }
+
     // ---- lists
     __device__ __noinline__ Expr* from_list(Expr* l, Type* t) {
         if (t->k == TY_CLASS) {
             Class* c = t->cls;
             complete(c);
             if (!c->complete) return wrong(l->tok, "this needs the definition of", c->name);
-            if (l->n == 0) return value_init(t, l->tok, false);
+            if (l->n == 0 && !(!aggregate(c) && !listed(t) && !default_ctor(c) && pick_list_ctor(c, l, true))) return value_init(t, l->tok, false);
             if (l->n == 1 && l->list[0]->k != E_LIST && l->list[0]->t->k == TY_CLASS && l->list[0]->t->cls == c) return convert(l->list[0], t);
-            if (!aggregate(c)) return make_object(t, l->list, l->n, l->tok);
+            if (Type* el = listed(t)) return make_list(l, t, el);
+            if (!aggregate(c)) { Func* f = pick_list_ctor(c, l, true); return f ? construct(f, &l, 1, l->tok) : bad() ? error(l->tok) : make_object(t, l->list, l->n, l->tok); }
         }
         if (t->k == TY_CLASS || t->k == TY_ARRAY) {
             if (t->k == TY_ARRAY && l->n == 1 && l->list[0]->k == E_STR) return string_array(l->list[0], t);
@@ -549,7 +600,11 @@
     __device__ __noinline__ bool deduce_param(Type* P, Expr* a, TArg* got, uint32_t nt) {
         if (!P->dep || P->k == TY_DEP) return true;
         (void)nt;
-        if (a->k == E_LIST) return true;
+        if (a->k == E_LIST) {
+            Type* q = is_ref(P) ? P->base : P;
+            if (q->k == TY_SPEC && q->nargs == 1 && q->targs[0].k == TArg::TYPE && q->tm == list_template()) for (uint32_t i = 0; i < a->n; i++) if (!deduce_param(q->targs[0].t, a->list[i], got, nt)) return false;
+            return true;
+        }
         if (a->k == E_OVERLOADS) { Func* f = only_function(a); if (!f) return true; a = function_ex(f, a->tok); }
         Type* A = a->t;
         if (P->k == TY_RREF && P->base->k == TY_PARAM && !P->base->cv && !P->base->pack && a->vc == 1) { TArg v{}; v.k = TArg::TYPE; v.t = lref(A); return set_arg(got[P->base->n], v); }
@@ -637,6 +692,13 @@
         Type* t = to->base;
         return same(e->t, t) || (e->t->k == TY_CLASS && t->k == TY_CLASS) || (e->t->k == TY_ARRAY && t->k == TY_ARRAY) ? rank & ~1 : rank;
     }
+    // Does this reference get a value, maybe one that a conversion makes?
+    __device__ __noinline__ bool binds_value(Expr* e, Type* to) {
+        if (e->vc != 1) return true;
+        if (e->k == E_OVERLOADS || e->t->k == TY_FUNC) return false;
+        Type* t = to->base;
+        return !same(e->t, t) && !(e->t->k == TY_CLASS && t->k == TY_CLASS && derives(e->t->cls, t->cls)) && !(e->t->k == TY_ARRAY && t->k == TY_ARRAY);
+    }
     // 1: a is better, -1: b is better, 0: neither
     __device__ __noinline__ int better(const Conv& a, const Conv& b, Expr** args) {
         int r = 0;
@@ -650,8 +712,16 @@
             int d = ra < rb ? 1 : ra > rb ? -1 : 0;
             if (!d && i && i - 1 < a.f->t->nargs && i - 1 < b.f->t->nargs) {
                 Type *x = a.f->params[i - 1].t, *y = b.f->params[i - 1].t;
-                if (x->k == TY_RREF && y->k == TY_LREF && args[i - 1]->vc != 1) d = 1;
-                else if (x->k == TY_LREF && y->k == TY_RREF && args[i - 1]->vc != 1) d = -1;
+                if (x->k == TY_RREF && y->k == TY_LREF && binds_value(args[i - 1], x)) d = 1;
+                else if (x->k == TY_LREF && y->k == TY_RREF && binds_value(args[i - 1], y)) d = -1;
+                else if (is_ref(x) && is_ref(y) && x->k != y->k && x->base->k == TY_FUNC && y->base->k == TY_FUNC) d = x->k == TY_LREF ? 1 : -1;
+                else if (x->k == TY_PTR && y->k == TY_PTR && args[i - 1]->k != E_LIST && !is_zero(args[i - 1])) {   // less const, or a nearer class
+                    Type *v = x->base, *z = y->base;
+                    if (v->unq == z->unq) d = v->cv == z->cv ? 0 : !(v->cv & ~z->cv) ? 1 : !(z->cv & ~v->cv) ? -1 : 0;
+                    else if (v->k == TY_VOID || z->k == TY_VOID) d = z->k == TY_VOID ? 1 : -1;
+                    else if (v->k == TY_CLASS && z->k == TY_CLASS) d = derives(v->cls, z->cls) ? 1 : derives(z->cls, v->cls) ? -1 : 0;
+                }
+                if (!d && args[i - 1]->k == E_LIST) d = (listed(is_ref(x) ? x->base : x) != nullptr) - (listed(is_ref(y) ? y->base : y) != nullptr);
             }
             if (d) { if (r && r != d) return 0; r = d; }
         }
@@ -975,6 +1045,7 @@
         c->cap_init = l; c->caps = v;
     }
     __device__ __noinline__ Expr* captured(Var* v, uint32_t tok) {
+        if (unevaluated) { Expr* e = ex(E_VAR, unref(v->t), 1, tok); e->var = v; return e; }   // decltype(x) uses no x
         Class* c = fn->cls;
         if (!c || !c->closure) {
             int64_t x;
@@ -2005,7 +2076,7 @@
             if (kind() == P_LBC) {
                 Expr* l = list();
                 if (bad()) return error(tok);
-                if (t->k == TY_AUTO && t->tm) { t = class_for(t, l->list, l->n, tok); if (bad()) return error(tok); }
+                if (t->k == TY_AUTO && t->tm) { t = class_for(t, l->list, l->n, tok, l); if (bad()) return error(tok); }
                 if (t->k == TY_AUTO) { if (l->n != 1) return wrong(tok, "expected one value"); return rv(l->list[0]); }
                 Expr* e = is_ref(t) ? object(convert(l, t)) : from_list(l, t->unq);
                 e->tok = tok;

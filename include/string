@@ -4,6 +4,10 @@
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
+#include <initializer_list>
+#include <iterator>
+#include <stdexcept>
+#include <string_view>
 #include <utility>
 
 // A small std::string of gpucc's own. Its symbols have other names than those of the C++ library, so objects of other
@@ -12,81 +16,182 @@ namespace std {
 inline namespace __gpucc {
 class string {
     char*  p;
-    size_t n, cap;
+    size_t n;
+    union {
+        size_t cap;
+        char   own[16];     // the text itself, if it is short
+    };
+    size_t room() const { return p == own ? sizeof own - 1 : cap; }
+    void start() { p = own; n = 0; own[0] = 0; }
     void grow(size_t to) {
-        if (to <= cap && p) return;
-        const size_t c = to < 2 * cap ? 2 * cap : to < 15 ? 15 : to;
+        size_t c = room();
+        if (to <= c) return;
+        c = to < 2 * c ? 2 * c : to;
         char* q = new char[c + 1];
-        if (n) memcpy(q, p, n);
-        q[n] = 0;
-        delete[] p;
+        memcpy(q, p, n + 1);
+        if (p != own) delete[] p;
         p = q; cap = c;
+    }
+    void take(string& o) {
+        if (o.p == o.own) { p = own; memcpy(own, o.own, sizeof own); } else { p = o.p; cap = o.cap; }
+        n = o.n;
+        o.start();
+    }
+    bool inside(const char* s) const { return s >= p && s <= p + n; }
+    // k characters at `at` make place for m others, which are not written yet
+    char* gap(size_t at, size_t k, size_t m) {
+        if (at > n) at = n;
+        if (k > n - at) k = n - at;
+        grow(n - k + m);
+        memmove(p + at + m, p + at + k, n - at - k + 1);
+        n = n - k + m;
+        return p + at;
     }
 public:
     using value_type = char;
     using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = char&;
+    using const_reference = const char&;
     using iterator = char*;
     using const_iterator = const char*;
+    using reverse_iterator = std::reverse_iterator<char*>;
+    using const_reverse_iterator = std::reverse_iterator<const char*>;
     static constexpr size_t npos = (size_t)-1;
-    string() : p(nullptr), n(0), cap(0) { grow(0); }
-    string(const char* s) : p(nullptr), n(0), cap(0) { append(s, strlen(s)); }
-    string(const char* s, size_t k) : p(nullptr), n(0), cap(0) { append(s, k); }
-    string(size_t k, char c) : p(nullptr), n(0), cap(0) { resize(k, c); }
-    string(const string& o) : p(nullptr), n(0), cap(0) { append(o.p, o.n); }
-    string(string&& o) : p(o.p), n(o.n), cap(o.cap) { o.p = nullptr; o.n = o.cap = 0; o.grow(0); }
-    ~string() { delete[] p; }
-    string& operator=(const string& o) { if (this != &o) { n = 0; append(o.p, o.n); } return *this; }
-    string& operator=(string&& o) { swap(o); return *this; }
-    string& operator=(const char* s) { string t(s); swap(t); return *this; }
-    void swap(string& o) { std::swap(p, o.p); std::swap(n, o.n); std::swap(cap, o.cap); }
+    string() noexcept { start(); }
+    string(const char* s) { start(); append(s, strlen(s)); }
+    string(const char* s, size_t k) { start(); append(s, k); }
+    string(size_t k, char c) { start(); resize(k, c); }
+    string(const string& o) { start(); append(o.p, o.n); }
+    string(const string& o, size_t at, size_t k = npos) { start(); append(o, at, k); }
+    string(string&& o) noexcept { take(o); }
+    explicit string(string_view s) { start(); append(s.data(), s.size()); }
+    string(initializer_list<char> l) { start(); append(l.begin(), l.size()); }
+    template <class I, class = typename enable_if<!is_integral<I>::value>::type> string(I b, I e) { start(); append(b, e); }
+    ~string() { if (p != own) delete[] p; }
+    string& operator=(const string& o) { if (this != &o) { clear(); append(o.p, o.n); } return *this; }
+    string& operator=(string&& o) noexcept { if (this != &o) { if (p != own) delete[] p; take(o); } return *this; }
+    string& operator=(const char* s) { return assign(s, strlen(s)); }
+    string& operator=(string_view s) { return assign(s.data(), s.size()); }
+    string& operator=(char c) { return assign(&c, 1); }
+    string& assign(const char* s, size_t k) { if (inside(s)) { string t(s, k); return *this = std::move(t); } clear(); return append(s, k); }
+    string& assign(const char* s) { return assign(s, strlen(s)); }
+    string& assign(string_view s) { return assign(s.data(), s.size()); }
+    string& assign(const string& s) { return *this = s; }
+    string& assign(const string& s, size_t at, size_t k = npos) { return *this = string(s, at, k); }
+    string& assign(size_t k, char c) { clear(); resize(k, c); return *this; }
+    template <class I, class = typename enable_if<!is_integral<I>::value>::type> string& assign(I b, I e) { string t(b, e); return *this = std::move(t); }
+    void swap(string& o) noexcept { string t(std::move(o)); o = std::move(*this); *this = std::move(t); }
     string& append(const char* s, size_t k) {
-        if (n + k > cap && p && s >= p && s <= p + n) { string t(s, k); return append(t.p, k); }
+        if (n + k > room() && inside(s)) { string t(s, k); return append(t.p, k); }
         grow(n + k);
         if (k) memmove(p + n, s, k);
         n += k; p[n] = 0;
         return *this;
     }
     string& append(const string& s) { return append(s.p, s.n); }
+    string& append(const string& s, size_t at, size_t k = npos) { const string_view v = string_view(s.p, s.n).substr(at, k); return append(v.data(), v.size()); }
+    string& append(string_view s) { return append(s.data(), s.size()); }
     string& append(const char* s) { return append(s, strlen(s)); }
+    string& append(size_t k, char c) { resize(n + k, c); return *this; }
+    string& append(char* b, char* e) { return append(b, (size_t)(e - b)); }
+    string& append(const char* b, const char* e) { return append(b, (size_t)(e - b)); }
+    template <class I, class = typename enable_if<!is_integral<I>::value>::type> string& append(I b, I e) { for (; b != e; ++b) push_back(*b); return *this; }
     string& operator+=(const string& s) { return append(s.p, s.n); }
+    string& operator+=(string_view s) { return append(s.data(), s.size()); }
     string& operator+=(const char* s) { return append(s, strlen(s)); }
-    string& operator+=(char c) { return append(&c, 1); }
-    void push_back(char c) { append(&c, 1); }
+    string& operator+=(char c) { push_back(c); return *this; }
+    void push_back(char c) { if (n == room()) grow(n + 1); p[n++] = c; p[n] = 0; }
     void pop_back() { p[--n] = 0; }
-    void clear() { n = 0; p[0] = 0; }
-    void reserve(size_t k) { grow(k); }
+    void clear() noexcept { n = 0; p[0] = 0; }
+    void reserve(size_t k = 0) { grow(k); }
+    void shrink_to_fit() {}
     void resize(size_t k, char c = 0) { grow(k); if (k > n) memset(p + n, c, k - n); n = k; p[n] = 0; }
-    const char* c_str() const { return p; }
-    const char* data() const { return p; }
-    char* data() { return p; }
-    size_t size() const { return n; }
-    size_t length() const { return n; }
-    size_t capacity() const { return cap; }
-    bool empty() const { return n == 0; }
+    string& replace(size_t at, size_t k, const char* s, size_t m) {
+        if (inside(s)) { string t(s, m); return replace(at, k, t.p, m); }
+        char* q = gap(at, k, m);
+        if (m) memcpy(q, s, m);
+        return *this;
+    }
+    string& replace(size_t at, size_t k, const char* s) { return replace(at, k, s, strlen(s)); }
+    string& replace(size_t at, size_t k, const string& s) { return replace(at, k, s.p, s.n); }
+    string& replace(size_t at, size_t k, string_view s) { return replace(at, k, s.data(), s.size()); }
+    string& replace(size_t at, size_t k, size_t m, char c) { memset(gap(at, k, m), c, m); return *this; }
+    string& insert(size_t at, const char* s) { return replace(at, 0, s, strlen(s)); }
+    string& insert(size_t at, const char* s, size_t k) { return replace(at, 0, s, k); }
+    string& insert(size_t at, const string& s) { return replace(at, 0, s.p, s.n); }
+    string& insert(size_t at, string_view s) { return replace(at, 0, s.data(), s.size()); }
+    string& insert(size_t at, size_t k, char c) { return replace(at, 0, k, c); }
+    iterator insert(const_iterator at, char c) { const size_t i = (size_t)(at - p); replace(i, 0, 1, c); return p + i; }
+    iterator insert(const_iterator at, const char* b, const char* e) { const size_t i = (size_t)(at - p); replace(i, 0, b, (size_t)(e - b)); return p + i; }
+    string& erase(size_t at = 0, size_t k = npos) { gap(at, k, 0); return *this; }
+    iterator erase(const_iterator at) { const size_t i = (size_t)(at - p); gap(i, 1, 0); return p + i; }
+    iterator erase(const_iterator b, const_iterator e) { const size_t i = (size_t)(b - p); gap(i, (size_t)(e - b), 0); return p + i; }
+    operator string_view() const noexcept { return string_view(p, n); }
+    const char* c_str() const noexcept { return p; }
+    const char* data() const noexcept { return p; }
+    char* data() noexcept { return p; }
+    size_t size() const noexcept { return n; }
+    size_t length() const noexcept { return n; }
+    size_t capacity() const noexcept { return room(); }
+    bool empty() const noexcept { return n == 0; }
     char& operator[](size_t i) { return p[i]; }
     const char& operator[](size_t i) const { return p[i]; }
+    char& at(size_t i) { if (i >= n) throw out_of_range("string::at"); return p[i]; }
+    const char& at(size_t i) const { if (i >= n) throw out_of_range("string::at"); return p[i]; }
     char& front() { return p[0]; }
+    const char& front() const { return p[0]; }
     char& back() { return p[n - 1]; }
-    char* begin() { return p; }
-    char* end() { return p + n; }
-    const char* begin() const { return p; }
-    const char* end() const { return p + n; }
-    string substr(size_t at = 0, size_t k = npos) const { if (at > n) at = n; return string(p + at, k < n - at ? k : n - at); }
-    size_t find(const char* s, size_t from = 0) const { const char* q = from <= n ? strstr(p + from, s) : nullptr; return q ? (size_t)(q - p) : npos; }
-    size_t find(const string& s, size_t from = 0) const { return find(s.p, from); }
-    size_t find(char c, size_t from = 0) const { for (size_t i = from; i < n; i++) if (p[i] == c) return i; return npos; }
-    int compare(const string& o) const { const int d = memcmp(p, o.p, n < o.n ? n : o.n); return d ? d : n < o.n ? -1 : n > o.n; }
+    const char& back() const { return p[n - 1]; }
+    char* begin() noexcept { return p; }
+    char* end() noexcept { return p + n; }
+    const char* begin() const noexcept { return p; }
+    const char* end() const noexcept { return p + n; }
+    const char* cbegin() const noexcept { return p; }
+    const char* cend() const noexcept { return p + n; }
+    reverse_iterator rbegin() { return reverse_iterator(p + n); }
+    reverse_iterator rend() { return reverse_iterator(p); }
+    const_reverse_iterator rbegin() const { return const_reverse_iterator(p + n); }
+    const_reverse_iterator rend() const { return const_reverse_iterator(p); }
+    string substr(size_t at = 0, size_t k = npos) const { if (at > n) throw out_of_range("string::substr"); return string(p + at, k < n - at ? k : n - at); }
+    size_t find(string_view s, size_t from = 0) const { return __text::find(p, n, s.data(), s.size(), from); }
+    size_t find(const char* s, size_t from, size_t k) const { return __text::find(p, n, s, k, from); }
+    size_t find(char c, size_t from = 0) const { return __text::find(p, n, c, from); }
+    size_t rfind(string_view s, size_t from = npos) const { return __text::rfind(p, n, s.data(), s.size(), from); }
+    size_t rfind(char c, size_t from = npos) const { return __text::rfind(p, n, &c, 1, from); }
+    size_t find_first_of(string_view s, size_t from = 0) const { return __text::first(p, n, s.data(), s.size(), from, true); }
+    size_t find_first_of(char c, size_t from = 0) const { return find(c, from); }
+    size_t find_last_of(string_view s, size_t from = npos) const { return __text::last(p, n, s.data(), s.size(), from, true); }
+    size_t find_last_of(char c, size_t from = npos) const { return rfind(c, from); }
+    size_t find_first_not_of(string_view s, size_t from = 0) const { return __text::first(p, n, s.data(), s.size(), from, false); }
+    size_t find_first_not_of(char c, size_t from = 0) const { return __text::first(p, n, &c, 1, from, false); }
+    size_t find_last_not_of(string_view s, size_t from = npos) const { return __text::last(p, n, s.data(), s.size(), from, false); }
+    size_t find_last_not_of(char c, size_t from = npos) const { return __text::last(p, n, &c, 1, from, false); }
+    int compare(string_view o) const { return __text::compare(p, n, o.data(), o.size()); }
+    int compare(size_t at, size_t k, string_view o) const { return string_view(p, n).substr(at, k).compare(o); }
 };
 inline string operator+(const string& a, const string& b) { string r(a); r += b; return r; }
 inline string operator+(const string& a, const char* b) { string r(a); r += b; return r; }
 inline string operator+(const char* a, const string& b) { string r(a); r += b; return r; }
 inline string operator+(const string& a, char b) { string r(a); r += b; return r; }
+inline string operator+(char a, const string& b) { string r(1, a); r += b; return r; }
+inline string operator+(string&& a, const string& b) { a += b; return std::move(a); }
+inline string operator+(string&& a, const char* b) { a += b; return std::move(a); }
+inline string operator+(string&& a, char b) { a += b; return std::move(a); }
+inline string operator+(const string& a, string&& b) { b.insert(0, a); return std::move(b); }
+inline string operator+(const char* a, string&& b) { b.insert(0, a); return std::move(b); }
+inline string operator+(string&& a, string&& b) { a += b; return std::move(a); }
 inline bool operator==(const string& a, const string& b) { return a.compare(b) == 0; }
 inline bool operator==(const string& a, const char* b) { return a.size() == strlen(b) && !memcmp(a.data(), b, a.size()); }
 inline bool operator==(const char* a, const string& b) { return b == a; }
 inline bool operator!=(const string& a, const string& b) { return !(a == b); }
 inline bool operator!=(const string& a, const char* b) { return !(a == b); }
+inline bool operator!=(const char* a, const string& b) { return !(b == a); }
 inline bool operator<(const string& a, const string& b) { return a.compare(b) < 0; }
+inline bool operator>(const string& a, const string& b) { return a.compare(b) > 0; }
+inline bool operator<=(const string& a, const string& b) { return a.compare(b) <= 0; }
+inline bool operator>=(const string& a, const string& b) { return a.compare(b) >= 0; }
+inline void swap(string& a, string& b) noexcept { a.swap(b); }
 inline string to_string(int v) { char s[32]; snprintf(s, sizeof s, "%d", v); return s; }
 inline string to_string(unsigned v) { char s[32]; snprintf(s, sizeof s, "%u", v); return s; }
 inline string to_string(long v) { char s[32]; snprintf(s, sizeof s, "%ld", v); return s; }
@@ -95,6 +200,9 @@ inline string to_string(long long v) { char s[32]; snprintf(s, sizeof s, "%lld",
 inline string to_string(unsigned long long v) { char s[32]; snprintf(s, sizeof s, "%llu", v); return s; }
 inline string to_string(double v) { char s[350]; snprintf(s, sizeof s, "%f", v); return s; }
 inline int stoi(const string& s) { return (int)strtol(s.c_str(), nullptr, 10); }
+inline long stol(const string& s) { return strtol(s.c_str(), nullptr, 10); }
+inline long long stoll(const string& s) { return strtoll(s.c_str(), nullptr, 10); }
+inline unsigned long long stoull(const string& s) { return strtoull(s.c_str(), nullptr, 10); }
 inline unsigned long stoul(const string& s) { return strtoul(s.c_str(), nullptr, 10); }
 inline double stod(const string& s) { return strtod(s.c_str(), nullptr); }
 inline float stof(const string& s) { return strtof(s.c_str(), nullptr); }

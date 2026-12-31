@@ -1,0 +1,27 @@
+#ifndef _GPUCC_FSTREAM
+#define _GPUCC_FSTREAM
+#include <bits/streams.h>
+
+namespace std {
+inline namespace __gpucc {
+class ifstream : public istream {
+public:
+    ifstream() {}
+    explicit ifstream(const char* name, openmode m = in) { open(name, m); }
+    explicit ifstream(const string& name, openmode m = in) { open(name.c_str(), m); }
+    void open(const char* name, openmode m = in) { open_as(name, (m | in) & ~(out | trunc | app)); }
+    void open(const string& name, openmode m = in) { open(name.c_str(), m); }
+    bool is_open() const { return f != nullptr; }
+};
+class ofstream : public ostream {
+public:
+    ofstream() {}
+    explicit ofstream(const char* name, openmode m = out) { open(name, m); }
+    explicit ofstream(const string& name, openmode m = out) { open(name.c_str(), m); }
+    void open(const char* name, openmode m = out) { open_as(name, (m | out) & ~in); }
+    void open(const string& name, openmode m = out) { open(name.c_str(), m); }
+    bool is_open() const { return f != nullptr; }
+};
+}
+}
+#endif

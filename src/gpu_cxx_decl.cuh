@@ -343,7 +343,10 @@
                 if (pattern) { s.t = t_dep; p = end + 1; continue; }
                 if (k == K_TYPEOF && type_ahead()) s.t = unref(type_id_());
                 else {
-                    Expr* e = no_code(expression());
+                    unevaluated++;
+                    Expr* e = expression();
+                    unevaluated--;
+                    e = no_code(e);
                     if (bad()) return;
                     if (k == K_TYPEOF) s.t = e->t->unq;
                     else s.t = decltype_of(e);
@@ -463,12 +466,15 @@
                 if (k == P_COMMA || k == P_RPAR || k == P_ASSIGN || k == T_EOF) break;
             }
             const int before = pack_at;
-            if (ell && !pattern) { many = pack_size(start, ell); if (many < 0) { fail(ell, "'...' without a pack in front of it"); break; } }
+            // In the pattern of a template its own packs stay open, those of the class around it are known.
+            const int64_t known = ell ? pack_size(start, ell) : -1;
+            const bool now = ell && (!pattern || known >= 0);
+            if (now) { many = known; if (many < 0) { fail(ell, "'...' without a pack in front of it"); break; } }
             Name* pack_name = nullptr;
             const uint32_t first = l.n;
             for (int64_t i = 0; i < (many ? many : 1) && !bad(); i++) {
                 p = start;
-                if (ell && !pattern) pack_at = many ? (int)i : 0;
+                if (now) pack_at = many ? (int)i : 0;
                 Specs s{};
                 if (ell && !many) {   // no parameter at all
                     p = ell + 1;
@@ -487,7 +493,7 @@
                 pack_name = q.name;
                 q.t = parameter_type(dd.t);
                 q.tok = start;
-                q.pack = ell && pattern;
+                q.pack = ell && !now;
                 if (kind() == P_ASSIGN) { p++; q.def = p; skip_value(); }
                 push(l, q);
                 if (q.name) { Decl* v = declare(inner, q.name, D_VAR, p); v->var = make<Var>(); v->var->t = q.t; v->var->name = q.name; v->var->is_param = true; v->t = q.t; }
@@ -1493,13 +1499,15 @@
         g->next = d->tm->guides; d->tm->guides = g;
     }
     // Which class `C(args)` or `C c(args)` means, if C is a template
-    __device__ __noinline__ Type* class_for(Type* t, Expr** args, uint32_t n, uint32_t tok) {
+    __device__ __noinline__ Type* class_for(Type* t, Expr** args, uint32_t n, uint32_t tok, Expr* l = nullptr) {   // l: the list with the arguments
         Template* c = t->tm;
         if (bad()) return t;
         if (n == 1 && args[0]->k != E_LIST && args[0]->k != E_OVERLOADS && args[0]->t->k == TY_CLASS && args[0]->t->cls->tm == c) return qual(args[0]->t->unq, t->cv);
         if (!c->looked) constructor_guides(c);
         Set s{};
-        for (Decl* d = c->guides; d && !bad(); d = d->next) candidate(s, d, nullptr, nullptr, args, n, true);
+        if (l && n) for (Decl* d = c->guides; d && !bad(); d = d->next) if (takes_list(d->k == D_FUNC ? d->fn : d->tm->pat)) candidate(s, d, nullptr, nullptr, &l, 1, true);
+        if (s.l.n) { args = &l; n = 1; }
+        else for (Decl* d = c->guides; d && !bad(); d = d->next) candidate(s, d, nullptr, nullptr, args, n, true);
         Func* f = best_of(s, args, tok, c->name, true);
         if (!f && s.l.n) {   // of two that fit equally well, a written guide goes before a constructor
             Set own{};
@@ -1996,7 +2004,7 @@
             v->is_inline = s.is_inline;
             v->c_name = c_linkage > 0;
             // const at namespace scope is internal
-            if (file && !s.is_extern && !s.is_inline && (t->cv & CV_CONST || (t->k == TY_ARRAY && t->base->cv & CV_CONST)) && !(t->cv & CV_VOLATILE)) v->is_static = true;
+            if (file && !s.is_extern && !once && !s.is_inline && (t->cv & CV_CONST || (t->k == TY_ARRAY && t->base->cv & CV_CONST)) && !(t->cv & CV_VOLATILE)) v->is_static = true;
         }
         v->is_extern = s.is_extern && !has_init;
         if (file) { if (!((s.is_extern || once) && !has_init)) v->defined = true; if (fresh) { push(globals, v); v->fn = nullptr; } }

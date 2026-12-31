@@ -424,7 +424,7 @@
     __device__ __noinline__ void node_c(Node* n, Func* f) {
         switch (n->k) {
             case N_VAR: destroy_c(n->v); return;
-            case N_TEMP: { Func* d = dtor_of(n->t->cls); use(d); w("if(_d"); wu(n->id2); w("){_d"); wu(n->id2); w("=0;"); wn(link_name(d)); w("(&_t"); wu(n->id2); w(");}\n"); return; }
+            case N_TEMP: finish_temp(n->id2, n->t); return;
             case N_PARTS: { Func* d = dtor_of(n->t->cls); use(d); w("while(_n"); wu(n->mark); wc(')'); wn(link_name(d)); w("(_t"); wu(n->id2); w("+--_n"); wu(n->mark); w(");\n"); return; }
             case N_FREE: w("if(_n"); wu(n->mark); w("){_n"); wu(n->mark); w("=0;"); delete_part(n); w("}\n"); return;
             case N_EXCEPTION: w("if(_n"); wu(n->mark); w("){_n"); wu(n->mark); w("=0;__cxa_free_exception(_t"); wu(n->id2); w(");}\n"); return;

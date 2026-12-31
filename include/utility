@@ -24,6 +24,7 @@ template <unsigned long... I> using index_sequence = integer_sequence<unsigned l
 template <unsigned long N> using make_index_sequence = make_integer_sequence<unsigned long, N>;
 template <class... T> using index_sequence_for = make_index_sequence<sizeof...(T)>;
 
+struct piecewise_construct_t { explicit piecewise_construct_t() = default; };
 template <class A, class B> struct pair {
     typedef A first_type;
     typedef B second_type;
@@ -31,12 +32,24 @@ template <class A, class B> struct pair {
     B second;
     pair() : first(), second() {}
     pair(const A& a, const B& b) : first(a), second(b) {}
-    bool operator==(const pair& o) const { return first == o.first && second == o.second; }
-    bool operator!=(const pair& o) const { return !(*this == o); }
-    bool operator<(const pair& o) const { return first < o.first || (!(o.first < first) && second < o.second); }
+    template <class U, class V, class = typename enable_if<is_convertible<U, A>::value && is_convertible<V, B>::value>::type> pair(U&& a, V&& b) : first(std::forward<U>(a)), second(std::forward<V>(b)) {}
+    pair(const pair&) = default;
+    pair(pair&&) = default;
+    template <class U, class V, class = typename enable_if<is_convertible<const U&, A>::value && is_convertible<const V&, B>::value>::type> pair(const pair<U, V>& o) : first(o.first), second(o.second) {}
+    template <class U, class V, class = typename enable_if<is_convertible<U, A>::value && is_convertible<V, B>::value>::type> pair(pair<U, V>&& o) : first(std::forward<U>(o.first)), second(std::forward<V>(o.second)) {}
+    pair& operator=(const pair&) = default;
+    pair& operator=(pair&&) = default;
+    void swap(pair& o) { std::swap(first, o.first); std::swap(second, o.second); }
 };
+template <class A, class B> pair(A, B) -> pair<A, B>;
+template <class A, class B> bool operator==(const pair<A, B>& a, const pair<A, B>& b) { return a.first == b.first && a.second == b.second; }
+template <class A, class B> bool operator!=(const pair<A, B>& a, const pair<A, B>& b) { return !(a == b); }
+template <class A, class B> bool operator<(const pair<A, B>& a, const pair<A, B>& b) { return a.first < b.first || (!(b.first < a.first) && a.second < b.second); }
+template <class A, class B> bool operator>(const pair<A, B>& a, const pair<A, B>& b) { return b < a; }
+template <class A, class B> bool operator<=(const pair<A, B>& a, const pair<A, B>& b) { return !(b < a); }
+template <class A, class B> bool operator>=(const pair<A, B>& a, const pair<A, B>& b) { return !(a < b); }
 template <class A, class B> pair<typename decay<A>::type, typename decay<B>::type> make_pair(A&& a, B&& b) {
-    return pair<typename decay<A>::type, typename decay<B>::type>(a, b);
+    return pair<typename decay<A>::type, typename decay<B>::type>(std::forward<A>(a), std::forward<B>(b));
 }
 }
 

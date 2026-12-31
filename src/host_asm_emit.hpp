@@ -536,7 +536,7 @@ static inline void emit_data_section_body(
     std::vector<RelocRec>& rels)
 {
     std::sort(labels.begin(), labels.end());
-    std::sort(rels.begin(), rels.end(), [](const RelocRec& a, const RelocRec& b) { return a.offset < b.offset; });
+    std::stable_sort(rels.begin(), rels.end(), [](const RelocRec& a, const RelocRec& b) { return a.offset < b.offset; });
     size_t li = 0, ri = 0;
     uint32_t cur = 0;
     auto flush_labels_at = [&](uint32_t off) {

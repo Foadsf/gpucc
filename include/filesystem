@@ -1,0 +1,167 @@
+#ifndef _GPUCC_FILESYSTEM
+#define _GPUCC_FILESYSTEM
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <dirent.h>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <system_error>
+#include <unistd.h>
+#include <vector>
+
+// Paths and files on POSIX systems. A path is its text; there are no iterators over its parts and no permissions.
+namespace std {
+namespace filesystem {
+inline namespace __gpucc {
+class path {
+    std::string s;
+    size_t name_at() const { const size_t i = s.rfind('/'); return i == std::string::npos ? 0 : i + 1; }
+    size_t dot() const { const size_t b = name_at(), i = s.rfind('.'); return i == std::string::npos || i <= b || s.compare(b, std::string::npos, "..") == 0 ? s.size() : i; }
+public:
+    typedef char value_type;
+    typedef std::string string_type;
+    static constexpr char preferred_separator = '/';
+    path() {}
+    path(const char* p) : s(p) {}
+    path(const std::string& p) : s(p) {}
+    path(std::string&& p) noexcept : s(std::move(p)) {}
+    path(string_view p) : s(p) {}
+    const std::string& native() const noexcept { return s; }
+    const char* c_str() const noexcept { return s.c_str(); }
+    operator std::string() const { return s; }
+    std::string string() const { return s; }
+    std::string generic_string() const { return s; }
+    bool empty() const noexcept { return s.empty(); }
+    bool is_absolute() const { return !s.empty() && s[0] == '/'; }
+    bool is_relative() const { return !is_absolute(); }
+    path& operator/=(const path& o) { if (o.is_absolute()) s = o.s; else { if (!s.empty() && s.back() != '/') s += '/'; s += o.s; } return *this; }
+    path& operator+=(string_view o) { s += o; return *this; }
+    path filename() const { return path(s.substr(name_at())); }
+    path extension() const { return path(s.substr(dot())); }
+    path stem() const { const size_t b = name_at(); return path(s.substr(b, dot() - b)); }
+    bool has_filename() const { return name_at() < s.size(); }
+    bool has_extension() const { return dot() < s.size(); }
+    bool has_parent_path() const { return !parent_path().empty(); }
+    path parent_path() const { size_t i = name_at(); while (i > 1 && s[i - 1] == '/') i--; return path(s.substr(0, i)); }
+    path& replace_extension(const path& e = path()) { s.resize(dot()); if (!e.empty()) { if (e.s[0] != '.') s += '.'; s += e.s; } return *this; }
+    path& remove_filename() { s.resize(name_at()); return *this; }
+    path lexically_normal() const {
+        if (s.empty()) return *this;
+        vector<string_view> v;
+        const bool root = s[0] == '/';
+        bool slash = false;
+        for (size_t i = 0; i < s.size();) {
+            if (s[i] == '/') { i++; slash = true; continue; }
+            size_t e = s.find('/', i);
+            if (e == std::string::npos) e = s.size();
+            const string_view one = string_view(s).substr(i, e - i);
+            slash = false;
+            if (one == "..") { if (!v.empty() && v.back() != "..") { v.pop_back(); slash = true; } else if (!root) v.push_back(one); }
+            else if (one == ".") slash = true;
+            else v.push_back(one);
+            i = e;
+        }
+        std::string r(root ? "/" : "");
+        for (size_t i = 0; i < v.size(); i++) { if (i) r += '/'; r += v[i]; }
+        if (slash && !v.empty() && v.back() != "..") r += '/';
+        if (r.empty()) r = ".";
+        return path(std::move(r));
+    }
+    int compare(const path& o) const { return s.compare(o.s); }
+};
+inline path operator/(const path& a, const path& b) { path r(a); r /= b; return r; }
+inline bool operator==(const path& a, const path& b) { return a.native() == b.native(); }
+inline bool operator!=(const path& a, const path& b) { return !(a == b); }
+inline bool operator<(const path& a, const path& b) { return a.native() < b.native(); }
+
+class filesystem_error : public system_error {
+    path p;
+public:
+    filesystem_error(const string& what, const path& at, error_code e) : system_error(e, what + " [" + at.native() + "]"), p(at) {}
+    virtual ~filesystem_error() noexcept {}
+    const path& path1() const noexcept { return p; }
+};
+inline void __check(const char* what, const path& p, const error_code& e) { if (e) throw filesystem_error(what, p, e); }
+// 0 if there is no such file; `e` tells about other problems
+inline mode_t __mode(const path& p, error_code& e) {
+    struct stat st;
+    e.clear();
+    if (stat(p.c_str(), &st) == 0) return st.st_mode;
+    if (errno != ENOENT && errno != ENOTDIR) e.assign(errno);
+    return 0;
+}
+inline bool exists(const path& p, error_code& e) { return __mode(p, e) != 0; }
+inline bool exists(const path& p) { error_code e; const bool r = exists(p, e); __check("exists", p, e); return r; }
+inline bool is_directory(const path& p, error_code& e) { return S_ISDIR(__mode(p, e)); }
+inline bool is_directory(const path& p) { error_code e; const bool r = is_directory(p, e); __check("is_directory", p, e); return r; }
+inline bool is_regular_file(const path& p, error_code& e) { return S_ISREG(__mode(p, e)); }
+inline bool is_regular_file(const path& p) { error_code e; const bool r = is_regular_file(p, e); __check("is_regular_file", p, e); return r; }
+inline uintmax_t file_size(const path& p, error_code& e) { struct stat st; e.clear(); if (stat(p.c_str(), &st) == 0) return (uintmax_t)st.st_size; e.assign(errno); return (uintmax_t)-1; }
+inline uintmax_t file_size(const path& p) { error_code e; const uintmax_t r = file_size(p, e); __check("file_size", p, e); return r; }
+inline bool create_directory(const path& p, error_code& e) {
+    e.clear();
+    if (mkdir(p.c_str(), 0777) == 0) return true;
+    const int why = errno;
+    error_code other;
+    if (why != EEXIST || !is_directory(p, other)) e.assign(why);
+    return false;
+}
+inline bool create_directory(const path& p) { error_code e; const bool r = create_directory(p, e); __check("create_directory", p, e); return r; }
+inline bool create_directories(const path& p, error_code& e) {
+    e.clear();
+    if (p.empty() || is_directory(p, e) || e) return false;
+    const path up = p.parent_path();
+    if (!up.empty() && up != p) { create_directories(up, e); if (e) return false; }
+    return p.has_filename() ? create_directory(p, e) : true;
+}
+inline bool create_directories(const path& p) { error_code e; const bool r = create_directories(p, e); __check("create_directories", p, e); return r; }
+inline bool remove(const path& p, error_code& e) { e.clear(); if (::remove(p.c_str()) == 0) return true; if (errno != ENOENT) e.assign(errno); return false; }
+inline bool remove(const path& p) { error_code e; const bool r = remove(p, e); __check("remove", p, e); return r; }
+// Links are removed, not followed.
+inline uintmax_t remove_all(const path& p, error_code& e) {
+    struct stat st;
+    uintmax_t n = 0;
+    e.clear();
+    if (lstat(p.c_str(), &st) != 0) { if (errno != ENOENT) e.assign(errno); return 0; }
+    if (S_ISDIR(st.st_mode)) {
+        DIR* d = opendir(p.c_str());
+        if (!d) { e.assign(errno); return (uintmax_t)-1; }
+        vector<string> names;
+        while (struct dirent* q = readdir(d)) if (strcmp(q->d_name, ".") && strcmp(q->d_name, "..")) names.push_back(q->d_name);
+        closedir(d);
+        for (const string& s : names) { n += remove_all(p / s, e); if (e) return (uintmax_t)-1; }
+    }
+    if (remove(p, e)) n++;
+    return e ? (uintmax_t)-1 : n;
+}
+inline uintmax_t remove_all(const path& p) { error_code e; const uintmax_t r = remove_all(p, e); __check("remove_all", p, e); return r; }
+inline void rename(const path& a, const path& b, error_code& e) { e.clear(); if (::rename(a.c_str(), b.c_str()) != 0) e.assign(errno); }
+inline void rename(const path& a, const path& b) { error_code e; rename(a, b, e); __check("rename", a, e); }
+inline path current_path(error_code& e) { e.clear(); char* c = getcwd(nullptr, 0); if (!c) { e.assign(errno); return path(); } path r(c); free(c); return r; }
+inline path current_path() { error_code e; const path r = current_path(e); __check("current_path", r, e); return r; }
+inline path absolute(const path& p, error_code& e) { e.clear(); return p.is_absolute() ? p : current_path(e) / p; }
+inline path absolute(const path& p) { error_code e; const path r = absolute(p, e); __check("absolute", p, e); return r; }
+inline path canonical(const path& p, error_code& e) { e.clear(); char* c = realpath(p.c_str(), nullptr); if (!c) { e.assign(errno); return path(); } path r(c); free(c); return r; }
+inline path canonical(const path& p) { error_code e; const path r = canonical(p, e); __check("canonical", p, e); return r; }
+// The part that exists without links, the rest as it is
+inline path weakly_canonical(const path& p, error_code& e) {
+    path head = p, rest;
+    for (;;) {
+        path r = canonical(head.empty() ? path(".") : head, e);
+        if (!e) return rest.empty() ? r : head.empty() ? (rest).lexically_normal() : (r / rest).lexically_normal();
+        if (e.value() != ENOENT && e.value() != ENOTDIR) return path();
+        const path up = head.parent_path();
+        if (head.empty() || up == head) { e.clear(); return p.lexically_normal(); }
+        rest = rest.empty() ? head.filename() : head.filename() / rest;
+        head = up;
+    }
+}
+inline path weakly_canonical(const path& p) { error_code e; const path r = weakly_canonical(p, e); __check("weakly_canonical", p, e); return r; }
+inline path temp_directory_path() { const char* t = getenv("TMPDIR"); return path(t && *t ? t : "/tmp"); }
+}
+}
+}
+#endif
