@@ -33,6 +33,41 @@ static int globals(void) {
 
 static double sum(const struct wide *w) { CHECK(ON(w, 32)); return w->v[0] + w->v[1] + w->v[2] + w->v[3]; }
 
+// What _Alignof says about variables, and the forms of the operand of _Alignas
+extern _Alignas(32) short global_f;
+_Alignas(double) char global_g[3];
+_Static_assert(__alignof__(global_a) == 64 && __alignof__(global_f) == 32 && __alignof__(global_g) == 8 && __alignof__(global_c) == 256, "");
+static void questions(void) {
+    static _Alignas(128) char inside[2];
+    _Alignas(64) char a[3]; _Alignas(16) char b; char c[5] __attribute__((aligned)), d; _Alignas(struct wide) char e; double f;
+    _Alignas(__alignof__(a)) char like_a[2]; char like_f __attribute__((aligned(_Alignof(f)))), as_large __attribute__((aligned(sizeof(struct wide)))); (void)f;
+    _Static_assert(__alignof__(a) == 64 && __alignof__(global_a) == 64 && __alignof__(global_f) == 32 && __alignof__(global_g) == 8 && __alignof__(inside) == 128, "");
+    volatile size_t is[] = { __alignof__(a), __alignof__(b), __alignof__ d, __alignof__(e), __alignof__(like_a), __alignof__(like_f), __alignof__(as_large), __alignof__((c)), __alignof__(global_e), __alignof__(a[0]) };
+    const size_t want[] = { 64, 16, 1, 32, 64, 8, 32, 16, 512, 1 };
+    for (int i = 0; i < 10; i++) if (is[i] != want[i]) { printf("alignment %d: %zu\n", i, is[i]); failures++; }
+    CHECK(ON(a, 64) && ON(&b, 16) && ON(&e, 32) && ON(like_a, 64) && ON(&like_f, 8) && ON(&as_large, 32) && ON(inside, 128) && ON(global_g, 8));
+}
+
+// The variables of threads and tasks are aligned as those that they are copies of.
+static void copies(void) {
+    _Alignas(64) char a[70] = "copy"; _Alignas(256) int v = 3; line l = {1, 2}; _Alignas(16) char s[3] = "s"; int sum = 0;
+#pragma omp parallel num_threads(3) firstprivate(a, l, s) private(v) reduction(+:sum)
+    {
+        char odd[3] = "";
+        v = odd[0];
+        CHECK(ON(a, 64) && ON(&v, 256) && ON(&l, 64) && ON(s, 16) && a[0] == 'c' && l.b == 2);
+#pragma omp task firstprivate(a, l, s) if(0)
+        CHECK(ON(a, 64) && ON(&l, 64) && ON(s, 16) && a[3] == 'y' && l.b == 2 && s[0] == 's');
+#pragma omp task firstprivate(a, l, s)
+        {
+#pragma omp task firstprivate(a, l)
+            CHECK(ON(a, 64) && ON(&l, 64) && ON(s, 16) && a[3] == 'y' && l.a == 1);
+        }
+        sum++;
+    }
+    CHECK(sum >= 1 && a[0] == 'c');
+}
+
 static int recursive(int n) {
     char shift[3];
     _Alignas(128) int here = n;
@@ -108,6 +143,8 @@ int main(void) {
     CHECK(own_address() == 3);
     CHECK(loop() == 15 + 20);
     CHECK(globals() == 16);
+    questions();
+    copies();
 #ifdef _OPENMP
     {
         _Alignas(64) int shared = 0, own = 4;
