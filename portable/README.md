@@ -32,6 +32,7 @@ byte for byte the same object files, and CI compares them.
 
 ```bash
 make -j4 -f portable/Makefile            # the whole compiler on any CPU: a C++17 compiler, nothing else
+make -f portable/Makefile libc MUSL=DIR  # musl by gpucc from its source in DIR, and programs with it
 make -f portable/Makefile test           # all tests: C99, asm, atomics, threads, OpenMP, wrong programs (LINK=-static: with gpucc's linker)
 make -f portable/Makefile hpc            # MPI, OpenCL, Vulkan and OpenGL programs on this computer's devices
 make -f portable/Makefile mpi            # gpucc-mpi, one gpucc per rank
@@ -240,6 +241,33 @@ constructors with priorities, tables for debuggers.
 
 `scripts/link.sh` compares it with the system's linker, `scripts/fuzz_link.py` gives it damaged files.
 
+`--emit-archive lib.a` puts all objects of a compilation into one archive, with the index that linkers want, so `ar` is not
+needed either.
+
+## Assembly language
+
+gpucc assembles x86-64 itself: `asm` statements, `asm("...")` outside functions, and files with the ending `.s` in the syntax
+of GNU `as`. It knows the general instructions, most of SSE, what C libraries use of the rest, and the
+usual directives, symbol kinds and relocations. What it does not know goes to GNU `as` if there is one (`GPUCC_AS=none`
+forbids it), else there is a message with the line. Not there yet: `.macro`, `.rept`, `.if`, and files that need the
+preprocessor (`.S`).
+
+`tests/asm` tests it against GNU `as`.
+
+## A C library by gpucc
+
+```sh
+sh scripts/musl.sh build-portable/gpucc musl-1.2.5 sysroot   # the unpacked source from https://musl.libc.org; 5 seconds
+build-portable/gpucc -nostdinc -I sysroot/include -static --sysroot=sysroot hello.c -o hello
+```
+
+No other compiler, assembler, linker or archiver takes part. The library has everything of musl but the 68 functions for
+complex numbers. `long double` is a `double` in it, as in musl for ARM, so here `printf("%Lf")` works with gpucc's
+programs. Do not mix it with objects of other compilers that use `long double`. C++ programs need more than a C library,
+and get that from the system so far.
+
+`make -f portable/Makefile libc MUSL=musl-1.2.5` tests it.
+
 ## Errors and limits
 
 Upstream compiles many wrong programs without a word, and leaves out what does not fit in its tables. Here a
@@ -262,7 +290,9 @@ too deep, and every table that is full. Most tables are much larger than in the 
   encode itself, and refuse the others. The default, `D`, takes all of them.
 * An atomic parameter of a function is an ordinary variable inside it.
 * `long double` is calculated as `double`. Do not pass one to functions by another compiler, `printf("%Lf")` included.
-* `__int128` can be stored, converted and shifted. All other arithmetic uses only its low 64 bits.
+* `__int128` can be stored, converted and shifted. All other arithmetic uses only its low 64 bits, and a program with `-x` or
+  `~x` of one crashes.
+* There are no complex numbers. Headers can declare functions with them, all other uses are refused.
 * Parameters and compound literals with an alignment above 16 are not aligned. Variables and members are.
 * Arrays are limited to 2 GB.
 * `-E`, `-S` and `-M` are not supported. The optimization options are accepted and ignored.
