@@ -13,7 +13,7 @@ and 3 must be identical byte for byte, for each target, and the test suites must
 | Kernels (preprocessor, C, C++, code generators, SPIR-V, ELF writer) | yes, checked by `make -f portable/Makefile self` | |
 | Runtime that starts the kernels on threads (`gpurt.cpp`) | yes, checked in the same way | |
 | Host half (`main.cu`, `host_*.hpp`) | yes, checked by `make -f portable/Makefile bootstrap` | |
-| C++ library | the headers, in `include/` | what is under them: `new`, exceptions and `type_info` from libstdc++ |
+| C++ library | the headers, in `include/`, and what is under them: `new`, exceptions and `type_info`, in `include/support/` | libstdc++ takes the place of the latter where it is installed |
 | Assembler | yes, for x86-64, also for files (`.s`) | files that need the preprocessor (`.S`) or macros |
 | Linker | yes, for static programs (`src/host_link.hpp`) | the system's `cc` for programs with shared libraries |
 | C library | yes, musl 1.2.5 from its source (`scripts/musl.sh`) | glibc or that of the system, unless `--sysroot` names the one by gpucc |
@@ -31,18 +31,18 @@ Each step ends with something that can be checked, and is useful alone.
    reads files faster are left out when gpucc compiles it, because gpucc has no vector types.
 2. **A linker. Done** for static programs on Linux, x86-64: `gpucc -static`. `make -f portable/Makefile bootstrap` now runs
    without `cc`: gpucc compiles, assembles and links itself, and the finished program is the same in stages 2 and 3, byte
-   for byte. The C library, and what is under `new`, exceptions and `type_info`, still come from the archives of the
-   system: `libc.a`, `libstdc++.a`, `libgcc_eh.a`. The CI does this with glibc.
-3. **The libraries.** The one for C is **done**: `sh scripts/musl.sh gpucc musl-1.2.5 DIR` compiles, assembles and archives
+   for byte.
+3. **The libraries. Done** on Linux, x86-64. The one for C: `sh scripts/musl.sh gpucc musl-1.2.5 DIR` compiles, assembles and archives
    musl with gpucc alone, in about 5 seconds, and `gpucc -static --sysroot=DIR` makes programs with it.
    `make -f portable/Makefile libc MUSL_SOURCE=...` compares five test programs (input and output, text, mathematics, complex numbers, system) with
    what musl by gcc prints, and runs the C test suites; SQLite and Lua behave as with gcc and glibc.
    One thing differs from musl by gcc: `long double` has the precision of `double`, as in musl for ARM. What libgcc does
    for 128-bit integers and complex numbers is in `include/support/arith.c`, which gpucc compiles when a program needs it.
-   Still open: gpucc's own code under `new`, exceptions and `type_info`, and then compiler, linker, headers
-   and libraries in one file. An experiment shows that this is near: gpucc linked with this musl makes the same object files,
-   but `libstdc++.a` of the system asks for six functions that only glibc has. *Check: the stages on a system without any
-   development package.*
+   What is under C++ is there in the same way: `cxx.cpp` (`new`, `dynamic_cast`, exceptions), `types.c` (`type_info` of the
+   built-in types) and `unwind.c`, which reads `.eh_frame`. Code of g++ and clang++ prints the same with them as with libstdc++.
+   `SYSROOT=DIR sh scripts/bootstrap.sh ...` runs the three stages with both, so **the gpucc that comes out has no code of any
+   other compiler in it**, and passes all tests. The CI checks this too.
+   Still open: the C library inside the executable, so that one file makes programs on a system without any development package.
 4. **More processors:** AArch64 first, then RISC-V 64 and PowerPC 64. The intermediate code of generator D is the place
    to start from. *Check: the test suites under QEMU, and the three stages for each.*
 5. **More systems:** PE with import tables for Windows, Mach-O with a signature for macOS, FreeBSD. *Check: the tests under

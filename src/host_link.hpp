@@ -112,16 +112,21 @@ struct Job {
     std::unordered_map<std::string, std::string> sources;   // object: the file that it was made from, for messages
     std::string out, sysroot;
     bool cxx = false, openmp = false;
-    std::function<std::string()> support;   // makes the object of include/support/arith.c; an empty name if that failed
+    std::function<std::vector<std::string>(const std::vector<std::string>&)> support;   // compiles files of include/support; no object if that failed
 };
 
-// What gpucc's code calls for the operations of include/support/arith.c
-static const char* const SUPPORT[] = {"__udivti3", "__umodti3", "__divti3", "__modti3", "__floattidf", "__floattisf", "__floatuntidf", "__floatuntisf",
-                                      "__fixdfti", "__fixsfti", "__fixunsdfti", "__fixunssfti", "__muldc3", "__mulsc3", "__divdc3", "__divsc3"};
+// The file in include/support that has a function or an object, or null
+static inline const char* support_for(std::string_view n) {
+    for (const char* a : {"__udivti3", "__umodti3", "__divti3", "__modti3", "__floattidf", "__floattisf", "__floatuntidf", "__floatuntisf",
+                          "__fixdfti", "__fixsfti", "__fixunsdfti", "__fixunssfti", "__muldc3", "__mulsc3", "__divdc3", "__divsc3"}) if (n == a) return "arith.c";
+    for (const char* a : {"_Unwind_", "__gpucc_eh_", "__gcc_personality_v0"}) if (begins(n, a)) return "unwind.c";
+    for (const char* a : {"_ZTVN10__cxxabiv1", "_ZTISt", "_ZTVSt", "_ZTSSt", "_ZNSt", "_ZNKSt", "_ZSt", "_Zn", "_Zd", "__cxa_", "__gxx_personality_v0", "__dynamic_cast"}) if (begins(n, a)) return "cxx.cpp";
+    return begins(n, "_ZTI") || begins(n, "_ZTS") ? "types.c" : nullptr;
+}
 
 // The link options that a static link by gpucc understands; anything else is work for another linker.
 inline bool knows(const std::string& a) {
-    static const char* const WHOLE[] = {"-static", "-pthread", "-no-pie", "-s", "-nostdlib", "-nostartfiles", "-nodefaultlibs", "-fopenmp", "-rdynamic"};
+    static const char* const WHOLE[] = {"-static", "-pthread", "-no-pie", "-s", "-nostdlib", "-nostartfiles", "-nodefaultlibs", "-nostdlib++", "-fopenmp", "-rdynamic"};
     static const char* const SUB[] = {"--whole-archive", "--no-whole-archive", "--start-group", "--end-group", "-(", "-)", "--as-needed", "--no-as-needed",
                                       "--eh-frame-hdr", "-s", "--strip-all", "-static", "-O1", "-O2"};
     static const char* const Z[] = {"muldefs", "noexecstack", "relro", "now", "norelro"};
@@ -1143,20 +1148,33 @@ struct Linker {
         return false;
     }
 
-    bool needs_support() const {   // without libgcc
-        if (!job.support || nerrors) return false;
-        for (const char* n : SUPPORT) { const auto it = names.find(n); if (it != names.end() && it->second->wanted && it->second->kind == S_UNDEF) return true; }
-        return false;
+    // What libgcc and libstdc++ have, where they are not
+    bool add_support() {
+        std::unordered_set<std::string> done;
+        while (job.support && !nerrors) {
+            std::vector<std::string> files;
+            const auto need = [&](const char* f) { if (done.insert(f).second) files.push_back(f); };
+            for (const auto& [name, s] : names) if (s->wanted && s->kind == S_UNDEF) if (const char* f = support_for(name)) need(f);
+            if (done.count("cxx.cpp")) { need("types.c"); need("unwind.c"); }   // which it needs
+            if (files.empty()) break;
+            std::sort(files.begin(), files.end());
+            const std::vector<std::string> objects = job.support(files);
+            if (objects.empty()) return false;
+            for (const std::string& o : objects) add(o);
+        }
+        return true;
     }
+    bool has_support(const std::string& l) const { return job.support && (l == "stdc++" || l == "supc++" || l == "gcc" || l == "gcc_eh"); }
 
     int run() {
-        bool start = true, libs = true, pthread = job.openmp;
+        bool start = true, libs = true, stdcxx = job.cxx, pthread = job.openmp;
         std::vector<std::string> own;
         for (const std::string& a : job.args) {
             if (begins(a, "-L")) own.push_back(a.substr(2));
             else if (a == "-nostdlib") start = libs = false;
             else if (a == "-nostartfiles") start = false;
             else if (a == "-nodefaultlibs") libs = false;
+            else if (a == "-nostdlib++") stdcxx = false;
             else if (a == "-pthread") pthread = true;
             else if (a == "-s") strip = true;
             else if (begins(a, "-Wl,")) options(a);   // most of them count wherever they are
@@ -1166,17 +1184,18 @@ struct Linker {
         find_system();
         if (start) { start_file("crt1.o", true); start_file("crti.o", false); start_file("crtbeginT.o", false); }
         for (const std::string& a : job.args) {
-            if (begins(a, "-l")) library(a.substr(2), true);
+            if (begins(a, "-l")) library(a.substr(2), !has_support(a.substr(2)));
             else if (begins(a, "-Wl,")) options(a);
             else if (a[0] != '-') add(a);
         }
         whole = false;
         if (libs) {
-            if (job.cxx) { library("stdc++", true); library("m", true); }
+            if (stdcxx) library("stdc++", !has_support("stdc++"));
+            if (job.cxx) library("m", true);
             if (job.openmp) library("gomp", true);
             if (pthread) library("pthread", false);
             for (const char* l : {"gcc", "gcc_eh", "c", "dl"}) library(l, l[0] == 'c');
-            if (needs_support()) { const std::string o = job.support(); if (o.empty()) return 1; add(o); }
+            if (!add_support()) return 1;
         }
         if (start) { start_file("crtend.o", false); start_file("crtn.o", false); }
         if (nerrors) return 1;

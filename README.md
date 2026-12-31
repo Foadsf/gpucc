@@ -47,7 +47,7 @@ This fork makes it independent of the vendor and extends it for high-performance
 | **OpenCL C to SPIR-V** | works; on NVIDIA's old OpenGL driver (470) some large kernels compute wrong values, OpenCL and Vulkan are right |
 | **SYCL** | first stage: buffers, USM, `nd_range`, on OpenCL devices or the CPU |
 | **CUDA build** | all tests pass on a GeForce GT 735M (Kepler, 2 GB) |
-| **Self-hosting** | gpucc compiles, assembles and links itself, and the result does it again with the same bytes. It also makes [a C library](portable/README.md#a-c-library-by-gpucc) (musl); what is under C++ still comes from the system, see [the plan](docs/self-hosting.md) |
+| **Self-hosting** | gpucc compiles, assembles and links itself, and the result does it again with the same bytes. With [a C library that it makes too](portable/README.md#a-c-library-by-gpucc) (musl) and its own C++ runtime, no code of another compiler is left in it, on x86-64 Linux. Next: [other systems and processors](docs/self-hosting.md) |
 | **Generated code** | x86-64 Linux only; about as fast as `gcc -O0` |
 
 [portable/README.md](portable/README.md) has the details, what is tested where, and everything that is missing.
@@ -168,7 +168,8 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [x] gpucc compiles, assembles and links itself, checked in three stages
 - [x] A C library, musl, compiled, assembled and archived by gpucc alone
 - [x] Complex numbers and all of `__int128`
-- [ ] **Self-hosting**: the support code under C++, more processors and file formats ([plan](docs/self-hosting.md))
+- [x] What is under C++: `new`, exceptions, `type_info`, so gpucc makes itself without any code of another compiler
+- [ ] **Self-hosting**: everything in one file, more processors and file formats ([plan](docs/self-hosting.md))
 - [ ] More C++: virtual base classes, pointers to members, more of the library
 - [ ] More SYCL: reductions, group algorithms, `vec`, sub-groups
 - [ ] OpenMP `target` on GPUs

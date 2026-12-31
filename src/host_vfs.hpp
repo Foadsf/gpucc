@@ -1770,7 +1770,7 @@ struct HostVfsBuilder {
         inc_dirs.clear();
         for (auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
         inc_dirs.push_back(norm_path(builtin_inc_dir));
-        if (!nostdinc) for (const std::string& d : system_inc_dirs(sysroot)) inc_dirs.push_back(d);
+        if (!nostdinc) for (const std::string& d : system_inc_dirs(sysroot)) inc_dirs.push_back(norm_path(make_abs(d)));
         inc_dir_fds.resize(inc_dirs.size(), -1);
         for (size_t k = 0; k < inc_dirs.size(); k++) {
             inc_dir_fds[k] = ::open(inc_dirs[k].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);

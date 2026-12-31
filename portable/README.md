@@ -232,15 +232,22 @@ clang too, with everything they need: thread-local variables, functions with sev
 constructors with priorities, tables for debuggers.
 
 * It works on any host, for x86-64 Linux. `--sysroot=DIR` names the place of the target's libraries.
-* It understands `-l`, `-L`, `-s`, `-pthread`, `-fopenmp`, `-nostdlib`, `-nostartfiles`, `-nodefaultlibs`, and of `-Wl,`: `-e`, `-z muldefs`,
+* It understands `-l`, `-L`, `-s`, `-pthread`, `-fopenmp`, `-nostdlib`, `-nostartfiles`, `-nodefaultlibs`, `-nostdlib++`, and of `-Wl,`: `-e`, `-z muldefs`,
   `-z norelro`, `-z stack-size=N`, `--whole-archive` and the groups. With any other option, `-static` goes to the system's C compiler as
   before; `-fuse-ld=gpucc` gives an error instead. `GPUCC_CC=cc` or `-fuse-ld=bfd` choose the other linker.
 * Not there yet: shared libraries, programs at a random address (`-static-pie`), link-time optimization, `--gc-sections`, and merging of
   equal strings, so files are about 3 % bigger than those of GNU ld.
 * Without `-static`, the system's C compiler links, against its shared libraries.
-* Division of 128-bit integers, their conversion from and to floating-point numbers, and the difficult cases of complex
-  multiplication and division are calls to functions that libgcc has. Where there is no libgcc, gpucc's linker compiles its
-  own, `include/support/arith.c`. Their results are the same.
+* Programs need functions that other systems keep in libgcc and libstdc++. Where these are missing, or with `-nostdlib++`,
+  gpucc's linker compiles its own from `include/support`, which takes less than 0.1 seconds:
+  * `arith.c`: division of 128-bit integers, their conversion from and to floating-point numbers, and the difficult cases of
+    complex multiplication and division, with the same results as libgcc
+  * `cxx.cpp`, `types.c`: `new` and `delete`, `type_info`, `dynamic_cast`, exceptions, the exception classes, and static
+    variables in functions
+  * `unwind.c`: the way out of functions for an exception. A throw takes about 4 times as long as with libgcc.
+
+  They follow the Itanium C++ ABI, so objects of g++ and clang++ work with them too, as long as these use nothing else of
+  libstdc++, such as `std::string` or `<iostream>`. `tests/runtime` compares both.
 
 `scripts/link.sh` compares it with the system's linker, `scripts/fuzz_link.py` gives it damaged files.
 
@@ -266,8 +273,8 @@ build-portable/gpucc -static --sysroot=sysroot hello.c -o hello
 
 No other compiler, assembler, linker or archiver takes part. The library has everything of musl, the
 functions of `<complex.h>` included. `long double` is a `double` in it, as in musl for ARM, so here `printf("%Lf")` works with gpucc's
-programs. Do not mix it with objects of other compilers that use `long double`. C++ programs need more than a C library,
-and get that from the system so far.
+programs. Do not mix it with objects of other compilers that use `long double`. C++ programs
+work in the same way, with gpucc's own headers and runtime.
 
 `make -f portable/Makefile libc MUSL_SOURCE=musl-1.2.5` tests it.
 
@@ -361,7 +368,9 @@ own kernels.
 
 `make -f portable/Makefile bootstrap` goes further: gpucc compiles all of its source, also the half that reads files and
 calls the linker, with its own C++ library. The gpucc that comes out compiles everything once more, and all object files
-have to be the same, byte for byte. The program is linked by gpucc too, and has to be the same as well. Only the libraries under it are still the system's.
+have to be the same, byte for byte. The program is linked by gpucc too, and has to be the same as well. The libraries under it are the
+system's, or with `SYSROOT=DIR` in the environment the C library that `scripts/musl.sh` has put there and gpucc's own C++ runtime:
+then the finished gpucc has no code of any other compiler in it. The CI does both.
 [docs/self-hosting.md](../docs/self-hosting.md) has the steps to a gpucc that needs no other compiler at all. The
 compiler that gpucc builds is about 3.4 times slower than the one by `g++ -O1`, because gpucc hardly optimizes.
 
