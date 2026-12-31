@@ -541,34 +541,14 @@ struct LeanCompiler {
     }
 
     __device__ __noinline__ uint32_t emit_str_rodata() {
-        uint32_t p0 = pos;
-        uint32_t total = 0u;
-        while (pos < end && kind() == TK_STR) {
-            if (__ldg(flags + pos) & TF_WIDE) { fail(9u); return 0u; }
-            const char* s = src + __ldg(offs + pos);
-            uint32_t l = __ldg(lens + pos);
-            uint32_t i = 1u, e = (l > 0u) ? (l - 1u) : 0u;
-            while (i < e) {
-                if (s[i] == '\\') { i++; (void)decode_escape_char(s, i, e); }
-                else i++;
-                total++;
-            }
-            pos++;
-        }
+        StrRun text(kinds, offs, lens, flags, src, pos, end);
+        if (text.unit() != 1u) { fail(9u); return 0u; }
+        const uint32_t total = StrRun(text).skip();
         uint32_t roff = tu_alloc_rodata(*env, total + 1u, 1u);
         if (roff + total + 1u > env->rodata_cap) { fail(8u); return 0u; }
-        uint32_t w = 0u;
-        uint32_t p = p0;
-        while (p < pos) {
-            const char* s = src + __ldg(offs + p);
-            uint32_t l = __ldg(lens + p);
-            uint32_t i = 1u, e = (l > 0u) ? (l - 1u) : 0u;
-            while (i < e) {
-                int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (unsigned char)s[i++];
-                env->rodata[roff + w++] = (uint8_t)ch;
-            }
-            p++;
-        }
+        uint32_t w = 0u, u;
+        while (text.next(u)) env->rodata[roff + w++] = (uint8_t)u;
+        pos = text.t;
         env->rodata[roff + w] = 0u;
         return roff;
     }
@@ -602,9 +582,10 @@ struct LeanCompiler {
         }
         if (k == TK_CHAR) {
             uint64_t v = __ldg(vals + pos);
+            const uint32_t tid = char_const_tid(__ldg(flags + pos));
             pos++;
             a.mov_ri64(RAX, v);
-            return {{TID_I32, 0}, false, 0};
+            return {{tid, 0}, false, 0};
         }
         if (k == TK_STR) {
             uint32_t roff = emit_str_rodata();

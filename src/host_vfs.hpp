@@ -13,6 +13,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <functional>
+#include "host_wanted.hpp"
 #include "host_omp.hpp"
 #include "host_cxx.hpp"
 #include "host_os.hpp"
@@ -147,12 +148,6 @@ struct RawByteVec {
     bool empty() const { return sz == 0; }
 };
 
-struct VfsIncReq {
-    bool is_quoted;
-    bool is_next;
-    bool pre_def;
-    std::string rel;
-};
 
 // ============================================================
 // 64-Way Sharded mtime+size+ino Validated File, Missing-Probe & Dir Cache (--daemon!)
@@ -989,6 +984,17 @@ struct HostVfsBuilder {
         return pl.incs_ptr ? *pl.incs_ptr : pl.owned_incs;
     }
 
+    // As above, with what `#include MACRO` in this file has asked for; `longer` keeps them.
+    const std::vector<VfsIncReq>& with_wanted(int32_t fid, std::vector<VfsIncReq>& longer) const {
+        const WantedFiles& w = WantedFiles::get();
+        if (w.by_file.empty()) return get_file_incs(fid);
+        auto more = w.by_file.find(std::string(paths_buf.c_str() + files[fid].path_off, files[fid].path_len));
+        if (more == w.by_file.end()) return get_file_incs(fid);
+        longer = get_file_incs(fid);
+        longer.insert(longer.end(), more->second.begin(), more->second.end());
+        return longer;
+    }
+
     int32_t load_file(const std::string& raw_path, int32_t inc_dir_id, std::queue<int32_t>& bfs, bool is_root_tu = false) {
         std::string np = norm_path(raw_path);
         auto it = path_to_id.find(np);
@@ -1089,7 +1095,8 @@ struct HostVfsBuilder {
             int32_t fid = level[i];
             const VfsFileEntry& f = files[fid];
             std::string cur_dir(paths_buf.c_str() + f.dir_off, f.dir_len);
-            const auto& rq_vec = get_file_incs(fid);
+            std::vector<VfsIncReq> longer;
+            const auto& rq_vec = with_wanted(fid, longer);
             req_ref[i].resize(rq_vec.size(), -1);
             for (size_t r = 0; r < rq_vec.size(); r++) {
                 const auto& rq = rq_vec[r];
@@ -1191,7 +1198,8 @@ struct HostVfsBuilder {
 
         for (size_t i = 0; i < L; i++) {
             int32_t fid = level[i];
-            const auto& rq_vec = get_file_incs(fid);
+            std::vector<VfsIncReq> longer;
+            const auto& rq_vec = with_wanted(fid, longer);
             std::vector<int32_t> resolved_all, resolved_pre;
             resolved_all.reserve(rq_vec.size());
             resolved_pre.reserve(rq_vec.size());

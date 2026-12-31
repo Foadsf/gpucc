@@ -45,7 +45,7 @@ build/arch_spirv.o: src/arch_spirv.cu src/common.cuh src/compiler_api.hpp src/gp
 build/arch_cxx.o: src/arch_cxx.cu src/common.cuh src/compiler_api.hpp src/host_diag.hpp src/gpu_stack.cuh $(wildcard src/gpu_cxx*.cuh) | build
 	$(NVCC) $(NVCC_FLAGS) -c $< -o $@
 
-build/main.o: src/main.cu src/common.cuh src/compiler_api.hpp src/host_vfs.hpp | build
+build/main.o: src/main.cu src/common.cuh src/compiler_api.hpp $(wildcard src/host_*.hpp) | build
 	$(NVCC) $(MAIN_OPT) -arch=$(GPU_ARCH) -std=c++17 -c $< -o $@
 
 build/gpucc: $(OBJS)

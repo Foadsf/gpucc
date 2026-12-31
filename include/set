@@ -31,6 +31,10 @@ public:
     template <class I> void insert(I b, I e) { for (; b != e; ++b) this->__emplace(*b); }
     template <class... A> iterator emplace(A&&... a) { return this->__emplace(std::forward<A>(a)...).first; }
 };
+template <class K, class L> bool operator==(const set<K, L>& a, const set<K, L>& b) { if (a.size() != b.size()) return false; for (auto i = a.begin(), j = b.begin(); i != a.end(); ++i, ++j) if (!(*i == *j)) return false; return true; }
+template <class K, class L> bool operator!=(const set<K, L>& a, const set<K, L>& b) { return !(a == b); }
+template <class K, class L> bool operator==(const multiset<K, L>& a, const multiset<K, L>& b) { if (a.size() != b.size()) return false; for (auto i = a.begin(), j = b.begin(); i != a.end(); ++i, ++j) if (!(*i == *j)) return false; return true; }
+template <class K, class L> bool operator!=(const multiset<K, L>& a, const multiset<K, L>& b) { return !(a == b); }
 }
 }
 #endif

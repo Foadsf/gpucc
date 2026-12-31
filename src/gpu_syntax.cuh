@@ -36,6 +36,7 @@ struct SyntaxChecker {
     int      depth;
     int      in_params;
     int      in_block;
+    uint32_t complex_at;   // the last _Complex outside of functions
     int      in_loop;
     int      in_switch;
     bool     whole;        // check function bodies instead of skipping them
@@ -273,7 +274,9 @@ struct SyntaxChecker {
                 case TK_DOUBLE:    bit = 1u << 7; break;
                 case TK_SIGNED:    bit = 1u << 8; break;
                 case TK_UNSIGNED:  bit = 1u << 9; break;
-                case TK_COMPLEX:   bit = 1u << 10; break;
+                case TK_COMPLEX:
+                    if (in_block) { fail(SE_COMPLEX); return s; }
+                    complex_at = pos; bit = 1u << 10; break;
                 case TK_INT128:    bit = 1u << 11; break;
                 case TK_FLOAT32: case TK_FLOAT64: case TK_FLOAT32X: case TK_FLOAT64X:
                     if (s.type && seen != 1u << 10) return s; // glibc: typedef float _Float32;
@@ -434,9 +437,11 @@ struct SyntaxChecker {
         if (match(TK_SEMI) || pragma()) return;
         if (kind() == TK_ASM) { asm_statement(); return; }
         const uint32_t first = pos;
+        complex_at = UINT32_MAX;
         while (kind() == TK_EXTENSION) pos++;
         if (kind() == TK_STATIC_ASSERT) { static_assertion(); return; }
         const Specs s = specifiers();
+        if (kind() == TK_SEMI && complex_at != UINT32_MAX) { pos = complex_at; fail(SE_COMPLEX); return; }
         if (match(TK_SEMI)) return;
         if (!s.type) {
             const uint8_t next = at(pos + 1);
@@ -448,7 +453,9 @@ struct SyntaxChecker {
         const uint32_t name = declarator(MUST, shape);
         asm_label();
         attributes();
-        if (shape == FUNCTION && !s.is_typedef && (kind() == TK_LBRACE || declaration_at(pos))) {
+        const bool definition = shape == FUNCTION && !s.is_typedef && (kind() == TK_LBRACE || declaration_at(pos));
+        if (complex_at != UINT32_MAX && (definition || shape != FUNCTION) && error == SYNTAX_OK) { pos = complex_at; fail(SE_COMPLEX); return; }
+        if (definition) {
             while (kind() != TK_LBRACE && declaration_at(pos)) { in_block++; local_declaration(); in_block--; } // f(a) int a; {...}
             if (kind() != TK_LBRACE) { fail(SE_EXPECTED, TK_LBRACE); return; }
             if (whole) { statement(); return; }

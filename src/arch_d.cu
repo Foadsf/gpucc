@@ -13,6 +13,7 @@
 #include "gpu_syntax.cuh"
 #if GPUCC_PART != 1
 #include "host_asm_emit.hpp"
+#include "host_asm_file.hpp"
 #include "host_elf_merge.hpp"
 #include "host_eh.hpp"
 #include <cub/cub.cuh>
@@ -6840,7 +6841,7 @@ void gpu_run_backend_arch_d(
                 const size_t ssz = st->mini_pack.strs.size();
                 for (unsigned th = 0; th < nthr; th++) {
                     workers.emplace_back([&]() {
-                        std::vector<uint8_t> inproc_obj, gas_obj, tmp_obj, merged_obj;
+                        std::vector<uint8_t> inproc_obj, top_obj, gas_obj, tmp_obj, merged_obj;
                         std::vector<uint32_t> all_fns, inproc_fns, gas_fns, inproc_aliases, gas_aliases;
                         while (true) {
                             size_t idx = next_idx.fetch_add(1);
@@ -6933,9 +6934,18 @@ void gpu_run_backend_arch_d(
                                     if (do_trace) stat_as_fns.fetch_add(gas_fns.size(), std::memory_order_relaxed);
                                 }
 
+                                // asm(...) outside of functions is a file of its own; `as` gets it only if gpucc's assembler refuses.
+                                bool top_done = false;
+                                host_mini_asm::AsmFileError top_err;
+                                if (allow_inproc && sl.top_asm_len > 0) {
+                                    top_obj.clear();
+                                    top_done = host_mini_asm::assemble_file({st->mini_pack.asms.data() + sl.top_asm_off, sl.top_asm_len}, top_obj, top_err);
+                                    if (top_done) need_gas = !gas_fns.empty() || !gas_aliases.empty();
+                                    else if (do_trace) fprintf(stderr, "[Mini-GAS] tu=%u goes to as: %s\n", sl.tu_id, top_err.text.c_str());
+                                }
                                 if (need_gas) {
                                     std::string gas = host_asm::serialize_mini_subset_to_gas(
-                                        st->mini_pack, sl, gas_fns, gas_aliases, sl.top_asm_len > 0);
+                                        st->mini_pack, sl, gas_fns, gas_aliases, sl.top_asm_len > 0 && !top_done);
                                     gas_obj.clear();
                                     if (!host_asm::assemble_gas_to_obj(gas, sl.tu_id, gas_obj)) { ok = false; continue; }
                                 }
@@ -6943,21 +6953,19 @@ void gpu_run_backend_arch_d(
                                 merged_obj.clear();
                                 const uint8_t* cur_a = base_elf + st->tu_off[sl.tu_id];
                                 size_t cur_a_sz = st->tu_size[sl.tu_id];
-                                if (need_inproc && need_gas) {
-                                    tmp_obj.clear();
-                                    if (!host_elf::merge_elf64_objs(cur_a, cur_a_sz, inproc_obj.data(), inproc_obj.size(), tmp_obj) ||
-                                        !host_elf::merge_elf64_objs(tmp_obj.data(), tmp_obj.size(), gas_obj.data(), gas_obj.size(), merged_obj)) {
-                                        fprintf(stderr, "gpucc: ELF64 hybrid merge failed on tu=%u\n", sl.tu_id);
-                                        ok = false; continue;
+                                {
+                                    const std::vector<uint8_t>* parts[3] = {need_inproc ? &inproc_obj : nullptr, top_done ? &top_obj : nullptr, need_gas ? &gas_obj : nullptr};
+                                    bool first = true, merged = true;
+                                    for (const auto* part : parts) {
+                                        if (!part || !merged) continue;
+                                        if (!first) std::swap(tmp_obj, merged_obj);
+                                        merged_obj.clear();
+                                        merged = host_elf::merge_elf64_objs(first ? cur_a : tmp_obj.data(), first ? cur_a_sz : tmp_obj.size(), part->data(), part->size(), merged_obj);
+                                        first = false;
                                     }
-                                } else if (need_inproc) {
-                                    if (!host_elf::merge_elf64_objs(cur_a, cur_a_sz, inproc_obj.data(), inproc_obj.size(), merged_obj)) {
-                                        fprintf(stderr, "gpucc: ELF64 inproc merge failed on tu=%u\n", sl.tu_id);
-                                        ok = false; continue;
-                                    }
-                                } else {
-                                    if (!host_elf::merge_elf64_objs(cur_a, cur_a_sz, gas_obj.data(), gas_obj.size(), merged_obj)) {
-                                        fprintf(stderr, "gpucc: ELF64 gas merge failed on tu=%u\n", sl.tu_id);
+                                    if (first) merged_obj.assign(cur_a, cur_a + cur_a_sz);
+                                    if (!merged) {
+                                        fprintf(stderr, "gpucc: ELF64 merge failed on tu=%u\n", sl.tu_id);
                                         ok = false; continue;
                                     }
                                 }
@@ -7001,5 +7009,17 @@ void gpu_run_backend_arch_d(
         };
     }
     prof.total_code_bytes = code_sum;
+}
+
+bool assemble_source_file(const std::string& path, std::vector<uint8_t>& obj) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { fprintf(stderr, "gpucc: cannot read %s\n", path.c_str()); return false; }
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    host_mini_asm::AsmFileError e;
+    if (!getenv("GPUCC_NO_INPROC_ASM")) {
+        if (host_mini_asm::assemble_file(text, obj, e)) return true;
+        fprintf(stderr, "%s:%u: %s; trying GNU as\n", path.c_str(), e.line, e.text.c_str());
+    }
+    return host_asm::assemble_gas_to_obj(text, 0, obj);
 }
 #endif  // GPUCC_PART

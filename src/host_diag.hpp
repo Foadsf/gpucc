@@ -38,6 +38,7 @@ inline void show_line(const char* src, size_t len, size_t at) {
     while (b < at && (src[b] == ' ' || src[b] == '\t')) b++;
     size_t skip = (at - b > 60) ? at - b - 60 : 0;
     std::string line(src + b + skip, std::min<size_t>(e - b - skip, 110));
+    for (char& c : line) if (c == '\v') c = ' ';   // the preprocessor's PP_GLUE
     std::string mark;
     for (size_t i = 0; i < at - b - skip; i++) mark += (line[i] == '\t') ? '\t' : ' ';
     fprintf(stderr, "    %s\n    %s^\n", line.c_str(), mark.c_str());
@@ -68,6 +69,7 @@ inline size_t find_line(const std::string& file, std::string_view line, size_t f
 inline const char* text(uint32_t code) {
     switch (code) {
         case FE_ASM_TEXT:    return "this code generator cannot compile this asm statement; use --arch=D";
+        case FE_ASM_REG:     return "an asm operand in an x87, MMX or mask register, or a long double in memory: gpucc has no such values";
         case FE_ATOMIC:      return "no atomic access to objects of this type";
         case FE_TASK_VLA:    return "a task cannot copy an array of variable length; name it in a shared clause";
         case FE_ARRAY_INIT:  return "an array needs a list or a string to start with";
@@ -140,6 +142,7 @@ inline std::string syntax_text(uint8_t code, uint8_t want, const std::string& to
         case SE_DEEP:        return "nested too deeply";
         case SE_OLD_NAME:    return "gpucc does not support the old form '" + token + ": value'; write '." + token + " = value'";
         case SE_NAMES:       return "too many local variables or typedefs";
+        case SE_COMPLEX:     return "gpucc has no complex numbers yet";
         default:             return "syntax error" + here;
     }
 }

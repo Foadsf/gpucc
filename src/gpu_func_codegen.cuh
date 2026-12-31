@@ -992,7 +992,7 @@ struct FuncCompilerT {
                 } else if (k == TK_CHAR) {
                     if (vsp >= 24) return -1;
                     vst[vsp] = (int64_t)__ldg(cur.vals + p);
-                    cst[vsp] = 0u;
+                    cst[vsp] = (__ldg(cur.ts->d_flags + p) & TF_CHAR32) ? 1u : 0u;
                     vsp++; expect_val = false;
                 } else if (k == TK_LPAREN) {
                     if (osp >= 24) return -1;
@@ -1725,12 +1725,30 @@ struct FuncCompilerT {
 
     // Check if a dead-branch token range contains a C statement label (`ident:`) that a `goto` might target
     // (e.g. Linux 6.12 `scoped_guard`: `if (0) { __UNIQUE_ID_label: break; } else { ... }`)!
-    __device__ __noinline__ bool range_has_label(uint32_t s, uint32_t e) const {
+    // With `cases`, also a `case` or `default` that a switch around the range jumps to; those of a switch inside it do not count.
+    __device__ __noinline__ bool range_has_label(uint32_t s, uint32_t e, bool cases = true) const {
         int pd = 0;
+        uint32_t inner = 0;   // end of the last switch inside
         for (uint32_t p = s; p + 1 < e; p++) {
             uint8_t k = cur.kinds[p];
             if (k == TK_LPAREN) pd++;
             else if (k == TK_RPAREN) { if (pd > 0) pd--; }
+            else if (k == TK_SWITCH && p >= inner) {
+                uint32_t q = p + 1;
+                int d = 0;
+                for (; q < e; q++) {
+                    if (cur.kinds[q] == TK_LPAREN) d++;
+                    else if (cur.kinds[q] == TK_RPAREN && --d == 0) break;
+                }
+                for (d = 0, q++; q < e; q++) {
+                    const uint8_t b = cur.kinds[q];
+                    if (b == TK_LBRACE) d++;
+                    else if (b == TK_RBRACE) { if (--d <= 0) break; }
+                    else if (b == TK_SEMI && d == 0) break;
+                }
+                inner = q;
+            }
+            else if (cases && pd == 0 && p >= inner && (k == TK_CASE || k == TK_DEFAULT)) return true;
             else if (pd == 0 && k == TK_IDENT && cur.kinds[p + 1] == TK_COLON) {
                 if (p == s) return true;
                 uint8_t prev = cur.kinds[p - 1];
@@ -1741,6 +1759,17 @@ struct FuncCompilerT {
             }
         }
         return false;
+    }
+
+    // Whether a label or a `case` stands between `p` and the end of the block that `p` is in.
+    __device__ __noinline__ int block_has_label_after(uint32_t p) const {
+        uint32_t e = p;
+        for (int d = 0; e < cur.end; e++) {
+            const uint8_t k = cur.kinds[e];
+            if (k == TK_LBRACE) d++;
+            else if (k == TK_RBRACE && d-- == 0) break;
+        }
+        return range_has_label(p, e);
     }
 
     // Skip one balanced C statement (for dead-branch elimination on constant `if (0)` / `if (1)`)!
@@ -2590,13 +2619,13 @@ struct FuncCompilerT {
                     cur.pos++; arg_fast = true;
                 } else if (ak0 == TK_CHAR) {
                     a.mov_ri64(RAX, cur.tok_val());
-                    av = {TID_I32, false, 0, 0};
+                    av = {char_const_tid(cur.tok_flags()), false, 0, 0};
                     cur.pos++; arg_fast = true;
                 } else if (ak0 == TK_STR) {
-                    uint32_t slen = 0;
-                    uint32_t roff = emit_string_to_rodata(cur, *env, slen);
+                    uint32_t slen = 0, elem = TID_I8;
+                    uint32_t roff = emit_string_to_rodata(cur, *env, slen, &elem);
                     a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-                    av = {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+                    av = {tu_make_array(*env, elem, slen, true), true, 0, 0};
                     arg_fast = true;
                 } else if (ak0 == TK_IDENT) {
                     int32_t li = find_local(cur.tok_val(), cur.tok_str(), cur.tok_len());
@@ -2894,10 +2923,10 @@ struct FuncCompilerT {
             return {TID_I32, true, 0, 0};
         }
         if (cur.kind() == TK_STR) {
-            uint32_t slen = 0;
-            uint32_t roff = emit_string_to_rodata(cur, *env, slen);
+            uint32_t slen = 0, elem = TID_I8;
+            uint32_t roff = emit_string_to_rodata(cur, *env, slen, &elem);
             a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-            return {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+            return {tu_make_array(*env, elem, slen, true), true, 0, 0};
         }
         if (cur.kind() == TK_LPAREN) {
             TokCursor probe{cur.ts, cur.pos + 1, cur.end};
@@ -3010,23 +3039,29 @@ struct FuncCompilerT {
         }
         if (k == TK_CHAR) {
             uint64_t val = cur.tok_val();
+            const uint32_t tid = char_const_tid(cur.tok_flags());
             cur.pos++;
             a.mov_ri64(RAX, val);
-            return {TID_I32, false, 0, 0};
+            return {tid, false, 0, 0};
         }
         if (k == TK_FLOAT) {
             uint64_t bits = cur.tok_val();
             uint16_t fl   = cur.tok_flags();
+            if (bits == 0 && cur.kind(1) == TK_SLASH && cur.kind(2) == TK_FLOAT && cur.tok_val(2) == 0 && cur.tok_flags(2) == fl &&
+                (cur.pos == 0 || __ldg(cur.kinds + cur.pos - 1u) == TK_LPAREN) && cur.kind(3) == TK_RPAREN) {
+                cur.pos += 2u;  // (0.0f/0.0f), which is how C libraries write NAN: positive, as in an initial value
+                bits = 0x7FF8000000000000ULL;
+            }
             cur.pos++;
             bool is_f32 = (fl & TF_FLOAT32) != 0;
             emit_float_imm(bits, is_f32);
             return {is_f32 ? TID_F32 : ((fl & TF_LDOUBLE) ? TID_F80 : TID_F64), false, 0, 0};
         }
         if (k == TK_STR) {
-            uint32_t slen = 0;
-            uint32_t roff = emit_string_to_rodata(cur, *env, slen);
+            uint32_t slen = 0, elem = TID_I8;
+            uint32_t roff = emit_string_to_rodata(cur, *env, slen, &elem);
             a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-            return {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+            return {tu_make_array(*env, elem, slen, true), true, 0, 0};
         }
         if (k == TK_IDENT) {
             uint64_t h = cur.tok_val();
@@ -4551,7 +4586,7 @@ struct FuncCompilerT {
         if (k == TK_CHAR) {
             if (cur.kind(1) == TK_LBRACK) return false;
             out_val = (int64_t)cur.tok_val();
-            out_tid = TID_I32;
+            out_tid = char_const_tid(cur.tok_flags());
             out_next = cur.pos + 1u;
             return true;
         }
@@ -4577,7 +4612,7 @@ struct FuncCompilerT {
             }
             if (ik == TK_CHAR) {
                 out_val = (int64_t)__ldg(cur.vals + in_s);
-                out_tid = TID_I32;
+                out_tid = char_const_tid(__ldg(cur.ts->d_flags + in_s));
                 out_next = outer_rp + 1u;
                 return true;
             }
@@ -6015,7 +6050,7 @@ struct FuncCompilerT {
             else clit_parens = 0;
         }
         // { "text" }
-        if (t.kind == TY_ARRAY && cur.kind() == TK_LBRACE && cur.kind(1) == TK_STR && ty_takes_string(*env, t, (cur.tok_flags(1) & TF_WIDE) != 0)) {
+        if (t.kind == TY_ARRAY && cur.kind() == TK_LBRACE && cur.kind(1) == TK_STR && ty_takes_string(*env, t, StrRun(*cur.ts, cur.pos + 1u, cur.end).unit())) {
             cur.pos++;
             gen_local_init(tid, base_rbp_off, zero_done, depth + 1);
             cur.match(TK_COMMA);
@@ -6023,17 +6058,13 @@ struct FuncCompilerT {
             while (clit_parens > 0 && cur.match(TK_RPAREN)) clit_parens--;
             return;
         }
-        if (cur.kind() == TK_STR && (cur.tok_flags() & TF_WIDE) && ty_takes_string(*env, t, true)) {
-            const uint32_t roff = tu_alloc_rodata(*env, t.size ? t.size : 4, 4);
-            for (uint32_t i = 0; i < t.size && span_fits(roff, i + 1u, env->rodata_cap); i++) env->rodata[roff + i] = 0;
-            for (uint32_t w = 0; cur.kind() == TK_STR; cur.pos++) {
-                const char* text = cur.tok_str();
-                const uint32_t end = cur.tok_len() > 0 ? cur.tok_len() - 1 : 0;
-                for (uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2 : 1; i < end; w += 4) {
-                    const uint32_t ch = text[i] == '\\' ? (i++, (uint32_t)decode_escape_char(text, i, end)) : (unsigned char)text[i++];
-                    if (w + 4 <= t.size && span_fits(roff, w + 4u, env->rodata_cap)) memcpy(env->rodata + roff + w, &ch, 4);
-                }
-            }
+        if (cur.kind() == TK_STR && StrRun(cur).unit() > 1u && ty_takes_string(*env, t, StrRun(cur).unit())) {
+            StrRun text(cur);
+            const uint32_t unit = text.unit(), roff = tu_alloc_rodata(*env, t.size ? t.size : unit, unit);
+            uint32_t w = 0, u;
+            for (; text.next(u); w += unit) if (w + unit <= t.size) put_unit(env->rodata, env->rodata_cap, roff + w, u, unit);
+            for (; w < t.size; w += unit) put_unit(env->rodata, env->rodata_cap, roff + w, 0, unit);
+            cur.pos = text.t;
             a.push(RDI); a.push(RSI); a.push(RCX);
             a.lea_rip_reloc(RSI, roff, 0, REL_RODATA);
             a.lea(RDI, RBP, base_rbp_off, t.size ? t.size : 8);
@@ -6646,6 +6677,12 @@ struct FuncCompilerT {
     }
 
     // ---- Full GNU Extended Inline Assembly (`asm` / `asm volatile` / `asm goto`) ----
+    // The value of an asm operand, as the last expression left it (floating types in xmm0), into its slot.
+    __device__ __noinline__ void asm_value_to_slot(int32_t slot, uint32_t tid) {
+        if (ty_is_float(env->types[tid])) a.movsd_mx(RBP, slot, XMM0);
+        else a.mov_mr64(RBP, slot, RAX);
+    }
+
     __device__ __noinline__ void gen_inline_asm(int depth) {
         if constexpr (!ENABLE_INLINE_ASM) {
             fail(FE_ASM_TEXT);
@@ -6675,18 +6712,10 @@ struct FuncCompilerT {
 
         // Helper: decode concatenated TK_STR tokens into dst[cap]
         auto decode_strs = [&](char* dst, uint32_t cap) -> uint32_t {
-            uint32_t w = 0;
-            while (cur.pos < cur.end && cur.kind() == TK_STR) {
-                const char* s = cur.tok_str();
-                uint32_t l = cur.tok_len();
-                uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2 : 1;
-                uint32_t e = (l > 0) ? (l - 1) : 0;
-                while (i < e) {
-                    int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (unsigned char)s[i++];
-                    if (w + 1 < cap) dst[w++] = (char)ch;
-                }
-                cur.pos++;
-            }
+            StrRun text(cur);
+            uint32_t w = 0, u;
+            while (text.next(u)) if (w + 1 < cap) dst[w++] = (char)u;
+            cur.pos = text.t;
             if (cap > 0) dst[w] = '\0';
             return w;
         };
@@ -6814,6 +6843,9 @@ struct FuncCompilerT {
             uint8_t  allow_mem;
             uint8_t  allow_imm;
             uint8_t  want_qreg;     // 'q'/'Q' -> prefer RAX/RCX/RDX/RBX
+            uint8_t  allow_xmm;     // 'x'/'v'
+            uint8_t  is_xmm;        // `reg` is an xmm register
+            uint8_t  unsupported;   // a register class gpucc has no values in (x87, mmx, mask)
             uint8_t  is_reg_var;    // global register var (`current_stack_pointer` -> %rsp directly!)
             int8_t   fixed_reg;     // -1 if none, else 0..15
             int8_t   tied_to;       // -1 if none, else output idx
@@ -6824,6 +6856,7 @@ struct FuncCompilerT {
         int n_ops = 0;
         int n_outputs = 0;
         uint32_t clobber_mask = 0;
+        uint32_t xmm_used = 0;      // taken by operands or named as clobbered
 
         auto parse_cc_str = [](const char* s, uint32_t l) -> uint8_t {
             if (dev_streq_cstr(s, l, "e") || dev_streq_cstr(s, l, "z")) return CC_E;
@@ -6894,6 +6927,9 @@ struct FuncCompilerT {
                     else if (ch == 'A') { op.fixed_reg = RAX; op.allow_reg = 1; clobber_mask |= (1u << RDX); }
                     else if (ch == 'q' || ch == 'Q') { op.allow_reg = 1; op.want_qreg = 1; }
                     else if (ch == 'r' || ch == 'R' || ch == 'l' || ch == 'U') { op.allow_reg = 1; }
+                    else if (ch == 'x' || ch == 'v') { op.allow_xmm = 1; }
+                    else if (ch == 'X') { op.allow_reg = 1; op.allow_xmm = 1; op.allow_mem = 1; op.allow_imm = 1; }
+                    else if (ch == 't' || ch == 'u' || ch == 'f' || ch == 'y' || ch == 'k') { op.unsupported = 1; }
                     else if (ch == 'g') { op.allow_reg = 1; op.allow_mem = 1; op.allow_imm = 1; }
                     else if (ch == 'm' || ch == 'o' || ch == 'V') { op.allow_mem = 1; }
                     else if (ch == 'p') { op.allow_imm = 1; op.allow_reg = 1; }
@@ -6918,6 +6954,8 @@ struct FuncCompilerT {
                         }
                     }
                 }
+
+                if (op.unsupported && !op.allow_reg && !op.allow_xmm && !op.allow_mem) fail(FE_ASM_REG);
 
                 // Operand expression `( expr )`
                 if (cur.kind() == TK_LPAREN) {
@@ -6957,6 +6995,10 @@ struct FuncCompilerT {
                         else if (dev_streq_cstr(r, rl, "r13") || dev_streq_cstr(r, rl, "r13d")) clobber_mask |= (1u << R13);
                         else if (dev_streq_cstr(r, rl, "r14") || dev_streq_cstr(r, rl, "r14d")) clobber_mask |= (1u << R14);
                         else if (dev_streq_cstr(r, rl, "r15") || dev_streq_cstr(r, rl, "r15d")) clobber_mask |= (1u << R15);
+                        else if (rl >= 4 && rl <= 5 && (r[0] == 'x' || r[0] == 'y') && r[1] == 'm' && r[2] == 'm' && is_digit_ch((unsigned char)r[3])) {
+                            const uint32_t n = rl == 4 ? (uint32_t)(r[3] - '0') : (uint32_t)(r[3] - '0') * 10u + (uint32_t)(r[4] - '0');
+                            if (n < 16u) xmm_used |= 1u << n;
+                        }
                         if (!cur.match(TK_COMMA)) break;
                     }
                     if (cur.match(TK_COLON)) {
@@ -7065,7 +7107,10 @@ struct FuncCompilerT {
                     }
                 }
             }
-            if (op.allow_mem && !op.allow_reg) {
+            if (op.allow_xmm && (!op.allow_reg || !op.allow_mem)) {
+                op.kind = 0;
+                op.is_xmm = !op.allow_reg;
+            } else if (op.allow_mem && (!op.allow_reg || op.allow_xmm)) {
                 uint32_t gsid = 0; int64_t gadd = 0;
                 if (try_extract_global_sym_expr(op.expr_s, op.expr_e, true, gsid, gadd)) {
                     op.kind = 2; op.sym_id = gsid; op.imm_val = gadd; continue;
@@ -7082,6 +7127,12 @@ struct FuncCompilerT {
             AsmOp& op = ops[i];
             if (op.tied_to >= 0 || op.fixed_reg >= 0) continue;
             if (op.kind != 0 && op.kind != 1) continue;
+            if (op.is_xmm) {
+                while (op.reg < 16 && (xmm_used >> op.reg & 1u)) op.reg++;
+                if (op.reg == 16) { fail(FE_ASM); op.reg = 0; }
+                xmm_used |= 1u << op.reg;
+                continue;
+            }
             const uint8_t* pool = op.want_qreg ? Q_POOL : R_POOL;
             uint32_t avoid = used_regs | clobber_mask;
             int chosen = -1;
@@ -7103,6 +7154,7 @@ struct FuncCompilerT {
                 int t = ops[i].tied_to;
                 ops[i].kind = ops[t].kind;
                 ops[i].reg  = ops[t].reg;
+                ops[i].is_xmm = ops[t].is_xmm;
                 ops[i].sym_id = ops[t].sym_id;
                 ops[i].imm_val = ops[t].imm_val;
             }
@@ -7127,6 +7179,7 @@ struct FuncCompilerT {
                 } else {
                     ExprVal lv = gen_addr(depth + 1);
                     op.expr_tid = lv.type_id;
+                    if (env->types[lv.type_id].kind == TY_F80) fail(FE_ASM_REG);
                     op.addr_space = lv.addr_space;
                     uint32_t sz = env->types[lv.type_id].size;
                     op.size_bytes = (sz == 1 || sz == 2 || sz == 4 || sz == 8) ? (uint8_t)sz : 8;
@@ -7139,7 +7192,7 @@ struct FuncCompilerT {
                     } else if (op.is_rw && op.kind == 0) {
                         // "+r": load current value into val_slot!
                         emit_load(lv.type_id, RAX, 0, lv.addr_space);
-                        a.mov_mr64(RBP, op.val_slot, RAX);
+                        asm_value_to_slot(op.val_slot, lv.type_id);
                     }
                 }
             } else {
@@ -7151,15 +7204,16 @@ struct FuncCompilerT {
                     op.size_bytes = (sz == 1 || sz == 2 || sz == 4 || sz == 8) ? (uint8_t)sz : 8;
                     if (op.tied_to >= 0) {
                         // Tied input overwrites output's input val_slot!
-                        a.mov_mr64(RBP, ops[op.tied_to].val_slot, RAX);
+                        asm_value_to_slot(ops[op.tied_to].val_slot, dt);
                         op.val_slot = ops[op.tied_to].val_slot;
                     } else {
                         op.val_slot = alloc_stack(8, 8);
-                        a.mov_mr64(RBP, op.val_slot, RAX);
+                        asm_value_to_slot(op.val_slot, dt);
                     }
                 } else if (op.kind == 1) {
                     ExprVal lv = gen_addr(depth + 1);
                     op.expr_tid = lv.type_id;
+                    if (env->types[lv.type_id].kind == TY_F80) fail(FE_ASM_REG);
                     op.addr_space = lv.addr_space;
                     uint32_t sz = env->types[lv.type_id].size;
                     op.size_bytes = (sz == 1 || sz == 2 || sz == 4 || sz == 8) ? (uint8_t)sz : 8;
@@ -7194,7 +7248,8 @@ struct FuncCompilerT {
             if (op.is_reg_var) continue;
             if (op.kind == 0) {
                 if (!op.is_output || op.is_rw) {
-                    a.mov_rm64(op.reg, RBP, op.val_slot);
+                    if (op.is_xmm) a.movsd_xm(op.reg, RBP, op.val_slot);
+                    else a.mov_rm64(op.reg, RBP, op.val_slot);
                 }
             } else if (op.kind == 1) {
                 a.mov_rm64(op.reg, RBP, op.val_slot);
@@ -7273,7 +7328,8 @@ struct FuncCompilerT {
             char mod = 0;
             if (nc == 'b' || nc == 'h' || nc == 'w' || nc == 'k' || nc == 'q' ||
                 nc == 'c' || nc == 'n' || nc == 'P' || nc == 'a' || nc == 'l' ||
-                nc == 'z' || nc == 'V' || nc == 'p') {
+                nc == 'z' || nc == 'V' || nc == 'p' ||
+                ((nc == 'x' || nc == 't') && ti + 1 < tpl_len && (tpl[ti + 1] == '[' || is_digit_ch((unsigned char)tpl[ti + 1])))) {
                 mod = nc; ti++;
             }
             int op_idx = -1;
@@ -7314,6 +7370,8 @@ struct FuncCompilerT {
                 if (cur_inline_id > 0) { put_cstr("_i"); put_i64((int64_t)cur_inline_id); }
                 putc_i('_');
                 puts_i(cur.src + op.lbl_off, op.lbl_len);
+            } else if (op.kind == 0 && op.is_xmm) {
+                put_cstr(mod == 't' ? "%ymm" : "%xmm"); put_i64(op.reg);
             } else if (op.kind == 0) {
                 put_reg(op.reg, (mod == 'V') ? 'q' : mod, op.size_bytes, mod == 'V');
             } else if (op.kind == 1) {
@@ -7670,7 +7728,8 @@ struct FuncCompilerT {
         for (int i = 0; i < n_ops; i++) {
             const AsmOp& op = ops[i];
             if (op.is_output && op.kind == 0 && !op.is_reg_var) {
-                a.mov_mr64(RBP, op.val_slot, op.reg);
+                if (op.is_xmm) a.movsd_mx(RBP, op.val_slot, op.reg);
+                else a.mov_mr64(RBP, op.val_slot, op.reg);
             }
         }
 
@@ -7686,7 +7745,8 @@ struct FuncCompilerT {
             const AsmOp& op = ops[i];
             if (op.is_reg_var) continue;
             if (op.is_output && (op.kind == 0 || op.kind == 5) && op.addr_slot != 0) {
-                a.mov_rm64(RAX, RBP, op.val_slot);
+                if (ty_is_float(env->types[op.expr_tid])) a.movsd_xm(XMM0, RBP, op.val_slot);
+                else a.mov_rm64(RAX, RBP, op.val_slot);
                 a.mov_rm64(RCX, RBP, op.addr_slot);
                 emit_store(op.expr_tid, RCX, 0, op.addr_space);
             }
@@ -7797,7 +7857,7 @@ struct FuncCompilerT {
             else if (k == TK_RBRACE) nested--;
             else if (nested && (k == TK_CASE || k == TK_DEFAULT)) return false;
         }
-        return !range_has_label(lbrace + 1, end);
+        return !range_has_label(lbrace + 1, end, false);
     }
 
     // Outlined `switch (expr) stmt` handler (keeps gen_stmt compact in L1I!)
@@ -8214,6 +8274,7 @@ struct FuncCompilerT {
             cur.pos++;
             push_scope();
             bool block_dead = false;
+            int label_follows = -1;   // not looked up yet
             while (cur.pos < cur.end && cur.kind() != TK_RBRACE && cur.kind() != TK_EOF) {
 #ifdef GPUCC_ARCH_D_ONLY
                 if (par_desc && par_desc->mode == PAR_SEQ && !par_desc->skel_ok &&
@@ -8257,6 +8318,13 @@ struct FuncCompilerT {
                 uint32_t before = cur.pos;
                 if (block_dead) {
                     uint8_t dk = cur.kind();
+                    // A name declared here is also in scope behind a label further down, which a jump may reach.
+                    if (label_follows < 0) label_follows = block_has_label_after(before);
+                    if (label_follows && is_local_or_global_type_start()) {
+                        gen_local_decl(depth + 1);
+                        if (cur.pos == before) { fail(FE_SYNTAX); cur.pos++; }
+                        continue;
+                    }
                     if ((dk == TK_IDENT && cur.kind(1) == TK_COLON) || dk == TK_CASE || dk == TK_DEFAULT) {
                         block_dead = false;
                     } else {
@@ -8267,11 +8335,6 @@ struct FuncCompilerT {
                         uint32_t probe_end = cur.pos;
                         cur.pos = save_p;
                         bool has_inner_lbl = range_has_label(save_p, probe_end);
-                        if (!has_inner_lbl && switch_depth > 0) {
-                            for (uint32_t p = save_p; p < probe_end; p++) {
-                                if (cur.kinds[p] == TK_CASE || cur.kinds[p] == TK_DEFAULT) { has_inner_lbl = true; break; }
-                            }
-                        }
                         if (!has_inner_lbl) {
                             cur.pos = probe_end;
                             if (cur.pos == before) cur.pos++;
@@ -9216,6 +9279,7 @@ struct FuncCompilerT {
                 uint32_t before = cur.pos;
                 if (block_dead) {
                     uint8_t dk = cur.kind();
+                    if (is_local_or_global_type_start()) { par_chunk_abort = true; break; }
                     if ((dk == TK_IDENT && cur.kind(1) == TK_COLON) || dk == TK_CASE || dk == TK_DEFAULT) {
                         block_dead = false;
                     } else {
@@ -9224,11 +9288,6 @@ struct FuncCompilerT {
                         uint32_t probe_end = cur.pos;
                         cur.pos = save_p;
                         bool has_inner_lbl = range_has_label(save_p, probe_end);
-                        if (!has_inner_lbl && switch_depth > 0) {
-                            for (uint32_t p = save_p; p < probe_end; p++) {
-                                if (cur.kinds[p] == TK_CASE || cur.kinds[p] == TK_DEFAULT) { has_inner_lbl = true; break; }
-                            }
-                        }
                         if (!has_inner_lbl) {
                             cur.pos = probe_end;
                             if (cur.pos == before) cur.pos++;

@@ -43,6 +43,10 @@ public:
     template <class I> void insert(I b, I e) { for (; b != e; ++b) this->__emplace(*b); }
     template <class... A> iterator emplace(A&&... a) { return this->__emplace(std::forward<A>(a)...).first; }
 };
+template <class K, class T, class L> bool operator==(const map<K, T, L>& a, const map<K, T, L>& b) { if (a.size() != b.size()) return false; for (auto i = a.begin(), j = b.begin(); i != a.end(); ++i, ++j) if (!(*i == *j)) return false; return true; }
+template <class K, class T, class L> bool operator!=(const map<K, T, L>& a, const map<K, T, L>& b) { return !(a == b); }
+template <class K, class T, class L> bool operator==(const multimap<K, T, L>& a, const multimap<K, T, L>& b) { if (a.size() != b.size()) return false; for (auto i = a.begin(), j = b.begin(); i != a.end(); ++i, ++j) if (!(*i == *j)) return false; return true; }
+template <class K, class T, class L> bool operator!=(const multimap<K, T, L>& a, const multimap<K, T, L>& b) { return !(a == b); }
 }
 }
 #endif
