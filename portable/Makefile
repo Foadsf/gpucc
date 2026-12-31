@@ -63,6 +63,9 @@ $(B)/gpucc-client: src/gpucc_client.c | $(GEN)
 
 test: all
 	sh scripts/test.sh $(B)/gpucc $(B)/test
+# musl, a C library, made by gpucc alone, and programs with it. MUSL is the unpacked source of musl 1.2.5, https://musl.libc.org
+libc: all
+	sh scripts/libc.sh $(B)/gpucc $(MUSL) $(B)/test
 # On the devices of this computer; with NEED=need everything has to be there.
 hpc: all
 	sh scripts/hpc.sh $(B)/gpucc $(NEED)
@@ -70,7 +73,7 @@ hpc: all
 clean:
 	rm -rf $(B)
 
-.PHONY: all test hpc clean
+.PHONY: all test libc hpc clean
 .SECONDARY:
 
 # ---- PCUDA: the same kernels through AdaptiveCpp's generic compiler (SPIR-V, PTX, GCN, host).

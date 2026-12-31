@@ -1,0 +1,23 @@
+#!/bin/sh
+# Programs with a C library that gpucc has made, so without anything of another compiler:  sh scripts/libc.sh GPUCC MUSL_SOURCE [OUTPUT_DIR]
+# The expected output is the one with musl made by gcc (for `long double` = `double`), but for two lines of maths.txt: there
+# gcc had computed rint(-1.5) before it set the rounding mode.
+gpucc=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+out=${3:-test-out}/libc
+sys=$out/musl
+[ -x "$gpucc" ] && [ -d "$2" ] || { echo "usage: sh scripts/libc.sh GPUCC MUSL_SOURCE [OUTPUT_DIR]"; exit 2; }
+mkdir -p "$out" && sh scripts/musl.sh "$gpucc" "$2" "$sys" || exit 1
+failed=0
+build() { p=$1; shift; PATH=/nonexistent "$gpucc" -nostdinc "-I$sys/include" -static "--sysroot=$sys" "$@" -o "$out/$p"; }
+bad() { echo "FAILED  $1"; failed=1; }
+for f in tests/libc/*.c; do
+  n=$(basename "$f" .c)
+  build $n "$f" && { "$out/$n" > "$out/$n.txt" 2>&1; echo "exit $?" >> "$out/$n.txt"; cmp "$out/$n.txt" "tests/libc/$n.txt"; } && echo "ok      $n: $(wc -l < "$out/$n.txt") lines as expected" || {
+    bad $n; diff "$out/$n.txt" "tests/libc/$n.txt" | head -n 20; }
+done
+for f in tests/c99_torture.c tests/asm_torture.c tests/asm_file_scope.c tests/asm_registers.c tests/portable/*.c "tests/asm/main.c tests/asm/sections.s tests/asm/instructions.s"; do
+  n=$(basename "${f%% *}" .c)
+  build "p-$n" $f && "$out/p-$n" > "$out/p-$n.txt" 2>&1 && echo "ok      $(tail -n 1 "$out/p-$n.txt")" || { bad "$f"; tail -n 5 "$out/p-$n.txt"; }
+done
+[ $failed = 0 ] && echo "all programs run with gpucc's own C library"
+exit $failed

@@ -102,6 +102,24 @@ static void sorting() {
     CHECK(o == "9741");
 }
 template <class A, class B> bool alike(const A& a, const B& b) { if (a.size() != b.size()) return false; for (const auto& x : a) { auto i = b.find(x.first); if (i == b.end() || !(i->second == x.second)) return false; } return true; }
+template <class C> static bool compares(const C& a, const C& same, const C& other) {
+    return a == same && !(a != same) && !(a == other) && a != other && !(C() == a) && C() == C();
+}
+static void equality() {
+    using std::string;
+    CHECK(compares<std::map<int, string>>({{1, "a"}, {2, "b"}}, {{2, "b"}, {1, "a"}}, {{1, "a"}, {2, "c"}}));
+    CHECK(compares<std::multimap<int, int>>({{1, 1}, {1, 2}}, {{1, 1}, {1, 2}}, {{1, 1}, {2, 2}}));
+    CHECK(compares<std::set<string>>({"x", "y"}, {"y", "x"}, {"x", "z"}));
+    CHECK(compares<std::multiset<int>>({1, 1, 2}, {2, 1, 1}, {1, 2, 2}));
+    std::unordered_map<string, int> a, b, c;
+    std::unordered_set<int> d, e, f;
+    for (int i = 0; i < 500; i++) {
+        a[std::to_string(i)] = i; b[std::to_string(499 - i)] = 499 - i; c[std::to_string(i)] = i == 77 ? 0 : i;
+        d.insert(i); e.insert(499 - i); f.insert(i + 1);
+    }
+    CHECK(compares(a, b, c) && compares(d, e, f));
+}
+
 static void maps() {
     std::map<std::string, int> m = {{"b", 2}, {"a", 1}, {"c", 3}, {"a", 9}};
     std::string s;
@@ -252,7 +270,7 @@ static void files() {
     CHECK(!i && i.eof());
 }
 int main() {
-    strings(); vectors(); sorting(); maps(); queues(); pointers(); files();
+    strings(); vectors(); sorting(); maps(); equality(); queues(); pointers(); files();
     CHECK(alive == 0);
     printf("library: %s\n", bad ? "failed" : "passed");
     return bad != 0;

@@ -1,0 +1,46 @@
+mem 70bc0ead
+len fdf75aa0
+world wide /c 1 0 0 4
+llo 2 defgh
+<a><b><c>
+123456
+dup
+overf
+ctype 3640a1d4
+wctype 6744eb76
+sort 4c9856d6 1
+0 0-3 3-6 8-10
+1
+Missing ']'
+0 1 6
+0 0 1
+a@2 c@1 d@2 m@0 q@2 x@1 z@2 
+a@1 d@2 m@0 q@2 x@1 z@2 
+v
+1874-12-07 19:40:00 CET 341 49 Mon Dec
+1899-07-31 22:02:57 CEST 212 31 Mon Jul
+1924-03-24 22:25:54 CET 084 12 Mon Mar
+1948-11-15 23:48:51 CET 320 46 Mon Nov
+1973-07-10 02:11:48 CEST 191 27 Tue Jul
+1998-03-03 02:34:45 CET 062 09 Tue Mar
+2022-10-25 04:57:42 CEST 298 43 Tue Oct
+2047-06-18 06:20:39 CEST 169 24 Tue Jun
+2072-02-09 06:43:36 CET 040 06 Tue Feb
+2096-10-02 09:06:33 CEST 276 40 Tue Oct
+2121-05-27 10:29:30 CEST 147 21 Tue May
+0 4 59 1709212455
+Thu Feb 29 13:14:15 2024
+x.so /usr/lib
+abzlUXK5ed5rs
+$1$salt$IXp9zPHZ94CMcVBXaZFPN/
+$6$rounds=1000$saltsalt$nII71HJmawaDYdXrUHYtoWV/pe6ZN/eQzrZXdKjhrcMU0onLRg6A5m38udZu.lA6f53rIQturF4FMx1X99KF/0
+$5$rounds=1000$saltsalt$eNI.02a9Kos9UxzxjTLpNZ6kYHkRe9Z8OsGkDDoW/X2
+$2a$04$abcdefghijklmnopqrstuuyvPXIbu7xe6/CED2DzX8z6Si09MlzlW
+0 0 56 00 68 00 e9 d8 3d de 00
+あ亜
+a:- b:val L:3 rest
+ASCII Tuesday
+262836907 0 0.000985 1469661985
+49
+ok
+exit 0
