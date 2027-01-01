@@ -232,12 +232,12 @@ struct FileAsm {
         marks.push_back({sec, off, kind});
     }
     bool data_arm(const AsmVal& v, uint32_t width, MiniAsOut& out) {
-        static const uint32_t ABSOLUTE[] = {0, 0, 259, 0, 258, 0, 0, 0, 257}, RELATIVE[] = {0, 0, 262, 0, 261, 0, 0, 0, 260};
+        static const uint32_t OF_PLACE[] = {0, 0, 259, 0, 258, 0, 0, 0, 257}, OF_DISTANCE[] = {0, 0, 262, 0, 261, 0, 0, 0, 260};
         const uint32_t at = out.pos();
         if (v.how) return false;
         if (v.kind != VK_ABS) {
             const bool rel = v.kind == VK_PCREL_SEC || v.kind == VK_PCREL_SYM;
-            const uint32_t type = (rel ? RELATIVE : ABSOLUTE)[width];
+            const uint32_t type = (rel ? OF_DISTANCE : OF_PLACE)[width];
             if (!type) return false;
             if (v.kind == VK_SEC_OFF || v.kind == VK_PCREL_SEC) out.add_reloc_sec(at, v.sec_idx, type, v.val);
             else if (v.kind == VK_SYM_OFF || v.kind == VK_PCREL_SYM) out.add_reloc_sym(at, v.sym, type, v.val);
@@ -331,7 +331,7 @@ struct FileAsm {
                 (at.kind != VK_ABS && !(at.kind == VK_SEC_OFF && at.sec_idx == out.cur_sec))) { no("expected: .reloc place, number, name"); return -1; }
             if (v.unresolved) { syms.grown = true; return 1; }
             const uint32_t t = (uint32_t)type.val;
-            if (const int64_t* of = a64::own_entry(ctx, v, t)) out.add_reloc_sym((uint64_t)at.val, v.sym, t, v.val - *of);
+            if (const uint64_t* of = a64::own_entry(ctx, v, t)) out.add_reloc_sym((uint64_t)at.val, v.sym, t, v.val - (int64_t)*of);
             else if (v.kind == VK_SEC_OFF) out.add_reloc_sec((uint64_t)at.val, v.sec_idx, t, v.val);
             else if (v.kind == VK_SYM_OFF) out.add_reloc_sym((uint64_t)at.val, v.sym, t, v.val);
             else if (t != 0) return -1;

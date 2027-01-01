@@ -153,14 +153,11 @@ static inline bool is_float_text(std::string_view s) {
 
 // An entry of the global offset table belongs to a name, so a local name must not become its section and a distance then.
 // Returns the place of such a name in its section.
-static inline const int64_t* own_entry(const ExprCtx& ctx, const AsmVal& v, uint32_t type) {
-    static thread_local int64_t off;
+static inline const uint64_t* own_entry(const ExprCtx& ctx, const AsmVal& v, uint32_t type) {
     const bool got = (type >= 300 && type <= 313) || (type >= 512 && type <= 573 && !(type >= 523 && type <= 538) && !(type >= 544 && type <= 559));
     if (v.kind != detail::VK_SEC_OFF || !got || v.sym.empty() || v.sym.compare(0, 2, ".L") == 0 || !ctx.file) return nullptr;
     auto it = ctx.file->defs.find(std::string(v.sym));
-    if (it == ctx.file->defs.end()) return nullptr;
-    off = (int64_t)it->second.off;
-    return &off;
+    return it == ctx.file->defs.end() ? nullptr : &it->second.off;
 }
 
 struct Assembler {
@@ -316,7 +313,7 @@ struct Assembler {
     // ---- Places ----
     void reloc(const AsmVal& v, uint32_t type) {
         const uint32_t at = out.pos();
-        if (const int64_t* of = own_entry(ctx, v, type)) out.add_reloc_sym(at, v.sym, type, v.val - *of);
+        if (const uint64_t* of = own_entry(ctx, v, type)) out.add_reloc_sym(at, v.sym, type, v.val - (int64_t)*of);
         else if (v.kind == detail::VK_SEC_OFF) out.add_reloc_sec(at, v.sec_idx, type, v.val);
         else out.add_reloc_sym(at, v.sym, type, v.val);
     }
@@ -1132,10 +1129,10 @@ struct Assembler {
             const uint32_t regs = rm(2) | rn(1) | rd(0), w = 0x0E200000 | ((uint32_t)t.u << 29) | ((uint32_t)t.op << 12) | regs;
             if (scalar(0)) return (t.op == 9 || t.op == 11 || t.op == 13) && !second && same_scalar(1, 2) && sz(0) == sz(1) + 1 && (t.sizes >> sz(1) & 1) ? emit(w | 0x50000000 | (sz(1) << 22)) : false;
             if (o[2].kind != O_REG || !vec(0) || !vec(1) || !vec(2)) return false;
-            const int small = t.form == 2 ? 0 : 2;
-            const uint32_t e = es(small);
+            const int shortest = t.form == 2 ? 0 : 2;
+            const uint32_t e = es(shortest);
             const bool fits = t.form == 0 ? same(1, 2) && es(0) == e + 1 && q(0) : t.form == 1 ? same(0, 1) && es(0) == e + 1 && q(0) : same(1, 2) && es(1) == e + 1 && q(1);
-            return fits && (q(small) != 0) == second && (t.sizes >> e & 1) ? emit(w | q(small) | (e << 22)) : false;
+            return fits && (q(shortest) != 0) == second && (t.sizes >> e & 1) ? emit(w | q(shortest) | (e << 22)) : false;
         }
         return false;
     }
@@ -1188,19 +1185,19 @@ struct Assembler {
             if (s != t.name) continue;
             const bool sc = scalar(0) && scalar(1);
             if (!sc && (!vec(0) || !vec(1))) return false;
-            const int small = t.form == 3 ? 1 : 0;
-            const uint32_t e = sc ? sz(small) : es(small), other = sc ? sz(1 - small) : es(1 - small);
+            const int shortest = t.form == 3 ? 1 : 0;
+            const uint32_t e = sc ? sz(shortest) : es(shortest), other = sc ? sz(1 - shortest) : es(1 - shortest);
             const int64_t bits = 8LL << e;
             int64_t k = 0;
             if (e > 3) return false;
             if (sc && !(t.scalars >> e & 1)) return false;
-            if (t.form == 2 || t.form == 3) { if (other != e + 1 || e > 2 || (!sc && (!q(1 - small) || (q(small) != 0) != second)) || (sc && second)) return false; }
+            if (t.form == 2 || t.form == 3) { if (other != e + 1 || e > 2 || (!sc && (!q(1 - shortest) || (q(shortest) != 0) != second)) || (sc && second)) return false; }
             else if (other != e || second || (!sc && (q(0) != q(1) || (e == 3 && !q(0))))) return false;
             if (t.form == 4 && e == 0) return false;
             const bool left = t.form == 1 || t.form == 3;
             if (!extend && !imm(2, left ? 0 : 1, left ? bits - 1 : bits, k)) return false;
             const uint32_t code = (uint32_t)(left ? bits + k : 2 * bits - k);
-            return emit((sc ? 0x5F000400u : 0x0F000400u | q(small)) | ((uint32_t)t.u << 29) | (code << 16) | ((uint32_t)t.op << 11) | rn(1) | rd(0));
+            return emit((sc ? 0x5F000400u : 0x0F000400u | q(shortest)) | ((uint32_t)t.u << 29) | (code << 16) | ((uint32_t)t.op << 11) | rn(1) | rd(0));
         }
         return false;
     }
