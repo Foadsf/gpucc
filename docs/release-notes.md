@@ -40,6 +40,9 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
   included, with nothing else installed. The program is a static one for x86-64 Linux. Where the system has a C library of its own for
   that, `-mmusl` asks for the one inside.
 * **An OpenMP runtime of its own:** `gpucc -mmusl -fopenmp program.c` needs no `libgomp`, on any system.
+* **Code for 64-bit ARM:** `gpucc --target=aarch64-linux -c program.c` makes object files that link with those of gcc and clang.
+  For C only, without `asm`, and another compiler has to link them.
+* Fixed: with `-funsigned-char`, constants such as `'\377'` and `CHAR_MIN` were those of a signed `char`.
 * Fixed: `__alignof__` of a variable ignored the alignment that it was declared with, and `private`, `firstprivate` and `reduction`
   copies of such a variable were not aligned. `_Alignas(type)` was wrong, and so was `aligned(...)` with local variables in it.
 * **Complex numbers** in C: all operators, `__real__` and `__imag__`, constants such as `2.0i`, `__builtin_complex`, static

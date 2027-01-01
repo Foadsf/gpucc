@@ -224,7 +224,10 @@ struct StrRun {
     __device__ __forceinline__ StrRun(const TokenStreamSoA& ts, uint32_t t_, uint32_t end_) : StrRun(ts.d_kind, ts.d_off, ts.d_len, ts.d_flags, ts.d_src, t_, end_) {}
     __device__ __forceinline__ explicit StrRun(const TokCursor& c) : StrRun(*c.ts, c.pos, c.end) {}
     __device__ __forceinline__ uint32_t unit() const { return text_unit(fl); }
-    __device__ __forceinline__ uint32_t elem_tid() const { return fl & TF_WIDE ? TID_I32 : fl & TF_CHAR32 ? TID_U32 : fl & TF_CHAR16 ? TID_U16 : TID_I8; }
+    __device__ __forceinline__ uint32_t elem_tid(const TuEnv& env) const {
+        if (fl & TF_WIDE) return (env.compile_flags & CF_AARCH64) ? TID_U32 : TID_I32;  // wchar_t
+        return fl & TF_CHAR32 ? TID_U32 : fl & TF_CHAR16 ? TID_U16 : (env.compile_flags & CF_UNSIGNED_CHAR) ? TID_U8 : TID_I8;
+    }
     __device__ __forceinline__ void open() {
         if (t >= end || __ldg(kinds + t) != TK_STR) { r.open(nullptr, 0, 0, 1); return; }
         const uint32_t n = __ldg(lens + t);
@@ -1014,7 +1017,7 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
             StrRun text(tc);
             const uint32_t n = text.skip();
             tc.pos = text.t;
-            res_tid = tu_make_array(env, text.elem_tid(), n + 1u, true);
+            res_tid = tu_make_array(env, text.elem_tid(env), n + 1u, true);
             break;
         }
         break;
@@ -4669,7 +4672,7 @@ __device__ inline uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uin
     put_unit(env.rodata, env.rodata_cap, at, 0, unit);
     cur.pos = text.t;
     out_len = n + 1u;
-    if (out_elem) *out_elem = text.elem_tid();
+    if (out_elem) *out_elem = text.elem_tid(env);
     return off;
 }
 

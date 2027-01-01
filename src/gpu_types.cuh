@@ -321,7 +321,7 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     set(TID_F80,     TY_F80,   0, 16, 16);
     set(TID_VOIDPTR, TY_PTR,   1, 8,  8, TID_VOID);
     set(TID_CHARPTR, TY_PTR,   1, 8,  8, TID_I8);
-    set(TID_VA_LIST, TY_VA_LIST, 0, 24, 8); // SysV __va_list_tag[1] = 24 bytes!
+    set(TID_VA_LIST, TY_VA_LIST, 0, (env.compile_flags & CF_AARCH64) ? 32 : 24, 8); // __va_list_tag[1] of x86-64, struct __va_list of AArch64
     set(TID_I128,    TY_I128,    0, 16, 16);
     set(TID_U128,    TY_U128,    1, 16, 16);
     for (uint32_t part = TID_F32; part <= TID_F80; part++)
@@ -554,6 +554,71 @@ __device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
     // eight bytes of padding, as in struct { _Alignas(16) long x; }, are not passed
     const uint8_t n = (t.size > 8 && cls[1] != SYSV_NO_CLASS) ? 2 : 1;
     return {cls[0], cls[1], n};
+}
+
+// ============================================================
+// AArch64: where an argument or a result goes (AAPCS64)
+// ============================================================
+struct A64Place {
+    enum Kind : uint8_t { NOTHING, INT_REGS, FP_REGS, STACK } kind;
+    uint8_t reg, n;      // the first register, and how many
+    uint8_t part;        // bytes in each register
+    bool    by_address;  // a large object: what is passed is the address of a copy
+    int32_t at;          // place on the stack
+};
+
+// The type of the members if all are floating-point numbers of the same type, 0 if not
+__device__ inline uint32_t a64_same_float(const TuEnv& env, uint32_t tid, uint32_t seen = 0, int depth = 0) {
+    constexpr uint32_t NO = UINT32_MAX;
+    if (depth > 8 || tid >= env.max_types) return NO;
+    const TypeRec& t = env.types[tid];
+    if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
+        for (uint32_t i = 0; i < t.members_count && t.members_start + i < env.max_fields; i++) {
+            seen = a64_same_float(env, env.fields[t.members_start + i].type_id, seen, depth + 1);
+            if (seen == NO) return NO;
+        }
+        return seen;
+    }
+    if (t.kind == TY_ARRAY || ty_is_complex(t)) return a64_same_float(env, t.base, seen, depth + 1);
+    if (t.kind != TY_F32 && t.kind != TY_F64) return NO;
+    return seen == 0 || seen == t.kind ? t.kind : NO;
+}
+
+// `ints` and `floats` are the registers in use, `stack` the bytes on the stack.
+__device__ inline A64Place a64_place(const TuEnv& env, uint32_t tid, int& ints, int& floats, int32_t& stack) {
+    const TypeRec& t = env.types[tid];
+    A64Place p{A64Place::NOTHING, 0, 1, 8, false, 0};
+    uint32_t size = 8, align = 8;
+    bool fp = ty_is_float(t);
+    if (fp) p.part = t.kind == TY_F32 ? 4 : 8;
+    else if (ty_is_agg(t)) {
+        if (t.size == 0) return p;
+        const uint32_t kind = a64_same_float(env, tid), part = kind == TY_F32 ? 4 : 8;
+        if ((kind == TY_F32 || kind == TY_F64) && t.size <= 4 * part) {
+            fp = true;
+            p.part = (uint8_t)part;
+            p.n = (uint8_t)(t.size / part);
+            size = (t.size + 7) & ~7u;
+        } else if (t.size <= 16) {
+            p.n = (uint8_t)((t.size + 7) / 8);
+            size = p.n * 8u;
+            if (t.align >= 16) { align = 16; ints = (ints + 1) & ~1; }
+        } else p.by_address = true;
+    }
+    int& used = fp ? floats : ints;
+    if (used + p.n <= 8) {
+        p.kind = fp ? A64Place::FP_REGS : A64Place::INT_REGS;
+        p.reg = (uint8_t)used;
+        used += p.n;
+    } else {
+        used = 8;  // smaller ones that follow do not fill the gap
+        p.kind = A64Place::STACK;
+        stack = (int32_t)(((uint32_t)stack + align - 1) & ~(align - 1));
+        p.at = stack;
+        p.n = (uint8_t)(size / 8);
+        stack += (int32_t)size;
+    }
+    return p;
 }
 
 // ============================================================

@@ -994,7 +994,7 @@ __global__ void k_lex_classify_tokens(
     const uint32_t* __restrict__ d_len,
     uint64_t* __restrict__ d_val,
     uint16_t* __restrict__ d_flags,
-    uint32_t total_tokens)
+    uint32_t total_tokens, uint8_t rules)
 {
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= total_tokens) return;
@@ -1035,7 +1035,8 @@ __global__ void k_lex_classify_tokens(
     } else {
         uint32_t p = 0;
         uint16_t fl;
-        d_val[tid] = (uint64_t)read_character(s, p, len, fl);
+        d_val[tid] = (uint64_t)read_character(s, p, len, fl, rules);
+        if ((fl & TF_CHAR32) && rules) d_flags[tid] = fl;  // L can have become U
     }
 }
 
@@ -1098,7 +1099,7 @@ inline void lex_release_cache() { g_lex_cache.release_all(); (void)LEX_DEV(relea
 inline void run_gpu_data_parallel_lexer(
     TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
-    double& out_dfa_ms, double& out_tok_ms)
+    double& out_dfa_ms, double& out_tok_ms, uint8_t rules)
 {
     GpuLexCache& L = g_lex_cache;
     L.init_events();
@@ -1177,7 +1178,7 @@ inline void run_gpu_data_parallel_lexer(
                                                     ts.d_kind, ts.d_off, ts.d_len, ts.d_flags);
         if (tr_lex) cudaEventRecord(el_e);
         uint32_t tgrid = (total_tokens + 255) / 256;
-        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens);
+        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens, rules);
     } else if (tr_lex) {
         cudaEventRecord(el_e);
     }

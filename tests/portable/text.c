@@ -34,7 +34,7 @@ static int which(int c) {
     switch (c) { case L'é': return 1; case L'€': return 2; case u'\u20ac' + 1: return 3; case '\377': return 4; }
     return 0;
 }
-#if '\377' < 0 && L'\xe9' == 0xe9 && u'€' == 0x20ac && 'ab' == 24930
+#if ('\377' < 0 || '\377' == 255) && L'\xe9' == 0xe9 && u'€' == 0x20ac && 'ab' == 24930
 static int in_directive = 1;
 #else
 static int in_directive = 0;
@@ -60,13 +60,24 @@ int main(void) {
     W(l, 'l', 'o', 'c', 'a', 'l', 0x20ac); S(l16, 'l', 'o', 0x20ac); W(l32, 'l', 0x1f600); CHECK(cut[0] == 'a' && cut[2] == 'c' && COUNT(l) == 7 && l32[7] == 0);
     W(ls, 's', 't', 'a', 0x20ac); W(lp, 's', 't', 'a', 't'); W((wchar_t[]){L"lit"}, 'l', 'i', 't'); W(__extension__ L"ext", 'e', 'x', 't');
     CHECK(L"xyz"[1] == 'y' && u"x€"[1] == 0x20ac && *L"q" == 'q' && L'é' == 0xe9 && L'\x1234' == 0x1234 && u'€' == 0x20ac && U'😀' == 0x1f600);
-    CHECK(sizeof L'a' == 4 && sizeof u'a' == 2 && sizeof U'a' == 4 && sizeof 'a' == 4 && U'a' - U'b' > 0 && L'a' - L'b' < 0);
+    CHECK(sizeof L'a' == 4 && sizeof u'a' == 2 && sizeof U'a' == 4 && sizeof 'a' == 4 && U'a' - U'b' > 0 && (L'a' - L'b' < 0) == ((wchar_t)-1 < 0));
     CHECK(_Generic(L"a", wchar_t*: 1, const wchar_t*: 2, default: 0) && _Generic(u"a", c16*: 1, const c16*: 2, default: 0) && _Generic(U"a", c32*: 1, const c32*: 2, default: 0));
-    CHECK(_Generic(L'a', int: 1, default: 0) && _Generic(u'a', c16: 1, default: 0) && _Generic(U'a', c32: 1, default: 0));
+    CHECK(_Generic(L'a', wchar_t: 1, default: 0) && _Generic(u'a', c16: 1, default: 0) && _Generic(U'a', c32: 1, default: 0));
     char c = -1;
     static int s = '\377';
-    CHECK('\377' == -1 && '\xff' == c && '\200' < 0 && s == -1 && 'ab' == 24930 && 'é' == 0xc3a9 && in_directive);
-    CHECK(which(0xe9) == 1 && which(0x20ac) == 2 && which(0x20ad) == 3 && which(-1) == 4);
+    static const char high = '\200';
+#if '\377' < 0
+    enum { MINUS = -1 };
+#else
+    enum { MINUS = 255 };
+#endif
+#if L'\0' - 1 < 0
+    CHECK((wchar_t)-1 < 0 && L'\xffffffff' < 0);
+#else
+    CHECK((wchar_t)-1 > 0 && L'\xffffffff' > 0);
+#endif
+    CHECK('\377' == MINUS && '\xff' == c && ('\200' < 0) == (c < 0) && (high < 0) == (c < 0) && s == c && c == MINUS && 'ab' == 24930 && 'é' == 0xc3a9 && in_directive);
+    CHECK(which(0xe9) == 1 && which(0x20ac) == 2 && which(0x20ad) == 3 && which('\377') == 4);
     int u = 5, U = 6, L = 7, u8 = 8;
     CHECK(u + U + L + u8 == 26);
     if (failures) { printf("%d failures\n", failures); return 1; }

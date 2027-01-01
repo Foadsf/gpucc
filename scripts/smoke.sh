@@ -22,14 +22,16 @@ for n in openmp openmp_runtime; do
   GPURT_WORKERS=1 "$bin" -fopenmp -mmusl tests/$n.c -o "$out/$n.run" || failed "tests/$n.c as a program" $?
 done
 rm -f "$out/parallel.tmp"
+# Code for AArch64. These files need no C library.
+for n in arith types; do GPURT_WORKERS=1 "$bin" --target=aarch64-linux -c include/support/$n.c -o "$out/$n.arm.obj" || failed "include/support/$n.c for ARM" $?; done
 # Files in assembly language, by gpucc's own assembler, and an archive
 for f in sections instructions names; do GPUCC_AS=none "$bin" -c tests/asm/$f.s -o "$out/$f.obj" || failed tests/asm/$f.s $?; done
 GPURT_WORKERS=1 "$bin" -c -mmusl --emit-archive "$out/archive.obj" tests/portable/text.c tests/asm/sections.s tests/portable/static_address.c || failed "an archive" $?
 
 # Wrong programs are refused, with the place, and leave no object file.
 n=0
-for f in tests/errors/*.c tests/errors/openmp/*.c tests/errors/cxx/*.cpp; do
-  case $f in */openmp/*) flag=-fopenmp ;; *) flag= ;; esac
+for f in tests/errors/*.c tests/errors/openmp/*.c tests/errors/aarch64/*.c tests/errors/cxx/*.cpp; do
+  case $f in */openmp/*) flag=-fopenmp ;; */aarch64/*) flag=--target=aarch64-linux ;; *) flag= ;; esac
   want=$(sed -n 's,^// ERROR: ,,p' "$f" | tr -d '\r')
   rm -f "$out/bad.tmp"
   if "$bin" $flag -c "$f" -o "$out/bad.tmp" 2> "$out/bad.log"; then echo "$f: accepted"; exit 1; fi

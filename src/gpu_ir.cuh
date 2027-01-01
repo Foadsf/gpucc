@@ -1,6 +1,7 @@
 #pragma once
 #include "common.cuh"
 #include "gpu_x86_enc.cuh"
+#include "gpu_a64_enc.cuh"
 
 // ============================================================
 // Architecture D: Compact Typed Micro-Op IR (16 bytes/op)
@@ -99,6 +100,7 @@ struct X64IrRec {
     uint32_t num_relocs; // unused in IR stage (relocs emitted in Kernel D3!)
     bool     overflow;
     uint8_t  next_seg;   // 0=none, 1=%gs:, 2=%fs: (applied to next emitted IrOp!)
+    uint8_t  cc_float;   // CC_FLOAT if the last comparison was one of floating-point numbers
 
     __device__ __forceinline__ void set_next_seg(uint8_t seg) { next_seg = seg == AS_ATOMIC ? 0 : seg; }
 
@@ -201,29 +203,29 @@ struct X64IrRec {
     __device__ __forceinline__ void and_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_AND_RR64, d, s); }
     __device__ __forceinline__ void or_rr64(uint8_t d, uint8_t s)   { emit_ir(IR_OR_RR64, d, s); }
     __device__ __forceinline__ void xor_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_XOR_RR64, d, s); }
-    __device__ __forceinline__ void cmp_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_CMP_RR64, d, s); }
-    __device__ __forceinline__ void test_rr64(uint8_t d, uint8_t s) { emit_ir(IR_TEST_RR64, d, s); }
+    __device__ __forceinline__ void cmp_rr64(uint8_t d, uint8_t s) { cc_float = 0; emit_ir(IR_CMP_RR64, d, s); }
+    __device__ __forceinline__ void test_rr64(uint8_t d, uint8_t s) { cc_float = 0; emit_ir(IR_TEST_RR64, d, s); }
 
     __device__ __forceinline__ void add_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_ADD_RR32, d, s); }
     __device__ __forceinline__ void sub_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_SUB_RR32, d, s); }
     __device__ __forceinline__ void and_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_AND_RR32, d, s); }
     __device__ __forceinline__ void or_rr32(uint8_t d, uint8_t s)   { emit_ir(IR_OR_RR32, d, s); }
     __device__ __forceinline__ void xor_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_XOR_RR32, d, s); }
-    __device__ __forceinline__ void cmp_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_CMP_RR32, d, s); }
-    __device__ __forceinline__ void test_rr32(uint8_t d, uint8_t s) { emit_ir(IR_TEST_RR32, d, s); }
+    __device__ __forceinline__ void cmp_rr32(uint8_t d, uint8_t s) { cc_float = 0; emit_ir(IR_CMP_RR32, d, s); }
+    __device__ __forceinline__ void test_rr32(uint8_t d, uint8_t s) { cc_float = 0; emit_ir(IR_TEST_RR32, d, s); }
 
     __device__ __forceinline__ void add_ri64(uint8_t d, int32_t imm) { emit_ir(IR_ADD_RI64, d, 0, (uint64_t)(int64_t)imm); }
     __device__ __forceinline__ void or_ri64(uint8_t d, int32_t imm)  { emit_ir(IR_OR_RI64,  d, 0, (uint64_t)(int64_t)imm); }
     __device__ __forceinline__ void and_ri64(uint8_t d, int32_t imm) { emit_ir(IR_AND_RI64, d, 0, (uint64_t)(int64_t)imm); }
     __device__ __forceinline__ void sub_ri64(uint8_t d, int32_t imm) { emit_ir(IR_SUB_RI64, d, 0, (uint64_t)(int64_t)imm); }
     __device__ __forceinline__ void xor_ri64(uint8_t d, int32_t imm) { emit_ir(IR_XOR_RI64, d, 0, (uint64_t)(int64_t)imm); }
-    __device__ __forceinline__ void cmp_ri64(uint8_t d, int32_t imm) { emit_ir(IR_CMP_RI64, d, 0, (uint64_t)(int64_t)imm); }
+    __device__ __forceinline__ void cmp_ri64(uint8_t d, int32_t imm) { cc_float = 0; emit_ir(IR_CMP_RI64, d, 0, (uint64_t)(int64_t)imm); }
     __device__ __forceinline__ void add_ri32(uint8_t d, int32_t imm) { emit_ir(IR_ADD_RI32, d, 0, (uint64_t)(int64_t)imm); }
     __device__ __forceinline__ void or_ri32(uint8_t d, int32_t imm)  { emit_ir(IR_OR_RI32,  d, 0, (uint64_t)(int64_t)imm); }
     __device__ __forceinline__ void and_ri32(uint8_t d, int32_t imm) { emit_ir(IR_AND_RI32, d, 0, (uint64_t)(int64_t)imm); }
     __device__ __forceinline__ void sub_ri32(uint8_t d, int32_t imm) { emit_ir(IR_SUB_RI32, d, 0, (uint64_t)(int64_t)imm); }
     __device__ __forceinline__ void xor_ri32(uint8_t d, int32_t imm) { emit_ir(IR_XOR_RI32, d, 0, (uint64_t)(int64_t)imm); }
-    __device__ __forceinline__ void cmp_ri32(uint8_t d, int32_t imm) { emit_ir(IR_CMP_RI32, d, 0, (uint64_t)(int64_t)imm); }
+    __device__ __forceinline__ void cmp_ri32(uint8_t d, int32_t imm) { cc_float = 0; emit_ir(IR_CMP_RI32, d, 0, (uint64_t)(int64_t)imm); }
 
     __device__ __forceinline__ void imul_rr64(uint8_t d, uint8_t s) { emit_ir(IR_IMUL_RR64, d, s); }
     __device__ __forceinline__ void imul_rr32(uint8_t d, uint8_t s) { emit_ir(IR_IMUL_RR32, d, s); }
@@ -251,10 +253,10 @@ struct X64IrRec {
     __device__ __forceinline__ void shr_i64(uint8_t d, uint8_t i) { emit_ir(IR_SHR_I64, d, i); }
     __device__ __forceinline__ void sar_i64(uint8_t d, uint8_t i) { emit_ir(IR_SAR_I64, d, i); }
 
-    __device__ __forceinline__ void setcc(uint8_t cc, uint8_t d) { emit_ir(IR_SETCC, cc, d); }
+    __device__ __forceinline__ void setcc(uint8_t cc, uint8_t d) { emit_ir(IR_SETCC, cc | cc_float, d); }
     __device__ __forceinline__ uint32_t jmp_rel32(int32_t = 0) { return emit_ir(IR_JMP, 0, 0, UINT32_MAX); }
-    __device__ __forceinline__ uint32_t jcc_rel32(uint8_t cc, int32_t = 0) { return emit_ir(IR_JCC, cc, 0, UINT32_MAX); }
-    __device__ __forceinline__ void locked(uint8_t kind, uint8_t size) { emit_ir(IR_LOCKED, kind, size); }
+    __device__ __forceinline__ uint32_t jcc_rel32(uint8_t cc, int32_t = 0) { return emit_ir(IR_JCC, cc | cc_float, 0, UINT32_MAX); }
+    __device__ __forceinline__ void locked(uint8_t kind, uint8_t size) { cc_float = 0; emit_ir(IR_LOCKED, kind, size); }
     __device__ __forceinline__ uint32_t lea_label(uint8_t reg) { return emit_ir(IR_LEA_LABEL, reg, 0, UINT32_MAX); }
     __device__ __forceinline__ void patch_branch(uint32_t br_idx, uint32_t target_ir_idx) {
         if (br_idx < cap) ops[br_idx].imm = target_ir_idx;
@@ -293,8 +295,8 @@ struct X64IrRec {
     __device__ __forceinline__ void subss(uint8_t d, uint8_t s) { emit_ir(IR_SUBSS, d, s); }
     __device__ __forceinline__ void mulss(uint8_t d, uint8_t s) { emit_ir(IR_MULSS, d, s); }
     __device__ __forceinline__ void divss(uint8_t d, uint8_t s) { emit_ir(IR_DIVSS, d, s); }
-    __device__ __forceinline__ void ucomisd(uint8_t d, uint8_t s) { emit_ir(IR_UCOMISD, d, s); }
-    __device__ __forceinline__ void ucomiss(uint8_t d, uint8_t s) { emit_ir(IR_UCOMISS, d, s); }
+    __device__ __forceinline__ void ucomisd(uint8_t d, uint8_t s) { cc_float = CC_FLOAT; emit_ir(IR_UCOMISD, d, s); }
+    __device__ __forceinline__ void ucomiss(uint8_t d, uint8_t s) { cc_float = CC_FLOAT; emit_ir(IR_UCOMISS, d, s); }
     __device__ __forceinline__ void pxor_xx(uint8_t d, uint8_t s) { emit_ir(IR_PXOR_XX, d, s); }
     __device__ __forceinline__ void cvtss2sd(uint8_t d, uint8_t s) { emit_ir(IR_CVTSS2SD, d, s); }
     __device__ __forceinline__ void cvtsd2ss(uint8_t d, uint8_t s) { emit_ir(IR_CVTSD2SS, d, s); }
@@ -1021,9 +1023,10 @@ __global__ void k_arch_d_opt_regalloc(
 }
 
 // ============================================================
-// Kernel D3: 32-Lane Warp-Cooperative x86-64 Machine Code Lowering!
+// Kernel D3: 32-Lane Warp-Cooperative Machine Code Lowering, for x86-64 (X64Asm) or AArch64 (A64Asm)
 // ============================================================
-__device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& fm, X64Asm& a) {
+template <typename Asm>
+__device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& fm, Asm& a) {
     static const uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
     switch (o.op) {
             case IR_NOP:
@@ -1049,9 +1052,7 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
                 a.leave();
                 break;
             case IR_PROLOGUE_SUB_RSP:
-                if (o.imm != 0) {
-                    a.rex(true, 0, 0, RSP); a.emit8(0x81); a.modrm(3, 5, RSP); a.emit32((uint32_t)o.imm);
-                }
+                a.frame((uint32_t)o.imm);
                 // Save callee-saved registers right after allocating stack frame!
                 if (fm.used_callee_mask) {
                     int slot = 0;
@@ -1138,14 +1139,14 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_SHL_I64:  a.shl_i64(o.r1, o.r2); break;
             case IR_SHR_I64:  a.shr_i64(o.r1, o.r2); break;
             case IR_SAR_I64:  a.sar_i64(o.r1, o.r2); break;
-            case IR_SETCC:    a.setcc(o.r1, o.r2); break;
+            case IR_SETCC:    a.setcc(o.r1 & Asm::CC_MASK, o.r2); break;
             case IR_JMP:      a.jmp_rel32(0); break;
-            case IR_JCC:      a.jcc_rel32(o.r1, 0); break;
+            case IR_JCC:      a.jcc_rel32(o.r1 & Asm::CC_MASK, 0); break;
             case IR_LEA_LABEL: a.lea_label(o.r1); break;
             case IR_LOCKED:   a.locked(o.r1, o.r2); break;
             case IR_CALL_SYM: a.call_sym((uint32_t)o.imm); break;
             case IR_EH_MARK: a.eh_mark((uint32_t)o.imm); break;
-            case IR_EH_LAND: { const uint32_t at = a.eh_land(); a.patch32(at, (uint32_t)o.imm); break; }
+            case IR_EH_LAND: a.land((uint32_t)o.imm); break;
             case IR_CALL_R64: a.call_r64(o.r1); break;
             case IR_REP_MOVSB: a.rep_movsb(); break;
             case IR_REP_STOSB: a.rep_stosb(); break;
@@ -1187,7 +1188,8 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
     }
 }
 
-__device__ inline void lower_x86_warp(
+template <typename Asm>
+__device__ inline void lower_warp(
     uint32_t jid,
     uint32_t lane,
     FuncJob* __restrict__ d_jobs,
@@ -1223,7 +1225,7 @@ __device__ inline void lower_x86_warp(
     }
 
     // Pass 1A: Zero-write exact sizing per chunk
-    X64Asm sizer{nullptr, 0, 0, nullptr, 0, 0, false};
+    Asm sizer = Asm::at(nullptr, 0, 0, nullptr, 0, 0, n);
     for (uint32_t i = c_s; i < c_e; i++) emit_one_ir_op(ops[i], fm, sizer);
     uint32_t my_cb = sizer.pos;
     uint32_t my_rc = sizer.num_relocs;
@@ -1253,7 +1255,7 @@ __device__ inline void lower_x86_warp(
     }
 
     // Pass 1B: Parallel emit into exact disjoint slices!
-    X64Asm a{d_code_arena + code_off, my_code_off, tot_code, d_reloc_arena + rel_off, my_rel_off, tot_rel, false};
+    Asm a = Asm::at(d_code_arena + code_off, my_code_off, tot_code, d_reloc_arena + rel_off, my_rel_off, tot_rel, n);
     for (uint32_t i = c_s; i < c_e; i++) {
         ir_pos[i] = a.pos;
         emit_one_ir_op(ops[i], fm, a);
@@ -1261,16 +1263,17 @@ __device__ inline void lower_x86_warp(
     __syncwarp();
 
     // Pass 2: Parallel JMP / JCC patching!
-    X64Asm pa{d_code_arena + code_off, tot_code, tot_code, nullptr, 0, 0, false};
+    Asm pa = Asm::at(d_code_arena + code_off, tot_code, tot_code, nullptr, 0, 0, n);
+    uint32_t bad = a.overflow ? 1u : 0u;
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
         if (op == IR_JMP || op == IR_JCC || op == IR_LEA_LABEL) {
             uint32_t tgt_ir = (uint32_t)ops[i].imm;
             uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
-            uint32_t disp_at = ir_pos[i] + ((op == IR_JMP) ? 1u : (op == IR_JCC) ? 2u : 3u);
-            pa.patch_branch(disp_at, tgt_byte);
+            if (!pa.link(op == IR_JMP ? JUMP_ALWAYS : op == IR_JCC ? JUMP_IF : JUMP_LABEL, ir_pos[i], tgt_byte)) bad = 1u;
         }
     }
+    const bool any_bad = __any_sync(0xFFFFFFFFu, bad) != 0;
     __syncwarp();
 
     if (lane == 0u) {
@@ -1278,7 +1281,7 @@ __device__ inline void lower_x86_warp(
         fj.code_len    = tot_code;
         fj.reloc_off   = rel_off;
         fj.reloc_count = tot_rel;
-        fj.error_code  = 0;
+        fj.error_code  = any_bad ? -99 : 0;
     }
 }
 
@@ -1304,7 +1307,35 @@ __global__ void k_arch_d_lower_x86(
         slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
         if (slot >= num_jobs) break;
         uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
-        lower_x86_warp(jid, lane, d_jobs, d_ir_arena, d_meta, d_ir_to_byte,
+        lower_warp<X64Asm>(jid, lane, d_jobs, d_ir_arena, d_meta, d_ir_to_byte,
+                       d_code_arena, d_code_bump, code_arena_cap,
+                       d_reloc_arena, d_reloc_bump, reloc_arena_cap);
+    }
+}
+
+__global__ void k_arch_d_lower_a64(
+    FuncJob* __restrict__ d_jobs,
+    const uint32_t* __restrict__ d_sorted_job_idx,
+    uint32_t num_jobs,
+    uint32_t* __restrict__ d_next_job,
+    const IrOp* __restrict__ d_ir_arena,
+    const IrFuncMeta* __restrict__ d_meta,
+    uint32_t* __restrict__ d_ir_to_byte,
+    uint8_t* __restrict__ d_code_arena,
+    uint32_t* __restrict__ d_code_bump,
+    uint32_t code_arena_cap,
+    RelocRec* __restrict__ d_reloc_arena,
+    uint32_t* __restrict__ d_reloc_bump,
+    uint32_t reloc_arena_cap)
+{
+    uint32_t lane = threadIdx.x & 31u;
+    while (true) {
+        uint32_t slot = 0u;
+        if (lane == 0u) slot = atomicAdd(d_next_job, 1u);
+        slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
+        if (slot >= num_jobs) break;
+        uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
+        lower_warp<A64Asm>(jid, lane, d_jobs, d_ir_arena, d_meta, d_ir_to_byte,
                        d_code_arena, d_code_bump, code_arena_cap,
                        d_reloc_arena, d_reloc_bump, reloc_arena_cap);
     }

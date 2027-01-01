@@ -141,6 +141,7 @@ static void print_usage(FILE* fp) {
         "  -c                     Compile to .o object file(s) without linking\n"
         "  --outdir <dir>         Write compiled .o files into <dir>\n"
         "  --target=<target>      Compile OpenCL C kernels to SPIR-V (.spv): spirv for OpenCL, spirv-vulkan, spirv-opengl\n"
+        "  --target=aarch64-linux Compile C to object files for 64-bit ARM (with -c)\n"
         "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
         "  -I<dir>, -isystem <d>  Add header search path\n"
         "  -D<name[=val]>         Define preprocessor macro\n"
@@ -238,6 +239,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "--target=spirv" || a == "--target=spirv-opencl") { opt.spirv = 0; }
         else if (a == "--target=spirv-vulkan") { opt.spirv = 1; }
         else if (a == "--target=spirv-opengl") { opt.spirv = 2; }
+        else if (a == "--target=aarch64-linux" || a == "--target=aarch64-linux-gnu" || a == "--target=aarch64-linux-musl") { opt.compile_flags |= CF_AARCH64 | CF_UNSIGNED_CHAR; }
+        else if (a == "--target=x86_64-linux" || a == "--target=x86_64-linux-gnu" || a == "--target=x86_64-linux-musl") { opt.compile_flags &= ~(CF_AARCH64 | CF_UNSIGNED_CHAR); }
         else if (a == "-nostdinc") { opt.nostdinc = true; }
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
         else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
@@ -323,6 +326,16 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             return false;
         }
     }
+    if (opt.compile_flags & CF_AARCH64) {
+        const char* wrong = opt.spirv >= 0 ? "choose one --target"
+                          : !opt.compile_only ? "--target=aarch64-linux makes object files only so far; use -c"
+                          : cxx || in_asm || !opt.link_inputs.empty() ? "--target=aarch64-linux works for C only so far"
+                          : opt.musl ? "the C library inside gpucc is for x86-64; use --sysroot for that of AArch64"
+                          : opt.arch != ARCH_D_IR_PIPELINE ? "--target=aarch64-linux needs --arch=D"
+                          : opt.unwind > 0 ? "no tables for exceptions and unwinding for AArch64 yet: leave out -fexceptions and -funwind-tables"
+                          : opt.compile_flags & (CF_KERNEL_MODEL | CF_NO_SSE) ? "-mcmodel=kernel, -fno-pie and -mno-sse are for x86-64" : nullptr;
+        if (wrong) { fprintf(stderr, "gpucc: %s\n", wrong); opt.bad_option = true; return false; }
+    }
     if (cxx) {
         opt.mixed = cxx + in_asm != opt.inputs.size();
         if (!opt.mixed) opt.compile_flags |= CF_CXX;
@@ -332,7 +345,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                           : opt.mixed && !links(opt) ? "compile C and C++ files in runs of their own" : nullptr;
         if (wrong) { fprintf(stderr, "gpucc: %s\n", wrong); opt.bad_option = true; return false; }
     }
-    if (const char* wrong = opt.spirv < 0 ? choose_libc(opt) : nullptr) { fprintf(stderr, "gpucc: %s\n", wrong); opt.bad_option = true; return false; }
+    if (const char* wrong = opt.spirv < 0 && !(opt.compile_flags & CF_AARCH64) ? choose_libc(opt) : nullptr) { fprintf(stderr, "gpucc: %s\n", wrong); opt.bad_option = true; return false; }
     if (!opt.inputs.empty() || opt.link_inputs.empty()) return !opt.inputs.empty();
     return true; // only object files: link them
 }

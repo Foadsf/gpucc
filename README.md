@@ -48,15 +48,15 @@ This fork makes it independent of the vendor and extends it for high-performance
 | **SYCL** | first stage: buffers, USM, `nd_range`, on OpenCL devices or the CPU |
 | **CUDA build** | all tests pass on a GeForce GT 735M (Kepler, 2 GB) |
 | **Self-hosting** | gpucc compiles, assembles and links itself, and the result does it again with the same bytes. [A C library that it makes too](portable/README.md#a-c-library-by-gpucc) (musl) and its own C++ and OpenMP runtimes are inside: **one file makes C, C++ and OpenMP programs on a system that has nothing else**, and has no code of another compiler in it, on x86-64 Linux. Next: [other systems and processors](docs/self-hosting.md) |
-| **Generated code** | x86-64 Linux only; about as fast as `gcc -O0` |
+| **Generated code** | for x86-64 Linux; C also as [object files for 64-bit ARM](portable/README.md#64-bit-arm); about as fast as `gcc -O0` |
 
 [portable/README.md](portable/README.md) has the details, what is tested where, and everything that is missing.
 
 ## Download
 
 The [releases](https://github.com/Foadsf/gpucc/releases) have one self-contained executable per system: Linux (x86-64,
-AArch64, RISC-V, POWER), Windows, macOS and FreeBSD. Outside of x86-64 Linux gpucc is a cross-compiler: it always writes
-x86-64 Linux code. C++, SYCL and what is listed under "New since 0.2.0" in the
+AArch64, RISC-V, POWER), Windows, macOS and FreeBSD. Outside of x86-64 Linux gpucc is a cross-compiler: it writes
+x86-64 Linux code unless `--target` says otherwise. C++, SYCL and what is listed under "New since 0.2.0" in the
 [release notes](docs/release-notes.md) came after the last release, so they need a build from source for now.
 
 ## Build
@@ -117,7 +117,7 @@ flowchart LR
     PP --> LEX["9-State DFA<br/>Monoid Lexer"]
     LEX --> IDX["Radix-Sort<br/>Brace Indexer"]
     IDX --> DECL["GPU Decl Pass<br/>+ Dead-Code BFS"]
-    DECL --> CG["GPU Parse → IR<br/>→ RegAlloc → x86-64"]
+    DECL --> CG["GPU Parse → IR<br/>→ RegAlloc → x86-64, AArch64"]
     CG --> ELF["Parallel GPU<br/>ELF64 Emitter"]
 ```
 
@@ -153,7 +153,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 ## Limitations
 
 - **Little optimization.** gpucc compiles fast, but the programs run about as fast as with `gcc -O0`, 2 to 7 times slower than with `gcc -O2`.
-- **Only x86-64 Linux code**, on every system it runs on.
+- **Complete programs only for x86-64 Linux**, on every system it runs on. For 64-bit ARM it makes object files from C, without `asm`.
 - **C++ is a subset**, with a small library of its own. There is no `<iostream>`.
 - `long double` is calculated as `double`, so `printf("%Lf")` of glibc does not work with it. Complex numbers are for C only.
 - **Few checks of types.** Wrong syntax, undeclared names and full tables give a message with the line, but use another compiler to check a program.

@@ -99,6 +99,7 @@ enum CompileFlags : uint32_t {
     CF_CXX           = 1u << 4, // C++, translated to C before the lexer
     CF_NO_EXCEPTIONS = 1u << 5, // -fno-exceptions
     CF_SYCL          = 1u << 6, // the C text of a SYCL kernel, whose pointers do not say their address space
+    CF_AARCH64       = 1u << 7, // --target=aarch64-linux: code and calling convention of 64-bit ARM, see gpu_a64_enc.cuh
 };
 
 // ============================================================
@@ -258,9 +259,15 @@ struct TextReader {
     }
 };
 
+// What the processor or -funsigned-char says about types
+enum CharRules : uint8_t { CHAR_UNSIGNED = 1, WCHAR_UNSIGNED = 2 };
+__host__ __device__ __forceinline__ uint8_t char_rules(uint32_t compile_flags) {
+    return (uint8_t)((compile_flags & CF_UNSIGNED_CHAR ? CHAR_UNSIGNED : 0) | (compile_flags & CF_AARCH64 ? WCHAR_UNSIGNED : 0));
+}
+
 // Value of the character constant at s[p], prefix and quotes included; p goes behind it. C computes with it as an int, or
-// as an unsigned int after U.
-__host__ __device__ __noinline__ inline int64_t read_character(const char* s, uint32_t& p, uint32_t end, uint16_t& fl) {
+// as an unsigned int after U, and after L if that is what wchar_t is: then `fl` says TF_CHAR32.
+__host__ __device__ __noinline__ inline int64_t read_character(const char* s, uint32_t& p, uint32_t end, uint16_t& fl, uint8_t rules = 0) {
     p += text_prefix(s, p, end, fl) + 1u;
     uint32_t close = p;
     while (close < end && s[close] != '\'' && s[close] != '\n') close += s[close] == '\\' && close + 1 < end ? 2u : 1u;
@@ -270,7 +277,8 @@ __host__ __device__ __noinline__ inline int64_t read_character(const char* s, ui
     p = close < end && s[close] == '\'' ? close + 1u : close;
     uint32_t v = 0, u = 0, n = 0;
     while (r.next(u)) { v = r.unit == 1u ? v << 8 | u : n ? v : u; n++; }
-    if (r.unit == 1u && n == 1u) return (int64_t)(int8_t)v;  // `char` has a sign
+    if (r.unit == 1u && n == 1u) return rules & CHAR_UNSIGNED ? (int64_t)v : (int64_t)(int8_t)v;
+    if ((fl & TF_WIDE) && (rules & WCHAR_UNSIGNED)) fl = TF_CHAR32;
     return fl & TF_CHAR32 ? (int64_t)v : (int64_t)(int32_t)v;
 }
 
@@ -515,6 +523,7 @@ struct GpuVfs {
     uint32_t       num_force_inc;
 
     WantedIncludes* d_wanted = nullptr;
+    uint8_t        rules = 0;       // CharRules
 };
 
 // ============================================================
@@ -577,7 +586,7 @@ enum FuncError : uint8_t {
     FE_NONE = 0,
     FE_UNDECLARED, FE_NO_MEMBER, FE_SEMI, FE_SYNTAX, FE_NO_LABEL, FE_STRAY_JUMP,
     FE_MANY_LOCALS, FE_MANY_JUMPS, FE_MANY_LABELS, FE_MANY_CASES, FE_MANY_ARGS, FE_DEEP, FE_ASM, FE_MANY_FIELDS, FE_ASSIGN,
-    FE_PARALLEL, FE_ATOMIC, FE_TASK_VLA, FE_ARRAY_INIT, FE_ASM_TEXT, FE_ASM_REG, FE_VLA, FE_VLA_JUMP, FE_INIT_TYPE, FE_OPERANDS, FE_COMPLEX_PARTS, FE_INCOMPLETE, FE_ALIGN,
+    FE_PARALLEL, FE_ATOMIC, FE_TASK_VLA, FE_ARRAY_INIT, FE_ASM_TEXT, FE_ASM_ARM, FE_ASM_REG, FE_VLA, FE_VLA_JUMP, FE_INIT_TYPE, FE_OPERANDS, FE_COMPLEX_PARTS, FE_INCOMPLETE, FE_ALIGN,
     // SPIR-V
     FE_SPV_LARGE, FE_SPV_TYPE, FE_SPV_VECTOR, FE_SPV_POINTER, FE_SPV_SPACE, FE_SPV_OPERANDS, FE_SPV_ARGS, FE_SPV_BODY, FE_SPV_BUILTIN,
     FE_SPV_CONSTANT, FE_SPV_CASE, FE_SPV_GOTO, FE_SPV_GROUP, FE_SPV_RECURSION, FE_SPV_KERNEL, FE_SPV_LOCAL_INIT, FE_SPV_VARIABLE, FE_SPV_MEMORIES,

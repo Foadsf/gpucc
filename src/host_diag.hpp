@@ -69,6 +69,7 @@ inline size_t find_line(const std::string& file, std::string_view line, size_t f
 inline const char* text(uint32_t code) {
     switch (code) {
         case FE_ASM_TEXT:    return "this code generator cannot compile this asm statement; use --arch=D";
+        case FE_ASM_ARM:     return "asm statements with instructions are not supported for AArch64 yet";
         case FE_ASM_REG:     return "an asm operand in an x87, MMX or mask register, or a long double in memory: gpucc has no such values";
         case FE_OPERANDS:   return "this operator does not take operands of these types";
         case FE_COMPLEX_PARTS: return "__builtin_complex takes two floating-point numbers of the same type";

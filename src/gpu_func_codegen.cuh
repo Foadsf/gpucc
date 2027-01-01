@@ -1,6 +1,7 @@
 #pragma once
 #include "common.cuh"
 #include "gpu_x86_enc.cuh"
+#include "gpu_a64_enc.cuh"
 #include "gpu_types.cuh"
 #include "gpu_decl_pass.cuh"
 
@@ -303,6 +304,8 @@ struct FuncCompilerT {
     uint32_t     va_gp_start;
     uint32_t     va_fp_start;
     int32_t      va_overflow_off;
+    int32_t      a64_copy_at[FC_MAX_CALL_ARGS];
+    uint32_t     a64_copy_size[FC_MAX_CALL_ARGS];
 
     int32_t      frame_used;     // positive bytes allocated below rbp
     int32_t      max_frame_used; // peak frame_used across scope/call slot reuse
@@ -547,6 +550,31 @@ struct FuncCompilerT {
         }
     }
 
+    // ---- AArch64: the code is the same, except for what its calling convention says. See gpu_a64_enc.cuh for the registers.
+    __device__ __forceinline__ bool arm() const { return (env->compile_flags & CF_AARCH64) != 0; }
+    __device__ __forceinline__ int32_t push_size() const { return arm() ? 16 : 8; }
+    __device__ static __forceinline__ uint8_t a64_arg(int i) {
+        static const uint8_t REGS[8] = {RDI, RSI, RDX, RCX, R8, R9, A64_ARG6, A64_ARG7};
+        return REGS[i];
+    }
+    // A function has left its result where the first two arguments go.
+    __device__ __forceinline__ void after_call() { if (arm()) { a.mov_rr64(RAX, RDI); a.mov_rr64(RDX, RSI); } }
+    __device__ inline A64Place a64_result(uint32_t tid) const {
+        int ints = 0, floats = 0;
+        int32_t stack = 0;
+        return a64_place(*env, tid, ints, floats, stack);
+    }
+    // Results in registers: an object at [base + at], from or to rax, rdx or xmm0 ... xmm3
+    __device__ __noinline__ void a64_move_result(uint32_t tid, uint8_t base, int32_t at, bool store) {
+        const A64Place p = a64_result(tid);
+        for (int i = 0; i < p.n; i++) {
+            const int32_t o = at + i * p.part;
+            if (p.kind != A64Place::FP_REGS) { const uint8_t r = i == 0 ? RAX : RDX; if (store) a.mov_mr64(base, o, r); else a.mov_rm64(r, base, o); }
+            else if (p.part == 4) { if (store) a.movss_mx(base, o, (uint8_t)i); else a.movss_xm((uint8_t)i, base, o); }
+            else if (store) a.movsd_mx(base, o, (uint8_t)i); else a.movsd_xm((uint8_t)i, base, o);
+        }
+    }
+
     __device__ inline int32_t alloc_stack(uint32_t size, uint32_t align) {
         if (align < 8) align = 8;
         if (size == 0) size = 8;
@@ -735,7 +763,7 @@ struct FuncCompilerT {
         a.and_ri64(RSP, -16);
         a.mov_mr64(RSP, 0, R11);
         a.mov_rm64(RDI, RBP, tmp);
-        a.call_sym((uint32_t)lv.known_sym_id);
+        a.call_sym((uint32_t)lv.known_sym_id);  // its result is not used
         a.mov_rm64(RSP, RSP, 0);
     }
     __device__ __noinline__ void emit_cleanups_down_to(uint32_t target) {
@@ -2558,7 +2586,8 @@ struct FuncCompilerT {
         bool is_var = (ft.kind == TY_FUNC && ft.is_variadic != 0);
         uint32_t nparams = (ft.kind == TY_FUNC) ? ft.members_count : 0;
 
-        bool ret_mem = (ty_is_agg(env->types[rtid]) && classify_sysv_agg(*env, rtid).n_eightbytes == 0 && env->types[rtid].size > 0);
+        bool ret_mem = (ty_is_agg(env->types[rtid]) && env->types[rtid].size > 0 &&
+                        (arm() ? a64_result(rtid).by_address : classify_sysv_agg(*env, rtid).n_eightbytes == 0));
         int32_t ret_slot = 0;
         if (ty_is_agg(env->types[rtid]) && env->types[rtid].size > 0) {
             ret_slot = alloc_stack(env->types[rtid].size, env->types[rtid].align);
@@ -2649,7 +2678,7 @@ struct FuncCompilerT {
                 as.is_agg_mem = false;
                 if (ty_is_agg(env->types[atid])) {
                     uint32_t sz = env->types[atid].size;
-                    as.rbp_off = alloc_stack(sz ? sz : 8, 8);
+                    as.rbp_off = alloc_stack(sz ? sz : 8, arm() && env->types[atid].align >= 16 ? 16 : 8);
                     emit_store(atid, RBP, as.rbp_off);
                     SysvClass sc_cls = classify_sysv_agg(*env, atid);
                     as.cls_lo = sc_cls.lo; as.cls_hi = sc_cls.hi; as.n_eb = sc_cls.n_eightbytes;
@@ -2683,8 +2712,16 @@ struct FuncCompilerT {
         int fp_idx = 0;
         int stack_qwords = 0;
         bool on_stack[FC_MAX_CALL_ARGS];
+        const bool is_arm = arm();
+        A64Place place[FC_MAX_CALL_ARGS];
+        if (is_arm) {
+            int ints = 0, floats = 0;
+            int32_t bytes = 0;
+            for (int i = 0; i < nargs; i++) place[i] = a64_place(*env, args[i].tid, ints, floats, bytes);
+            stack_qwords = (bytes + 7) / 8;
+        }
 
-        for (int i = 0; i < nargs; i++) {
+        for (int i = 0; i < nargs && !is_arm; i++) {
             on_stack[i] = false;
             const TypeRec& at = env->types[args[i].tid];
             if (ty_is_agg(at)) {
@@ -2723,7 +2760,15 @@ struct FuncCompilerT {
 
         // Populate stack arguments at [rsp + off]
         int32_t stk_off = 0;
-        for (int i = 0; i < nargs; i++) {
+        for (int i = 0; i < nargs && is_arm; i++) {
+            if (place[i].kind != A64Place::STACK) continue;
+            for (int q = 0; q < place[i].n; q++) {
+                if (place[i].by_address) a.lea(RAX, RBP, args[i].rbp_off, env->types[args[i].tid].size);
+                else a.mov_rm64(RAX, RBP, args[i].rbp_off + q * 8);
+                a.mov_mr64(RSP, place[i].at + q * 8, RAX);
+            }
+        }
+        for (int i = 0; i < nargs && !is_arm; i++) {
             if (!on_stack[i]) continue;
             const TypeRec& at = env->types[args[i].tid];
             if (ty_is_agg(at)) {
@@ -2745,9 +2790,22 @@ struct FuncCompilerT {
         gp_idx = 0;
         fp_idx = 0;
         if (ret_mem) {
-            a.lea(GP_REGS[gp_idx++], RBP, ret_slot, env->types[rtid].size ? env->types[rtid].size : 8);
+            a.lea(is_arm ? (uint8_t)A64_RESULT : GP_REGS[gp_idx++], RBP, ret_slot, env->types[rtid].size ? env->types[rtid].size : 8);
         }
-        for (int i = 0; i < nargs; i++) {
+        for (int i = 0; i < nargs && is_arm; i++) {
+            const A64Place& p = place[i];
+            for (int q = 0; q < p.n; q++) {
+                const int32_t from = args[i].rbp_off + q * p.part;
+                if (p.kind == A64Place::INT_REGS) {
+                    if (p.by_address) a.lea(a64_arg(p.reg), RBP, from, env->types[args[i].tid].size);
+                    else a.mov_rm64(a64_arg(p.reg + q), RBP, from);
+                } else if (p.kind == A64Place::FP_REGS) {
+                    if (p.part == 4) a.movss_xm((uint8_t)(p.reg + q), RBP, from);
+                    else a.movsd_xm((uint8_t)(p.reg + q), RBP, from);
+                }
+            }
+        }
+        for (int i = 0; i < nargs && !is_arm; i++) {
             if (on_stack[i]) continue;
             const TypeRec& at = env->types[args[i].tid];
             if (ty_is_agg(at)) {
@@ -2766,7 +2824,7 @@ struct FuncCompilerT {
         }
 
         // SysV AMD64 variadic rule: AL = number of XMM registers passed (0..8)
-        if (is_var || nparams == 0) {
+        if (!is_arm && (is_var || nparams == 0)) {
             a.mov_ri32(RAX, (uint32_t)fp_idx);
         }
 
@@ -2776,6 +2834,7 @@ struct FuncCompilerT {
             a.mov_rm64(R10, RBP, fn_ptr_slot);
             a.call_r64(R10);
         }
+        after_call();
 
         // Restore original RSP!
         if (stack_bytes > 0) a.add_ri64(RSP, stack_bytes);
@@ -2785,7 +2844,8 @@ struct FuncCompilerT {
 
         // Handle struct return values (copy from rax:rdx / xmm0:xmm1 into ret_slot and return addr in RAX!)
         if (ty_is_agg(env->types[rtid]) && env->types[rtid].size > 0) {
-            if (!ret_mem) {
+            if (!ret_mem && is_arm) a64_move_result(rtid, RBP, ret_slot, true);
+            else if (!ret_mem) {
                 SysvClass rc = classify_sysv_agg(*env, rtid);
                 int gp_r = 0, fp_r = 0;
                 if (rc.lo == SYSV_INT) { a.mov_mr64(RBP, ret_slot, gp_r == 0 ? RAX : RDX); gp_r++; }
@@ -3330,6 +3390,20 @@ struct FuncCompilerT {
                 cur.pos++;
             }
             cur.match(TK_RPAREN);
+            if (arm()) {  // { void* stack; void* gr_top; void* vr_top; int gr_offs; int vr_offs; }
+                a.lea(RCX, RBP, va_overflow_off);
+                a.mov_mr64(RAX, 0, RCX);
+                a.lea(RCX, RBP, rsa_rbp_off, 192u);  // all of it, so that no part of it is kept in a register
+                a.add_ri64(RCX, 64);
+                a.mov_mr64(RAX, 8, RCX);
+                a.add_ri64(RCX, 128);
+                a.mov_mr64(RAX, 16, RCX);
+                a.mov_ri32(RCX, va_gp_start);
+                a.mov_mr32(RAX, 24, RCX);
+                a.mov_ri32(RCX, va_fp_start);
+                a.mov_mr32(RAX, 28, RCX);
+                return {TID_VOID, false, 0, 0};
+            }
             // SysV va_list layout: { uint32 gp_offset; uint32 fp_offset; void* overflow_arg_area; void* reg_save_area; }
             a.mov_ri32(RCX, va_gp_start);
             a.mov_mr32(RAX, 0, RCX);
@@ -3352,7 +3426,7 @@ struct FuncCompilerT {
             cur.match(TK_COMMA);
             gen_assign(depth + 1); // src ptr in RAX
             a.pop(RCX);            // dst in RCX
-            for (int off = 0; off < 24; off += 8) {
+            for (int off = 0; off < (arm() ? 32 : 24); off += 8) {
                 a.mov_rm64(RDX, RAX, off);
                 a.mov_mr64(RCX, off, RDX);
             }
@@ -3369,6 +3443,7 @@ struct FuncCompilerT {
             a.pop(R10); // ap pointer in R10
 
             const TypeRec& vt = env->types[vtid];
+            if (arm()) { gen_a64_va_arg(vtid); return {vtid, false, 0, 0}; }
             if (ty_is_float(vt)) {
                 // Check fp_offset ([R10+4]) <= 160
                 a.mov_rm32(RCX, R10, 4);
@@ -4384,6 +4459,7 @@ struct FuncCompilerT {
         a.and_ri64(RSP, -16);
         a.mov_mr64(RSP, 0, R11);
         a.call_sym((uint32_t)sid);
+        after_call();
         a.mov_rm64(RSP, RSP, 0);
     }
 
@@ -4656,8 +4732,8 @@ struct FuncCompilerT {
         load(XMM2, r);
         load(3, r + 8);
         call_support(op == TK_STAR ? (f32 ? "__mulsc3" : "__muldc3") : f32 ? "__divsc3" : "__divdc3", ctid);
-        if (f32) a.movsd_mx(RBP, re, XMM0);  // both of them
-        else { a.movsd_mx(RBP, re, XMM0); a.movsd_mx(RBP, im, XMM1); }
+        if (f32 && !arm()) a.movsd_mx(RBP, re, XMM0);  // both of them
+        else { store(re, XMM0); store(im, XMM1); }
         if (op == TK_STAR) a.patch_branch(j_done, a.pos);
         a.lea(RAX, RBP, re, size);
         return ctid;
@@ -5881,7 +5957,7 @@ struct FuncCompilerT {
                         }
                         a.pos = save_p;
                     }
-                    if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, 8); }
+                    if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, push_size()); }
                     else a.pop(RCX);
                 }
                 uint32_t res_tid = emit_binary_op_fast_ni(f.op, f.u0, rtid);
@@ -6125,7 +6201,7 @@ struct FuncCompilerT {
                 } else {
                     uint32_t push_ir = a.pos;
                     uint32_t push_rel = a.num_relocs;
-                    if (lfloat) { a.sub_ri64(RSP, 8); a.movsd_mx(RSP, 0, XMM0); }
+                    if (lfloat) { a.sub_ri64(RSP, push_size()); a.movsd_mx(RSP, 0, XMM0); }
                     else a.push(RAX);
                     uint32_t after_push = a.pos;
                     stk[sp++] = {0, op, (uint8_t)prec, lfloat ? (uint8_t)1u : (uint8_t)0u, ltid, push_ir, after_push, push_rel, 0};
@@ -6133,11 +6209,11 @@ struct FuncCompilerT {
                 }
                 goto fetch_operand;
             }
-            if (lfloat) { a.sub_ri64(RSP, 8); a.movsd_mx(RSP, 0, XMM0); }
+            if (lfloat) { a.sub_ri64(RSP, push_size()); a.movsd_mx(RSP, 0, XMM0); }
             else a.push(RAX);
             ExprVal rhs = gen_binop(prec + 1, depth + 1);
             uint32_t rtid = ty_decay(*env, rhs.type_id);
-            if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, 8); }
+            if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, push_size()); }
             else a.pop(RCX);
             lhs = {emit_binary_op_fast_ni(op, ltid, rtid), false, 0, 0};
             cur_is_imm = false;
@@ -6386,7 +6462,7 @@ struct FuncCompilerT {
                                 }
                             }
                         }
-                        if (lfloat) { a.sub_ri64(RSP, 8); a.movsd_mx(RSP, 0, XMM0); }
+                        if (lfloat) { a.sub_ri64(RSP, push_size()); a.movsd_mx(RSP, 0, XMM0); }
                         else a.push(RAX);
 
                         uint32_t rs = cur.pos;
@@ -6400,7 +6476,7 @@ struct FuncCompilerT {
                         }
                         uint32_t rtid = ty_decay(*env, rhs.type_id);
 
-                        if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, 8); }
+                        if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, push_size()); }
                         else a.pop(RCX);
 
                         uint32_t res_tid = emit_binary_op_fast_ni(binop, ltid, rtid);
@@ -6470,13 +6546,13 @@ struct FuncCompilerT {
         if (lv.bit_width > 0) emit_bitfield_extract(lv.type_id, lv.bit_off, lv.bit_width);
 
         bool lfloat = ty_is_float(env->types[lv.type_id]);
-        if (lfloat) { a.sub_ri64(RSP, 8); a.movsd_mx(RSP, 0, XMM0); }
+        if (lfloat) { a.sub_ri64(RSP, push_size()); a.movsd_mx(RSP, 0, XMM0); }
         else a.push(RAX);
 
         ExprVal rhs = gen_assign(depth + 1);
         uint32_t rtid = ty_decay(*env, rhs.type_id);
 
-        if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, 8); }
+        if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, push_size()); }
         else a.pop(RCX);
 
         const uint8_t binop = assign_binop(op);
@@ -7240,6 +7316,7 @@ struct FuncCompilerT {
         char* tpl = sc->asm_tpl;
         uint32_t tpl_tok_s = cur.pos;
         uint32_t tpl_len = decode_strs(tpl, 4095);
+        if (arm() && tpl_len > 0) fail(FE_ASM_ARM);
         uint32_t tpl_tok_e = cur.pos;
 
         // Fast path: empty barrier `asm volatile("" ::: "memory")` or `OPTIMIZER_HIDE_VAR`
@@ -8753,14 +8830,15 @@ struct FuncCompilerT {
         a.and_ri64(RSP, -16);
         a.mov_mr64(RSP, task ? 32 : 0, R11);
         if (task) {
-            a.mov_rm64(RAX, RBP, args[1]);
-            a.mov_mr64(RSP, 0, RAX);                    // flags
-            a.mov_rm64(RAX, RBP, args[2]);
-            a.mov_mr64(RSP, 8, RAX);                    // depend
+            const int32_t rest = arm() ? 0 : 16;        // AArch64 has registers for the first two of these
+            if (rest == 0) a.mov_rm64(A64_ARG6, RBP, args[1]);
+            else { a.mov_rm64(RAX, RBP, args[1]); a.mov_mr64(RSP, 0, RAX); }   // flags
+            if (rest == 0) a.mov_rm64(A64_ARG7, RBP, args[2]);
+            else { a.mov_rm64(RAX, RBP, args[2]); a.mov_mr64(RSP, 8, RAX); }   // depend
             a.mov_rm64(RAX, RBP, args[3]);
-            a.mov_mr64(RSP, 16, RAX);                   // priority
+            a.mov_mr64(RSP, rest, RAX);                 // priority
             a.xor_rr32(RAX, RAX);
-            a.mov_mr64(RSP, 24, RAX);                   // detach
+            a.mov_mr64(RSP, rest + 8, RAX);             // detach
             a.mov_rm64(R9, RBP, args[0]);
             a.test_rr32(R9, R9);
             a.setcc(CC_NE, RAX);
@@ -9344,6 +9422,9 @@ struct FuncCompilerT {
                             a.mov_ri64(RCX, env->types[ret_tid].size);
                             a.rep_movsb();
                             a.mov_rm64(RAX, RBP, sret_rbp_off);
+                        } else if (arm() && cur_inline_id == 0) {
+                            a.mov_rr64(R10, RAX);
+                            a64_move_result(ret_tid, R10, 0, false);
                         } else {
                             SysvClass rc = classify_sysv_agg(*env, ret_tid);
                             a.mov_rr64(R10, RAX);
@@ -9367,10 +9448,14 @@ struct FuncCompilerT {
                     int32_t s1 = alloc_stack(8, 8);
                     int32_t s2 = alloc_stack(8, 8);
                     const int32_t s3 = agg ? alloc_stack(8, 8) : s1, s4 = agg ? alloc_stack(8, 8) : s2;
+                    const bool four = agg && arm();
+                    const int32_t s5 = four ? alloc_stack(16, 8) : 0;
+                    if (four) { a.movsd_mx(RBP, s5, XMM2); a.movsd_mx(RBP, s5 + 8, XMM3); }
                     if (rf) { a.movsd_mx(RBP, s1, XMM0); a.movsd_mx(RBP, s2, XMM1); }
                     if (agg || !rf) { a.mov_mr64(RBP, s3, RAX); a.mov_mr64(RBP, s4, RDX); }
                     emit_cleanups_down_to(fn_local_base);
                     if (rf) { a.movsd_xm(XMM0, RBP, s1); a.movsd_xm(XMM1, RBP, s2); }
+                    if (four) { a.movsd_xm(XMM2, RBP, s5); a.movsd_xm(XMM3, RBP, s5 + 8); }
                     if (agg || !rf) { a.mov_rm64(RAX, RBP, s3); a.mov_rm64(RDX, RBP, s4); }
                 } else {
                     emit_cleanups_down_to(fn_local_base);
@@ -9437,6 +9522,93 @@ struct FuncCompilerT {
     }
 
     // ---- Top-Level Function Compilation Entry ----
+    // AArch64: va_arg from the list at [r10]. The value goes to rax or xmm0, or the address of an object to rax.
+    __device__ __noinline__ void gen_a64_va_arg(uint32_t vtid) {
+        const TypeRec& vt = env->types[vtid];
+        const A64Place p = a64_result(vtid);
+        if (p.kind == A64Place::NOTHING) { a.lea(RAX, RBP, alloc_stack(8, 8), 8); return; }
+        const bool fp = p.kind == A64Place::FP_REGS, agg = ty_is_agg(vt), wide = agg && !fp && !p.by_address && vt.align >= 16;
+        const int32_t step = p.n * (fp ? 16 : 8), offs = fp ? 28 : 24;
+        const int32_t copy = agg && !p.by_address ? alloc_stack(32, 16) : 0;
+        a.movsxd_rm(RDX, R10, offs);          // below zero while there are registers left
+        a.cmp_ri64(RDX, 0);
+        const uint32_t j_stack = a.jcc_rel32(CC_GE);
+        if (wide) { a.add_ri64(RDX, 15); a.and_ri64(RDX, -16); }
+        a.lea(RCX, RDX, step);
+        a.mov_mr32(R10, offs, RCX);
+        a.cmp_ri64(RCX, 0);
+        const uint32_t j_stack_too = a.jcc_rel32(CC_G);
+        a.mov_rm64(RCX, R10, fp ? 16 : 8);
+        a.add_rr64(RDX, RCX);
+        if (copy != 0) {                      // the parts are not next to each other, if they are in registers for numbers
+            for (int i = 0; i < p.n; i++) {
+                a.mov_rm64(RAX, RDX, i * (fp ? 16 : 8));
+                if (p.part == 4) a.mov_mr32(RBP, copy + i * 4, RAX); else a.mov_mr64(RBP, copy + i * 8, RAX);
+            }
+            a.lea(RDX, RBP, copy, 32);
+        }
+        const uint32_t j_have = a.jmp_rel32();
+        a.patch_branch(j_stack, a.pos);
+        a.patch_branch(j_stack_too, a.pos);
+        a.mov_rm64(RDX, R10, 0);
+        if (wide) { a.add_ri64(RDX, 15); a.and_ri64(RDX, -16); }
+        a.lea(RCX, RDX, copy != 0 ? (int32_t)((vt.size + 7) & ~7u) : 8);
+        a.mov_mr64(R10, 0, RCX);
+        a.patch_branch(j_have, a.pos);
+        if (p.by_address) a.mov_rm64(RAX, RDX, 0);
+        else if (agg) a.mov_rr64(RAX, RDX);
+        else emit_load(vtid, RDX, 0);
+    }
+
+    // AArch64: the registers of a variadic function into the frame, and the parameters into variables
+    __device__ __noinline__ void bind_a64_params(const TypeRec& ft) {
+        if (ft.is_variadic) {
+            rsa_rbp_off = alloc_stack(192, 16);
+            for (int i = 0; i < 8; i++) a.mov_mr64(RBP, rsa_rbp_off + i * 8, a64_arg(i));
+            for (int i = 0; i < 8; i++) a.movsd_mx(RBP, rsa_rbp_off + 64 + i * 16, (uint8_t)i);
+        }
+        if (ty_is_agg(env->types[ret_tid]) && env->types[ret_tid].size > 0 && a64_result(ret_tid).by_address) {
+            sret_rbp_off = alloc_stack(8, 8);
+            a.mov_mr64(RBP, sret_rbp_off, A64_RESULT);
+        }
+        int ints = 0, floats = 0;
+        int32_t stack = 0;
+        uint32_t copies = 0;
+        for (uint32_t i = 0; i < ft.members_count; i++) {
+            const FuncParamRec& pr = env->params[ft.members_start + i];
+            const TypeRec& pt = env->types[pr.type_id];
+            const int32_t slot = alloc_stack(pt.size ? pt.size : 8, pt.align ? pt.align : 8);
+            const A64Place p = a64_place(*env, pr.type_id, ints, floats, stack);
+            const bool is32 = pt.kind == TY_I32 || pt.kind == TY_U32 || pt.kind == TY_ENUM;
+            for (int q = 0; q < p.n && p.kind != A64Place::NOTHING; q++) {
+                const int32_t to = slot + q * p.part;
+                if (p.kind == A64Place::FP_REGS) {
+                    if (p.part == 4) a.movss_mx(RBP, to, (uint8_t)(p.reg + q)); else a.movsd_mx(RBP, to, (uint8_t)(p.reg + q));
+                    continue;
+                }
+                uint8_t from = a64_arg(p.reg + q);
+                if (p.kind == A64Place::STACK) { from = R10; a.mov_rm64(R10, RBP, 16 + p.at + q * 8); }
+                if (is32) a.mov_mr32(RBP, slot, from); else a.mov_mr64(RBP, p.kind == A64Place::STACK ? slot + q * 8 : to, from);
+            }
+            if (p.by_address) {
+                if (copies == FC_MAX_CALL_ARGS) { fail(FE_MANY_ARGS); return; }
+                a64_copy_at[copies] = slot;
+                a64_copy_size[copies++] = pt.size;
+            }
+            if (pr.name_len > 0) add_local(pr.name_hash, pr.name_off, pr.name_len, pr.type_id, slot, 0);
+        }
+        // All registers are free now. The addresses of large objects are in the first bytes of where the objects go.
+        for (uint32_t i = 0; i < copies; i++) {
+            a.mov_rm64(RSI, RBP, a64_copy_at[i]);
+            a.lea(RDI, RBP, a64_copy_at[i], a64_copy_size[i]);
+            a.mov_ri64(RCX, a64_copy_size[i]);
+            a.rep_movsb();
+        }
+        va_gp_start = (uint32_t)((ints - 8) * 8);
+        va_fp_start = (uint32_t)((floats - 8) * 16);
+        va_overflow_off = 16 + stack;
+    }
+
     __device__ __noinline__ void compile_function() {
         const TypeRec& ft = env->types[func_type_id];
         ret_tid = ft.base;
@@ -9503,6 +9675,8 @@ struct FuncCompilerT {
         uint32_t frame_imm_at = a.pos;
         a.emit32(0);
 
+        if (arm()) bind_a64_params(ft);
+        else {
         // Save Register Save Area (176 bytes) for variadic functions
         if (ft.is_variadic) {
             rsa_rbp_off = alloc_stack(176, 16);
@@ -9584,6 +9758,7 @@ struct FuncCompilerT {
         va_gp_start = (uint32_t)(gp_idx * 8);
         va_fp_start = (uint32_t)(48 + fp_idx * 16);
         va_overflow_off = caller_stk_off;
+        }
 
         for (uint32_t i = 0; i < num_locals; i++) {
             if (!tu_has_unsized(*env, sc->locals[i].type_id)) continue;
@@ -9625,6 +9800,7 @@ struct FuncCompilerT {
         // Epilogue (all return statements jump here!)
         uint32_t epi_pos = a.pos;
         for (uint32_t r = 0; r < num_rets; r++) a.patch_branch(sc->ret_patches[r], epi_pos);
+        if (arm()) { a.mov_rr64(RDI, RAX); a.mov_rr64(RSI, RDX); }  // where the caller looks for them
         a.leave();
         a.ret();
         // Jumps out of blocks with variable-length arrays go through here, to give the memory back.
