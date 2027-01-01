@@ -13,6 +13,8 @@ linker or C library, on any system. It also **fixes wrong code that 0.2.0 genera
 * **C++:** the part of C++17 that gpucc's own source uses, with templates, lambdas, virtual functions, `dynamic_cast`,
   exceptions, threads and containers. Objects link with those of g++ and clang++, and exceptions can cross them in both
   directions. There is no `<iostream>` yet.
+* **Kernels in OpenCL C become SPIR-V** for OpenCL, Vulkan and OpenGL: `gpucc kernel.cl -o kernel.spv`, with
+  `--target=spirv-vulkan` or `--target=spirv-opengl` for the other two. No other tool is needed.
 * **SYCL, first stage:** a C++ file with `<sycl/sycl.hpp>` becomes one program with its kernels as SPIR-V inside. It uses
   the OpenCL of the computer, or runs the kernels on the processor. No SYCL library is needed.
 * **Runtimes of its own** for C++ and OpenMP: `gpucc -mmusl -fopenmp program.c` needs no `libgomp`, and C++ programs need no
@@ -41,6 +43,14 @@ Numbers and constants:
 * Static initial values: `c ? a : b` with addresses or strings became a null pointer, `&((struct s *)&x)->y` a wrong address, and
   `&a[3] - a` a wrong number. `int a = b;` outside functions, with a variable `b`, was accepted.
 
+* `sizeof a[0]` outside functions was the size of `a`.
+
+Arrays and initial values:
+
+* Arrays of variable length: programs with `int m[n][n];` or such parameters crashed, and an array declared in a loop took new
+  memory in every pass until the stack was full.
+* Without the inner braces, as in `int m[2][2] = {1, 2, 3, 4};`, initial values outside functions were zero.
+
 Statements:
 
 * A `switch` on a constant lost what follows a case that ends with `if (x) break;`. `case -1` in a `switch` on an `unsigned`
@@ -65,15 +75,10 @@ Inline assembly:
 * Unknown names of registers, and operands of more than 8 bytes in a general register, were accepted without a message. They are
   errors now.
 
-Kernels in OpenCL C:
-
-* `if (p)` and `p == 0` were wrong for the first variable in private or local memory, on drivers whose null pointer there is
-  not 0 (Intel's).
-* For Vulkan and OpenGL, `%` with negative numbers, and functions that get two pointers to the same array, such as
-  `swap(t, t + 1)`, depended on the driver and were wrong on NVIDIA's.
-
 The compiler itself:
 
+* Syntax errors are reported everywhere. `int x = 1 2;` was accepted, and so was most other nonsense outside functions.
+* `__extension__ n++;` declared a new variable `n`.
 * With many files at once that share headers, registers of variables (`register long r asm("r10")`), section names and aliases
   could be those of other text, and the compiler could crash.
 * A chain of 32 or more `static inline` functions that call each other stopped it forever, deeply nested parentheses took
