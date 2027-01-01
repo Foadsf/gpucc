@@ -56,6 +56,37 @@ enum RelocTargetKind : uint8_t {
 
 enum JumpKind : uint8_t { JUMP_ALWAYS, JUMP_IF, JUMP_LABEL };
 
+// The register that a name in an asm statement means: 0 to 15 for rax to r15 and their parts, 64 + n for xmm<n>, ymm<n> and zmm<n>,
+// -2 for what gpucc never keeps anything in, also "cc" and "memory", -1 if it is none.
+__device__ inline int x86_register_name(const char* s, uint32_t n) {
+    auto is = [&](const char* w) { uint32_t i = 0; while (i < n && w[i] && w[i] == s[i]) i++; return i == n && !w[i]; };
+    auto number = [&](uint32_t from, uint32_t to) {   // in s[from..to), or -1
+        if (from >= to || to - from > 2 || (to - from == 2 && s[from] == '0')) return -1;
+        int v = 0;
+        for (uint32_t i = from; i < to; i++) { if (s[i] < '0' || s[i] > '9') return -1; v = v * 10 + (s[i] - '0'); }
+        return v;
+    };
+    if (n >= 2 && n <= 4 && s[0] == 'r' && s[1] >= '0' && s[1] <= '9') {
+        const char last = s[n - 1];
+        const int v = number(1, last == 'd' || last == 'w' || last == 'b' ? n - 1 : n);
+        return v >= 8 && v <= 15 ? v : -1;
+    }
+    if (n >= 4 && (s[0] == 'x' || s[0] == 'y' || s[0] == 'z') && s[1] == 'm' && s[2] == 'm') { const int v = number(3, n); return v >= 0 && v <= 31 ? 64 + v : -1; }
+    if (n == 3 && s[0] == 'm' && s[1] == 'm') return s[2] >= '0' && s[2] <= '7' ? -2 : -1;
+    if (n == 2 && s[0] == 'k') return s[1] >= '0' && s[1] <= '7' ? -2 : -1;
+    if (n == 5 && s[0] == 's' && s[1] == 't' && s[2] == '(' && s[4] == ')') return s[3] >= '0' && s[3] <= '7' ? -2 : -1;
+    if (is("cc") || is("memory") || is("st") || is("flags") || is("eflags") || is("rflags") || is("fpsr") || is("fpcr") || is("dirflag") || is("mxcsr") || is("redzone")) return -2;
+    // rax eax ax al ah, and rsi esi si sil
+    if (n == 3 && (s[0] == 'r' || s[0] == 'e')) { s++; n--; }
+    else if (n == 3 && s[2] == 'l' && (s[1] == 'i' || s[1] == 'p')) n--;
+    if (n != 2) return -1;
+    const char a = s[0], b = s[1];
+    if (b == 'x' || b == 'l' || b == 'h') return a == 'a' ? RAX : a == 'b' ? RBX : a == 'c' ? RCX : a == 'd' ? RDX : -1;
+    if (b == 'i') return a == 's' ? RSI : a == 'd' ? RDI : -1;
+    if (b == 'p') return a == 's' ? RSP : a == 'b' ? RBP : -1;
+    return -1;
+}
+
 struct RelocRec {
     uint32_t offset;      // byte offset within function code (or .data / custom section)
     uint32_t target_id;   // sym_id or section offset

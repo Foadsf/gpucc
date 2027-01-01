@@ -69,6 +69,8 @@ public:
     constexpr string_view substr(size_t at = 0, size_t k = npos) const { if (at > n) at = n; return string_view(p + at, k < n - at ? k : n - at); }
     void swap(string_view& o) noexcept { string_view t = *this; *this = o; o = t; }
     int compare(string_view o) const { return __text::compare(p, n, o.p, o.n); }
+    int compare(size_t at, size_t k, string_view o) const { return substr(at, k).compare(o); }
+    int compare(size_t at, size_t k, const char* o, size_t m) const { return compare(at, k, string_view(o, m)); }
     size_t find(string_view s, size_t from = 0) const { return __text::find(p, n, s.p, s.n, from); }
     size_t find(char c, size_t from = 0) const { return __text::find(p, n, c, from); }
     size_t rfind(string_view s, size_t from = npos) const { return __text::rfind(p, n, s.p, s.n, from); }

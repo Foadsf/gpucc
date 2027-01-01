@@ -296,8 +296,9 @@ ABI, AAPCS64, so they link with objects of gcc and clang. As on every ARM Linux,
 The headers come from `--sysroot=DIR`, else on ARM from the system, and on other computers from a cross compiler in
 `/usr/aarch64-linux-gnu`.
 
-Not there yet, and refused with a message: linking, C++, `-fexceptions` and unwind tables, `asm` with instructions in it, `.s` files,
-and the C library inside gpucc.
+`asm` statements, `asm("...")` outside functions and `.s` files work too, see [below](#assembly-language).
+
+Not there yet, and refused with a message: linking, C++, `-fexceptions` and unwind tables, and the C library inside gpucc.
 `long double` is calculated as `double`, as everywhere in gpucc, and must not go to functions by another compiler.
 
 `scripts/arm.sh` tests it, on an ARM computer or with QEMU: the C test suites, programs of which gpucc compiles one half and another
@@ -313,6 +314,13 @@ forbids it), else there is a message with the line. Not there yet: `.macro`, `.r
 preprocessor (`.S`).
 
 `tests/asm` tests it against GNU `as`.
+
+For [64-bit ARM](#64-bit-arm) the assembler knows all general, floating-point and vector instructions of ARMv8.0, those of later versions up to
+8.5 that compilers and libraries use (atomic, cryptographic, half-precision, dot product, pointer authentication), the system
+registers (`s3_0_c1_c2_3` for those without a name here), literal pools (`ldr x0, =name`), `.req`, and all relocations for static and dynamic linking. There is no other assembler
+behind it: what it does not know is an error. `asm` operands can have the constraints `r w x m Q Ump i n s S g I J K L M N Z Y`, flags
+(`=@cceq`) and registers by name; values of more than 8 bytes (`__int128`, `long double`, vectors) cannot be operands.
+`tests/aarch64` has one instruction of each of 4000 forms, with the words that LLVM makes of them.
 
 ## A C library by gpucc
 

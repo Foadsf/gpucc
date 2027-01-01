@@ -41,7 +41,9 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
   that, `-mmusl` asks for the one inside.
 * **An OpenMP runtime of its own:** `gpucc -mmusl -fopenmp program.c` needs no `libgomp`, on any system.
 * **Code for 64-bit ARM:** `gpucc --target=aarch64-linux -c program.c` makes object files that link with those of gcc and clang.
-  For C only, without `asm`, and another compiler has to link them.
+  For C only, and another compiler has to link them.
+* **An assembler for 64-bit ARM:** `asm` statements, `asm("...")` outside functions, and `.s` files. The result for 4000 forms of instructions
+  is that of LLVM.
 * Fixed: with `-funsigned-char`, constants such as `'\377'` and `CHAR_MIN` were those of a signed `char`.
 * Fixed: `__alignof__` of a variable ignored the alignment that it was declared with, and `private`, `firstprivate` and `reduction`
   copies of such a variable were not aligned. `_Alignas(type)` was wrong, and so was `aligned(...)` with local variables in it.
@@ -51,6 +53,11 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 * **All of `__int128`:** arithmetic, comparisons, conversions, constants, `switch`, and `__builtin_add_overflow` and the like.
   Before, only the low 64 bits counted in most operators, and `-x` or `~x` crashed.
 * **An assembler for files:** gpucc takes `.s` files, and assembles `asm("...")` outside functions itself. `asm` operands can be in SSE registers.
+* Fixed: for x86-64, gpucc made wrong code without a message if an `asm` operand in a register had more than 8 bytes, or if a register variable
+  had an unknown name, or a global one a register that gpucc uses itself. These are errors now.
+* Fixed: after a jump out of `asm goto`, its outputs were lost, and registers that the function has to keep for its caller were not restored.
+* Fixed: clobbered registers such as `sil` and `dil` were ignored. All names of registers are known now, and others are refused. Register
+  variables can be in vector registers.
 * `--emit-archive` writes archives that `ar` and all linkers can read. Before, GNU `ar` called some of them malformed.
 * `L"..."`, `u"..."`, `U"..."`, `u8"..."` and the characters of these kinds, with `\u` and `\U`, also in C++ and `#if`. Before,
   many of them were wrong.

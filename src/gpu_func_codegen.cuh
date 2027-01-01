@@ -3195,9 +3195,11 @@ struct FuncCompilerT {
                         const char* rn = tu_str_ptr(*env, cur.src, sr.asm_name_off);
                         uint32_t rl = sr.asm_name_len;
                         if (rl > 0 && rn[0] == '%') { rn++; rl--; }
-                        if (dev_streq_cstr(rn, rl, "rsp") || dev_streq_cstr(rn, rl, "esp")) rr = RSP;
-                        else if (dev_streq_cstr(rn, rl, "rbp") || dev_streq_cstr(rn, rl, "ebp")) rr = RBP;
-                        else if (dev_streq_cstr(rn, rl, "rbx") || dev_streq_cstr(rn, rl, "ebx")) rr = RBX;
+                        const int n = arm() ? a64_register_name(rn, rl) : x86_register_name(rn, rl);
+                        if (n == (arm() ? 31 : RSP)) rr = RSP;
+                        else if (n == (arm() ? 29 : RBP)) rr = RBP;
+                        else if (n == RBX && !arm()) rr = RBX;
+                        else fail(FE_ASM_NAME);
                     }
                     a.mov_rr64(RAX, rr);
                     return {sr.type_id, false, 0, 0};
@@ -7166,24 +7168,10 @@ struct FuncCompilerT {
                         const char* rn = tu_str_ptr(*env, cur.src, dattr.asm_off);
                         uint32_t rl = dattr.asm_len;
                         if (rl > 0 && rn[0] == '%') { rn++; rl--; }
-                        int8_t rr = -1;
-                        if (dev_streq_cstr(rn, rl, "rax") || dev_streq_cstr(rn, rl, "eax") || dev_streq_cstr(rn, rl, "ax") || dev_streq_cstr(rn, rl, "al")) rr = RAX;
-                        else if (dev_streq_cstr(rn, rl, "rcx") || dev_streq_cstr(rn, rl, "ecx") || dev_streq_cstr(rn, rl, "cx") || dev_streq_cstr(rn, rl, "cl")) rr = RCX;
-                        else if (dev_streq_cstr(rn, rl, "rdx") || dev_streq_cstr(rn, rl, "edx") || dev_streq_cstr(rn, rl, "dx") || dev_streq_cstr(rn, rl, "dl")) rr = RDX;
-                        else if (dev_streq_cstr(rn, rl, "rbx") || dev_streq_cstr(rn, rl, "ebx") || dev_streq_cstr(rn, rl, "bx") || dev_streq_cstr(rn, rl, "bl")) rr = RBX;
-                        else if (dev_streq_cstr(rn, rl, "rsi") || dev_streq_cstr(rn, rl, "esi") || dev_streq_cstr(rn, rl, "si")) rr = RSI;
-                        else if (dev_streq_cstr(rn, rl, "rdi") || dev_streq_cstr(rn, rl, "edi") || dev_streq_cstr(rn, rl, "di")) rr = RDI;
-                        else if (dev_streq_cstr(rn, rl, "rsp") || dev_streq_cstr(rn, rl, "esp")) rr = RSP;
-                        else if (dev_streq_cstr(rn, rl, "rbp") || dev_streq_cstr(rn, rl, "ebp")) rr = RBP;
-                        else if (dev_streq_cstr(rn, rl, "r8")  || dev_streq_cstr(rn, rl, "r8d"))  rr = R8;
-                        else if (dev_streq_cstr(rn, rl, "r9")  || dev_streq_cstr(rn, rl, "r9d"))  rr = R9;
-                        else if (dev_streq_cstr(rn, rl, "r10") || dev_streq_cstr(rn, rl, "r10d")) rr = R10;
-                        else if (dev_streq_cstr(rn, rl, "r11") || dev_streq_cstr(rn, rl, "r11d")) rr = R11;
-                        else if (dev_streq_cstr(rn, rl, "r12") || dev_streq_cstr(rn, rl, "r12d")) rr = R12;
-                        else if (dev_streq_cstr(rn, rl, "r13") || dev_streq_cstr(rn, rl, "r13d")) rr = R13;
-                        else if (dev_streq_cstr(rn, rl, "r14") || dev_streq_cstr(rn, rl, "r14d")) rr = R14;
-                        else if (dev_streq_cstr(rn, rl, "r15") || dev_streq_cstr(rn, rl, "r15d")) rr = R15;
+                        int rr = arm() ? a64_register_name(rn, rl) : x86_register_name(rn, rl);
+                        if (arm() ? rr == 31 || rr == 29 : rr >= 64 + 16) rr = -1;
                         if (rr >= 0) { l_kk = 3; l_ksym = (int32_t)rr; }
+                        else fail(FE_ASM_NAME);
                     }
                     // GNU `__attribute__((cleanup(fn)))` (Linux 6.12 `guard()` / `scoped_guard()` / `CLASS()`!)
                     if (l_kk == 0 && dattr.cleanup_len > 0) {
@@ -7325,7 +7313,8 @@ struct FuncCompilerT {
         char* tpl = sc->asm_tpl;
         uint32_t tpl_tok_s = cur.pos;
         uint32_t tpl_len = decode_strs(tpl, 4095);
-        if (arm() && tpl_len > 0) fail(FE_ASM_ARM);
+        if (tpl_len >= 4094) fail(FE_ASM_LONG);
+        const bool is_arm = arm();
         uint32_t tpl_tok_e = cur.pos;
 
         // Fast path: empty barrier `asm volatile("" ::: "memory")` or `OPTIMIZER_HIDE_VAR`
@@ -7434,7 +7423,7 @@ struct FuncCompilerT {
             int32_t  val_slot;
             uint32_t lbl_off, lbl_len;
             uint8_t  kind;          // 0=reg, 1=mem_reg, 2=mem_sym, 3=imm_const, 4=imm_sym, 5=cc_flag, 6=goto_lbl
-            uint8_t  reg;           // 0..15
+            uint8_t  reg;           // 0..15; for AArch64 the number of the register itself, as in used_regs and xmm_used
             uint8_t  size_bytes;    // 1,2,4,8
             uint8_t  is_output;
             uint8_t  addr_space;    // 0=normal, 1=__seg_gs, 2=__seg_fs
@@ -7449,6 +7438,8 @@ struct FuncCompilerT {
             uint8_t  is_xmm;        // `reg` is an xmm register
             uint8_t  unsupported;   // a register class gpucc has no values in (x87, mmx, mask)
             uint8_t  is_reg_var;    // global register var (`current_stack_pointer` -> %rsp directly!)
+            uint8_t  imm_kinds;     // AArch64: what allow_imm means, see A64_IMM_ANY
+            uint8_t  vec_top;       // AArch64: how many of the vector registers the constraint allows
             int8_t   fixed_reg;     // -1 if none, else 0..15
             int8_t   tied_to;       // -1 if none, else output idx
         };
@@ -7459,6 +7450,19 @@ struct FuncCompilerT {
         int n_outputs = 0;
         uint32_t clobber_mask = 0;
         uint32_t xmm_used = 0;      // taken by operands or named as clobbered
+        enum : uint8_t { A64_IMM_ANY = 1, A64_IMM_I = 2, A64_IMM_J = 4, A64_IMM_K = 8, A64_IMM_L = 16, A64_IMM_M = 32, A64_IMM_N = 64, A64_IMM_ZERO = 128 };
+        auto a64_imm_fits = [](uint8_t kinds, int64_t v) -> bool {
+            auto add = [](uint64_t u) { return u < 4096 || ((u & 4095) == 0 && u < (1u << 24)); };
+            return (kinds & A64_IMM_ANY) || ((kinds & A64_IMM_ZERO) && v == 0) || ((kinds & A64_IMM_I) && add((uint64_t)v)) || ((kinds & A64_IMM_J) && add((uint64_t)-v)) ||
+                   ((kinds & A64_IMM_K) && a64_bitmask((uint64_t)v, false) != UINT32_MAX) || ((kinds & A64_IMM_L) && a64_bitmask((uint64_t)v, true) != UINT32_MAX) ||
+                   ((kinds & A64_IMM_M) && a64_one_move((uint64_t)v, false)) || ((kinds & A64_IMM_N) && a64_one_move((uint64_t)v, true));
+        };
+        auto a64_cc_str = [](const char* s, uint32_t l) -> uint8_t {
+            static const char NAMES[16][3] = {"vs", "vc", "lo", "hs", "eq", "ne", "ls", "hi", "mi", "pl", "cc", "cs", "lt", "ge", "le", "gt"};  // at the place of the same CC_
+            if (l != 2) return 255;
+            for (uint8_t i = 0; i < 16; i++) if (s[0] == NAMES[i][0] && s[1] == NAMES[i][1]) return i == 10 ? (uint8_t)CC_B : i == 11 ? (uint8_t)CC_AE : i;
+            return 255;
+        };
 
         auto parse_cc_str = [](const char* s, uint32_t l) -> uint8_t {
             if (dev_streq_cstr(s, l, "e") || dev_streq_cstr(s, l, "z")) return CC_E;
@@ -7517,8 +7521,21 @@ struct FuncCompilerT {
                     else if (ch == '@' && ci + 2 <= clen && cstr[ci] == 'c' && cstr[ci+1] == 'c') {
                         ci += 2;
                         op.kind = 5; // cc_flag
-                        op.cc_code = parse_cc_str(cstr + ci, clen - ci);
+                        op.cc_code = is_arm ? a64_cc_str(cstr + ci, clen - ci) : parse_cc_str(cstr + ci, clen - ci);
+                        if (op.cc_code == 255) { fail(FE_ASM_OPERAND); op.cc_code = CC_E; }
                         break;
+                    }
+                    else if (is_arm && !(ch >= '0' && ch <= '9') && ch != '[') {
+                        if (ch == 'r' || ch == 'k') op.allow_reg = 1;
+                        else if (ch == 'w' || ch == 'x' || ch == 'y') { op.allow_xmm = 1; op.vec_top = ch == 'w' ? 32 : ch == 'x' ? 16 : 8; }
+                        else if (ch == 'm' || ch == 'o' || ch == 'V' || ch == 'Q') op.allow_mem = 1;
+                        else if (ch == 'p') op.allow_reg = 1;
+                        else if (ch == 'i' || ch == 'n' || ch == 's' || ch == 'S') { op.allow_imm = 1; op.imm_kinds |= A64_IMM_ANY; }
+                        else if (ch == 'Z' || ch == 'Y') { op.allow_imm = 1; op.imm_kinds |= A64_IMM_ZERO; }
+                        else if (ch >= 'I' && ch <= 'N') { op.allow_imm = 1; op.imm_kinds |= (uint8_t)(A64_IMM_I << (ch - 'I')); }
+                        else if (ch == 'g' || ch == 'X') { op.allow_reg = 1; op.allow_mem = 1; op.allow_imm = 1; op.imm_kinds |= A64_IMM_ANY; if (ch == 'X') { op.allow_xmm = 1; op.vec_top = 32; } }
+                        else if (ch == 'U' && ci + 2 <= clen && cstr[ci] == 'm') { ci += 2; op.allow_mem = 1; }  // Ump: as for ldp
+                        else if (ch != '%' && ch != '*' && ch != '?' && ch != '!' && ch != '#' && ch != ' ') op.unsupported = 1;
                     }
                     else if (ch == 'a') { op.fixed_reg = RAX; op.allow_reg = 1; }
                     else if (ch == 'b') { op.fixed_reg = RBX; op.allow_reg = 1; }
@@ -7583,24 +7600,11 @@ struct FuncCompilerT {
                         uint32_t cll = decode_strs(cl, 31);
                         const char* r = (cll > 0 && cl[0] == '%') ? (cl + 1) : cl;
                         uint32_t rl = (cll > 0 && cl[0] == '%') ? (cll - 1) : cll;
-                        if (dev_streq_cstr(r, rl, "rax") || dev_streq_cstr(r, rl, "eax") || dev_streq_cstr(r, rl, "ax") || dev_streq_cstr(r, rl, "al")) clobber_mask |= (1u << RAX);
-                        else if (dev_streq_cstr(r, rl, "rcx") || dev_streq_cstr(r, rl, "ecx") || dev_streq_cstr(r, rl, "cx") || dev_streq_cstr(r, rl, "cl")) clobber_mask |= (1u << RCX);
-                        else if (dev_streq_cstr(r, rl, "rdx") || dev_streq_cstr(r, rl, "edx") || dev_streq_cstr(r, rl, "dx") || dev_streq_cstr(r, rl, "dl")) clobber_mask |= (1u << RDX);
-                        else if (dev_streq_cstr(r, rl, "rbx") || dev_streq_cstr(r, rl, "ebx") || dev_streq_cstr(r, rl, "bx") || dev_streq_cstr(r, rl, "bl")) clobber_mask |= (1u << RBX);
-                        else if (dev_streq_cstr(r, rl, "rsi") || dev_streq_cstr(r, rl, "esi") || dev_streq_cstr(r, rl, "si")) clobber_mask |= (1u << RSI);
-                        else if (dev_streq_cstr(r, rl, "rdi") || dev_streq_cstr(r, rl, "edi") || dev_streq_cstr(r, rl, "di")) clobber_mask |= (1u << RDI);
-                        else if (dev_streq_cstr(r, rl, "r8") || dev_streq_cstr(r, rl, "r8d")) clobber_mask |= (1u << R8);
-                        else if (dev_streq_cstr(r, rl, "r9") || dev_streq_cstr(r, rl, "r9d")) clobber_mask |= (1u << R9);
-                        else if (dev_streq_cstr(r, rl, "r10") || dev_streq_cstr(r, rl, "r10d")) clobber_mask |= (1u << R10);
-                        else if (dev_streq_cstr(r, rl, "r11") || dev_streq_cstr(r, rl, "r11d")) clobber_mask |= (1u << R11);
-                        else if (dev_streq_cstr(r, rl, "r12") || dev_streq_cstr(r, rl, "r12d")) clobber_mask |= (1u << R12);
-                        else if (dev_streq_cstr(r, rl, "r13") || dev_streq_cstr(r, rl, "r13d")) clobber_mask |= (1u << R13);
-                        else if (dev_streq_cstr(r, rl, "r14") || dev_streq_cstr(r, rl, "r14d")) clobber_mask |= (1u << R14);
-                        else if (dev_streq_cstr(r, rl, "r15") || dev_streq_cstr(r, rl, "r15d")) clobber_mask |= (1u << R15);
-                        else if (rl >= 4 && rl <= 5 && (r[0] == 'x' || r[0] == 'y') && r[1] == 'm' && r[2] == 'm' && is_digit_ch((unsigned char)r[3])) {
-                            const uint32_t n = rl == 4 ? (uint32_t)(r[3] - '0') : (uint32_t)(r[3] - '0') * 10u + (uint32_t)(r[4] - '0');
-                            if (n < 16u) xmm_used |= 1u << n;
-                        }
+                        const int n = is_arm ? a64_register_name(r, rl) : x86_register_name(r, rl);
+                        if (is_arm && (dev_streq_cstr(r, rl, "cc") || dev_streq_cstr(r, rl, "memory"))) {}
+                        else if (n == -1 || (is_arm && n == 29)) fail(FE_ASM_NAME);
+                        else if (n >= 64) { if (is_arm || n < 64 + 16) xmm_used |= 1u << (n - 64); }
+                        else if (n >= 0 && (is_arm ? n != 31 : n != RSP && n != RBP)) clobber_mask |= 1u << n;
                         if (!cur.match(TK_COMMA)) break;
                     }
                     if (cur.match(TK_COLON)) {
@@ -7641,21 +7645,21 @@ struct FuncCompilerT {
                 uint32_t ep = ops[i].expr_s;
                 int32_t li = find_local(cur.vals[ep], cur.src + cur.offs[ep], cur.lens[ep]);
                 if (li >= 0 && sc->locals[li].kind == 0 && sc->locals[li].known_kind == 3 &&
-                    ops[i].fixed_reg < 0 && ops[i].tied_to < 0 && ops[i].allow_reg) {
+                    ops[i].fixed_reg < 0 && ops[i].tied_to < 0 && (sc->locals[li].known_sym_id >= 64 ? ops[i].allow_xmm : ops[i].allow_reg)) {
                     // Local explicit register variable (`register unsigned long __val_gu asm("%rdx");`)!
                     ops[i].fixed_reg = (int8_t)sc->locals[li].known_sym_id;
                 }
                 if (li < 0) {
                     int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, cur.vals[ep], cur.src + cur.offs[ep], cur.lens[ep]);
                     if (sid >= 0 && env->syms[sid].section == SEC_REGVAR) {
-                        uint8_t rr = RSP;
+                        uint8_t rr = is_arm ? 31 : RSP;
                         if (env->syms[sid].asm_name_len > 0) {
                             const char* rn = tu_str_ptr(*env, cur.src, env->syms[sid].asm_name_off);
                             uint32_t rl = env->syms[sid].asm_name_len;
                             if (rl > 0 && rn[0] == '%') { rn++; rl--; }
-                            if (dev_streq_cstr(rn, rl, "rsp") || dev_streq_cstr(rn, rl, "esp")) rr = RSP;
-                            else if (dev_streq_cstr(rn, rl, "rbp") || dev_streq_cstr(rn, rl, "ebp")) rr = RBP;
-                            else if (dev_streq_cstr(rn, rl, "rbx") || dev_streq_cstr(rn, rl, "ebx")) rr = RBX;
+                            const int n = is_arm ? a64_register_name(rn, rl) : x86_register_name(rn, rl);
+                            if (is_arm ? n == 31 || n == 29 : n == RSP || n == RBP || n == RBX) rr = (uint8_t)n;
+                            else fail(FE_ASM_NAME);
                         }
                         ops[i].kind = 0;
                         ops[i].fixed_reg = (int8_t)rr;
@@ -7670,7 +7674,8 @@ struct FuncCompilerT {
             if (ops[i].fixed_reg >= 0 && ops[i].tied_to < 0) {
                 ops[i].kind = 0;
                 ops[i].reg = (uint8_t)ops[i].fixed_reg;
-                used_regs |= (1u << ops[i].reg);
+                if (ops[i].reg >= 64) { ops[i].reg -= 64; ops[i].is_xmm = 1; xmm_used |= 1u << ops[i].reg; }
+                else used_regs |= (1u << ops[i].reg);
             }
         }
         // Pass 3b: classify immediates & direct memory symbols
@@ -7680,16 +7685,17 @@ struct FuncCompilerT {
             if (!op.is_output && op.allow_imm) {
                 int64_t iv = 0;
                 if (is_range_pure_const(op.expr_s, op.expr_e, iv)) {
-                    op.kind = 3; op.imm_val = iv; continue;
+                    if (!is_arm || a64_imm_fits(op.imm_kinds, iv)) { op.kind = 3; op.imm_val = iv; continue; }
+                    op.allow_imm = 0;
                 }
                 uint32_t gsid = 0; int64_t gadd = 0;
-                if (try_extract_global_sym_expr(op.expr_s, op.expr_e, false, gsid, gadd)) {
+                if ((!is_arm || (op.imm_kinds & A64_IMM_ANY)) && try_extract_global_sym_expr(op.expr_s, op.expr_e, false, gsid, gadd)) {
                     op.kind = 4; op.sym_id = gsid; op.imm_val = gadd; continue;
                 }
                 // String-literal immediate `"i"(__FILE__)` (e.g. Linux CONFIG_DEBUG_BUGVERBOSE `__bug_table`)!
                 uint32_t ss = op.expr_s, se = op.expr_e;
                 while (ss + 1 < se && cur.kinds[ss] == TK_LPAREN && cur.kinds[se - 1] == TK_RPAREN) { ss++; se--; }
-                if (ss < se && cur.kinds[ss] == TK_STR) {
+                if (ss < se && cur.kinds[ss] == TK_STR && (!is_arm || (op.imm_kinds & A64_IMM_ANY))) {
                     bool all_str = true;
                     for (uint32_t sp = ss; sp < se; sp++) if (cur.kinds[sp] != TK_STR) { all_str = false; break; }
                     if (all_str) {
@@ -7704,9 +7710,10 @@ struct FuncCompilerT {
                     LocalTypedefTable lt = get_ltabs();
                     ConstEval ev{ec, *env, 0, &lt};
                     int64_t cv = ev.eval_cond();
-                    if (ec.pos == op.expr_e && !ev.failed && !ev.saw_float) {
+                    if (ec.pos == op.expr_e && !ev.failed && !ev.saw_float && (!is_arm || a64_imm_fits(op.imm_kinds, cv))) {
                         op.kind = 3; op.imm_val = cv; continue;
                     }
+                    if (is_arm && !op.allow_xmm) fail(FE_ASM_IMM);
                 }
             }
             if (op.allow_xmm && (!op.allow_reg || !op.allow_mem)) {
@@ -7714,7 +7721,7 @@ struct FuncCompilerT {
                 op.is_xmm = !op.allow_reg;
             } else if (op.allow_mem && (!op.allow_reg || op.allow_xmm)) {
                 uint32_t gsid = 0; int64_t gadd = 0;
-                if (try_extract_global_sym_expr(op.expr_s, op.expr_e, true, gsid, gadd)) {
+                if (!is_arm && try_extract_global_sym_expr(op.expr_s, op.expr_e, true, gsid, gadd)) {
                     op.kind = 2; op.sym_id = gsid; op.imm_val = gadd; continue;
                 }
                 op.kind = 1; // mem_reg: will allocate addr reg below!
@@ -7729,6 +7736,21 @@ struct FuncCompilerT {
             AsmOp& op = ops[i];
             if (op.tied_to >= 0 || op.fixed_reg >= 0) continue;
             if (op.kind != 0 && op.kind != 1) continue;
+            if (is_arm) {
+                // x16 and x17 have other uses, x18 may belong to the system, x29 and x30 to the frame. Those that the caller keeps come first.
+                static const uint8_t A64_POOL[26] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28};
+                static const uint8_t A64_VECTORS[32] = {0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 8, 9, 10, 11, 12, 13, 14, 15};
+                const uint8_t* const pool = op.is_xmm ? A64_VECTORS : A64_POOL;
+                uint32_t& taken = op.is_xmm ? xmm_used : used_regs;
+                const uint32_t avoid = taken | (op.is_xmm ? 0u : clobber_mask);
+                int chosen = -1;
+                for (int k = 0; k < (op.is_xmm ? 32 : 26) && chosen < 0; k++)
+                    if (!(avoid >> pool[k] & 1u) && !(op.is_xmm && pool[k] >= op.vec_top)) chosen = pool[k];
+                if (chosen < 0) { fail(FE_ASM); chosen = 0; }
+                op.reg = (uint8_t)chosen;
+                taken |= 1u << chosen;
+                continue;
+            }
             if (op.is_xmm) {
                 while (op.reg < 16 && (xmm_used >> op.reg & 1u)) op.reg++;
                 if (op.reg == 16) { fail(FE_ASM); op.reg = 0; }
@@ -7784,6 +7806,7 @@ struct FuncCompilerT {
                     if (env->types[lv.type_id].kind == TY_F80) fail(FE_ASM_REG);
                     op.addr_space = lv.addr_space;
                     uint32_t sz = env->types[lv.type_id].size;
+                    if (op.kind == 0 && sz > 8) fail(FE_ASM_REG);
                     op.size_bytes = (sz == 1 || sz == 2 || sz == 4 || sz == 8) ? (uint8_t)sz : 8;
                     op.addr_slot = alloc_stack(8, 8);
                     a.mov_mr64(RBP, op.addr_slot, RAX);
@@ -7803,6 +7826,7 @@ struct FuncCompilerT {
                     uint32_t dt = ty_decay(*env, iv.type_id);
                     op.expr_tid = dt;
                     uint32_t sz = env->types[dt].size;
+                    if (sz > 8) fail(FE_ASM_REG);
                     op.size_bytes = (sz == 1 || sz == 2 || sz == 4 || sz == 8) ? (uint8_t)sz : 8;
                     if (op.tied_to >= 0) {
                         // Tied input overwrites output's input val_slot!
@@ -7837,7 +7861,17 @@ struct FuncCompilerT {
         static const uint8_t CALLEE_R[5] = {RBX, R12, R13, R14, R15};
         uint32_t touch_mask = used_regs | clobber_mask;
         int32_t csave_slot[5] = {0, 0, 0, 0, 0};
-        for (int r = 0; r < 5; r++) {
+        int32_t a64_save = 0;       // where x19 to x28 and then d8 to d15 are kept
+        const uint32_t a64_keep = is_arm ? ((touch_mask >> 19 & 0x3FFu) | ((xmm_used >> 8 & 0xFFu) << 10)) : 0u;
+        if (a64_keep) {
+            a64_save = alloc_stack(8 * 18, 8);
+            for (uint8_t r = 0; r < 18; r++) {
+                if (!(a64_keep >> r & 1u)) continue;
+                if (r < 10) a.mov_mr64(RBP, a64_save + 8 * r, A64_REG + 19 + r);
+                else a.movsd_mx(RBP, a64_save + 8 * r, r - 2);
+            }
+        }
+        for (int r = 0; r < 5 && !is_arm; r++) {
             if (touch_mask & (1u << CALLEE_R[r])) {
                 csave_slot[r] = alloc_stack(8, 8);
                 a.mov_mr64(RBP, csave_slot[r], CALLEE_R[r]);
@@ -7845,16 +7879,21 @@ struct FuncCompilerT {
         }
 
         // 6. Load input / read-write / mem_reg registers right before IR_INLINE_ASM!
-        for (int i = 0; i < n_ops; i++) {
-            const AsmOp& op = ops[i];
-            if (op.is_reg_var) continue;
-            if (op.kind == 0) {
-                if (!op.is_output || op.is_rw) {
-                    if (op.is_xmm) a.movsd_xm(op.reg, RBP, op.val_slot);
-                    else a.mov_rm64(op.reg, RBP, op.val_slot);
+        // (On AArch64 a load from far away in the frame changes x16, so that register is the last one.)
+        const uint8_t reg_base = is_arm ? (uint8_t)A64_REG : (uint8_t)0;
+        for (int x16 = 0; x16 < (is_arm ? 2 : 1); x16++) {
+            for (int i = 0; i < n_ops; i++) {
+                const AsmOp& op = ops[i];
+                if (op.is_reg_var) continue;
+                if (is_arm && (!op.is_xmm && op.reg == 16) != (x16 == 1)) continue;
+                if (op.kind == 0) {
+                    if (!op.is_output || op.is_rw) {
+                        if (op.is_xmm) a.movsd_xm(op.reg, RBP, op.val_slot);
+                        else a.mov_rm64(reg_base + op.reg, RBP, op.val_slot);
+                    }
+                } else if (op.kind == 1) {
+                    a.mov_rm64(reg_base + op.reg, RBP, op.val_slot);
                 }
-            } else if (op.kind == 1) {
-                a.mov_rm64(op.reg, RBP, op.val_slot);
             }
         }
 
@@ -7900,8 +7939,72 @@ struct FuncCompilerT {
         };
 
         uint32_t uniq_id = func_sym_id * 1024u + (asm_seq++);
+        // Who jumps out of an `asm goto` has to find its outputs stored and the registers of this function restored, as who does
+        // not jump. So the text names places behind the statement, which do that and then go to the label.
+        bool landings = false;
+        for (int i = 0; i < n_ops; i++) landings |= ops[i].is_output && ops[i].kind != 6;
+        if (is_arm) landings |= a64_keep != 0; else for (int r = 0; r < 5; r++) landings |= (touch_mask >> CALLEE_R[r] & 1u) != 0;
+        landings = is_goto && landings;
+        const uint32_t goto_id = landings ? 0x40000000u + asm_seq : cur_inline_id;   // part of the names of these places
         uint32_t ti = 0;
         bool in_dialect = false;
+        auto find_operand = [&]() -> int {   // at tpl[ti]: a number or [name]
+            if (ti < tpl_len && tpl[ti] == '[') {
+                const uint32_t ns = ++ti;
+                while (ti < tpl_len && tpl[ti] != ']') ti++;
+                const uint32_t nl = ti - ns;
+                if (ti < tpl_len) ti++;
+                for (int k = 0; k < n_ops; k++)
+                    if (ops[k].name_len == nl && dev_streq(cur.src + ops[k].name_off, ops[k].name_len, tpl + ns, nl)) return k;
+                return -1;
+            }
+            if (ti >= tpl_len || !is_digit_ch((unsigned char)tpl[ti])) return -1;
+            int idx = tpl[ti++] - '0';
+            if (ti < tpl_len && is_digit_ch((unsigned char)tpl[ti]) && idx * 10 + (tpl[ti] - '0') < n_ops) idx = idx * 10 + (tpl[ti++] - '0');
+            return idx < n_ops ? idx : -1;
+        };
+        while (is_arm && ti < tpl_len) {
+            const char c = tpl[ti++];
+            if (c != '%') { putc_i(c); continue; }
+            const char nc = ti < tpl_len ? tpl[ti] : '\0';
+            if (nc == '%' || nc == '{' || nc == '}' || nc == '|') { putc_i(nc); ti++; continue; }
+            if (nc == '=') { put_i64((int64_t)uniq_id); ti++; continue; }
+            char mod = 0;
+            if ((nc >= 'a' && nc <= 'z') || (nc >= 'A' && nc <= 'Z')) { mod = nc; ti++; }
+            const int at = find_operand();
+            if (at < 0) { fail(FE_ASM_OPERAND); break; }
+            const AsmOp& op = ops[at];
+            if ((mod == 'x' || mod == 'w') && (op.kind == 4 || op.kind == 7 || (op.kind == 3 && op.imm_val != 0))) mod = 0;  // no register: the same as without
+            const bool is_zero = op.kind == 3 && op.imm_val == 0;
+            auto put_sum = [&]() { if (op.imm_val > 0) putc_i('+'); if (op.imm_val != 0) put_i64(op.imm_val); };
+            auto put_x = [&](char letter) {
+                if (op.reg != 31) { putc_i(letter); put_i64(op.reg); }
+                else put_cstr(letter == 'w' ? "wsp" : "sp");
+            };
+            if (op.kind == 6) {
+                if (mod != 'l' && mod != 0) fail(FE_ASM_OPERAND);
+                put_cstr(".Lclbl_"); put_i64((int64_t)func_sym_id);
+                if (goto_id > 0) { put_cstr("_i"); put_i64((int64_t)goto_id); }
+                putc_i('_');
+                puts_i(cur.src + op.lbl_off, op.lbl_len);
+            } else if (op.kind == 0 && op.is_xmm && (mod == 0 || mod == 'b' || mod == 'h' || mod == 's' || mod == 'd' || mod == 'q')) {
+                putc_i(mod ? mod : 'v'); put_i64(op.reg);
+            } else if (op.kind == 0 && !op.is_xmm && (mod == 0 || mod == 'x' || mod == 'w')) {
+                put_x(mod ? mod : 'x');
+            } else if ((op.kind == 0 && !op.is_xmm && mod == 'a') || (op.kind == 1 && (mod == 0 || mod == 'a' || mod == 'x' || mod == 'w'))) {
+                putc_i('['); put_x('x'); putc_i(']');
+            } else if (is_zero && (mod == 'x' || mod == 'w')) {
+                putc_i(mod); put_cstr("zr");
+            } else if (op.kind == 3 && (mod == 0 || mod == 'c' || mod == 'a' || mod == 'n')) {
+                put_i64(mod == 'n' ? -op.imm_val : op.imm_val);
+            } else if (op.kind == 4 && (mod == 0 || mod == 'c' || mod == 'a' || mod == 'A' || mod == 'L')) {
+                if (mod == 'L') put_cstr(":lo12:");
+                put_sym_name(op.sym_id); put_sum();
+            } else if (op.kind == 7 && (mod == 0 || mod == 'c' || mod == 'a' || mod == 'A' || mod == 'L')) {
+                if (mod == 'L') put_cstr(":lo12:");
+                put_cstr("__gpucc_rodata"); put_sum();
+            } else fail(FE_ASM_OPERAND);
+        }
         while (ti < tpl_len) {
             char c = tpl[ti++];
             if (c == '{') {
@@ -7969,7 +8072,7 @@ struct FuncCompilerT {
             if (op.kind == 6 || mod == 'l') {
                 // C goto label: .Lclbl_<func_sym_id>[_i<inline_id>]_<name>
                 put_cstr(".Lclbl_"); put_i64((int64_t)func_sym_id);
-                if (cur_inline_id > 0) { put_cstr("_i"); put_i64((int64_t)cur_inline_id); }
+                if (goto_id > 0) { put_cstr("_i"); put_i64((int64_t)goto_id); }
                 putc_i('_');
                 puts_i(cur.src + op.lbl_off, op.lbl_len);
             } else if (op.kind == 0 && op.is_xmm) {
@@ -8009,6 +8112,7 @@ struct FuncCompilerT {
             }
         }
         putc_i('\n');
+        if (ipos >= icap) fail(FE_ASM_LONG);
 
         // Tier-1 On-GPU Inline-ASM Encoder: encodes common 1-instruction kernel inline asm
         // directly into IR_RAW_BYTES with ZERO GAS! Complex/directive/label asm falls through cleanly to Mini-GAS!
@@ -8304,7 +8408,7 @@ struct FuncCompilerT {
         };
 
         uint8_t raw_b[16]; uint8_t raw_len = 0;
-        if (!is_goto && try_encode_simple_asm(inst, ipos, raw_b, raw_len)) {
+        if (!is_goto && !is_arm && try_encode_simple_asm(inst, ipos, raw_b, raw_len)) {
             if (raw_len > 0) a.raw_bytes(raw_b, raw_len);
         } else if (!AsmT::TEXT_ASM) {
             fail(FE_ASM_TEXT);
@@ -8317,6 +8421,19 @@ struct FuncCompilerT {
             }
         }
 
+        auto finish = [&]() {
+        // On AArch64 the registers go first: that does not change the flags, but reading the flags needs x11. And x16 is
+        // the first of them, by a push, because a store far away in the frame changes it.
+        int a64_x16 = -1;
+        for (int i = 0; i < n_ops && is_arm; i++)
+            if (ops[i].is_output && ops[i].kind == 0 && !ops[i].is_reg_var && !ops[i].is_xmm && ops[i].reg == 16) { a64_x16 = i; a.push(A64_REG + 16); break; }
+        for (int i = 0; i < n_ops && is_arm; i++) {
+            const AsmOp& op = ops[i];
+            if (!op.is_output || op.kind != 0 || op.is_reg_var || i == a64_x16) continue;
+            if (op.is_xmm) a.movsd_mx(RBP, op.val_slot, op.reg);
+            else a.mov_mr64(RBP, op.val_slot, A64_REG + op.reg);
+        }
+
         // 8. Capture `=@cc*` flag outputs IMMEDIATELY (before any instruction can modify EFLAGS!)
         for (int i = 0; i < n_ops; i++) {
             const AsmOp& op = ops[i];
@@ -8326,8 +8443,10 @@ struct FuncCompilerT {
             }
         }
 
+        if (a64_x16 >= 0) { a.pop(RAX); a.mov_mr64(RBP, ops[a64_x16].val_slot, RAX); }
+
         // 9. Spill all register outputs to their val_slots
-        for (int i = 0; i < n_ops; i++) {
+        for (int i = 0; i < n_ops && !is_arm; i++) {
             const AsmOp& op = ops[i];
             if (op.is_output && op.kind == 0 && !op.is_reg_var) {
                 if (op.is_xmm) a.movsd_mx(RBP, op.val_slot, op.reg);
@@ -8336,7 +8455,12 @@ struct FuncCompilerT {
         }
 
         // 10. Restore callee-saved registers!
-        for (int r = 0; r < 5; r++) {
+        for (uint8_t r = 0; r < 18 && a64_keep; r++) {
+            if (!(a64_keep >> r & 1u)) continue;
+            if (r < 10) a.mov_rm64(A64_REG + 19 + r, RBP, a64_save + 8 * r);
+            else a.movsd_xm(r - 2, RBP, a64_save + 8 * r);
+        }
+        for (int r = 0; r < 5 && !is_arm; r++) {
             if (touch_mask & (1u << CALLEE_R[r])) {
                 a.mov_rm64(CALLEE_R[r], RBP, csave_slot[r]);
             }
@@ -8352,6 +8476,20 @@ struct FuncCompilerT {
                 a.mov_rm64(RCX, RBP, op.addr_slot);
                 emit_store(op.expr_tid, RCX, 0, op.addr_space);
             }
+        }
+        };
+        finish();
+        if (landings) {
+            const uint32_t over = a.jmp_rel32();
+            for (int i = 0; i < n_ops; i++) {
+                if (ops[i].kind != 6) continue;
+                const uint32_t lo = tag_cur_off(ops[i].lbl_off);
+                a.clabel(lo, ops[i].lbl_len, goto_id);
+                finish();
+                const uint32_t jp = a.jmp_rel32();
+                if (num_gotos < FC_MAX_GOTOS) sc->gotos[num_gotos++] = {ops[i].name_hash, lo, ops[i].lbl_len, jp, cur_inline_id, vla_block(), 0}; else fail(FE_MANY_JUMPS);
+            }
+            a.patch_branch(over, a.pos);
         }
 
         cur = saved_cur;

@@ -3,7 +3,7 @@
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
 #include "gpu_ir.cuh"
-#include "host_mini_x86_asm.hpp"
+#include "host_asm_file.hpp"
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -1065,6 +1065,113 @@ static inline bool assemble_mini_funcs_inproc(
 
     elf.emit_elf(out_obj);
     return true;
+}
+
+// ============================================================
+// AArch64: everything of a file that has to do with asm statements, as one text for host_asm_file.hpp: what stands outside of
+// functions, the functions with asm statements, and second names for them. The text of the statements goes in as it is, the
+// instructions between them as numbers. So names, labels and sections mean the same as they do to a compiler that writes
+// assembly language.
+// ============================================================
+// `rest` is the object with all other functions and the data. What is static inside a function has a local name there.
+static inline bool assemble_arm(const MiniGasWavePack& pack, const MiniTuSlice& sl, const uint8_t* rest, size_t rest_size, std::vector<uint8_t>& obj)
+{
+    std::unordered_set<std::string> elsewhere;
+    host_elf::ParsedElf r;
+    if (!r.parse(rest, rest_size)) return false;
+    for (uint32_t i = 1; i < r.nsyms; i++)
+        if (r.syms[i].st_shndx != host_elf::M_SHN_UNDEF && strncmp(r.sym_name(i), ".L", 2) == 0) elsewhere.insert(r.sym_name(i));
+    auto str = [&](uint32_t off, uint32_t len) { return (size_t)off + len <= pack.strs.size() ? std::string_view(pack.strs.data() + off, len) : std::string_view("__gpucc_unk"); };
+    auto packed = [&](uint64_t v) { return str((uint32_t)v, (uint32_t)(v >> 32)); };
+    auto asm_text = [&](uint64_t v) {
+        const size_t off = (uint32_t)v, len = (uint32_t)(v >> 32);
+        return off + len <= pack.asms.size() ? std::string_view(pack.asms.data() + off, len) : std::string_view();
+    };
+    std::string out;
+    struct From { size_t at; std::string_view name; };   // which part of the text a function is, for messages
+    std::vector<From> from;
+    from.push_back({0, {}});
+    out.append(asm_text(((uint64_t)sl.top_asm_len << 32) | sl.top_asm_off));
+    for (uint32_t fi = 0; fi < sl.func_cnt; fi++) {
+        const MiniFuncDesc& fd = pack.funcs[sl.func_off + fi];
+        const std::string_view name = str(fd.name_off, fd.name_len);
+        from.push_back({out.size(), name});
+        out.append("\n\t.section ").append(fd.sec_len ? str(fd.sec_off, fd.sec_len) : std::string_view(".text")).append(",\"ax\",%progbits\n\t.p2align 4\n");
+        if (fd.linkage == LINK_GLOBAL) out.append(fd.is_weak ? "\t.weak " : "\t.globl ").append(name).append("\n");
+        out.append("\t.type ").append(name).append(", %function\n").append(name).append(":\n");
+
+        const IrOp* ops = pack.ops.data() + fd.op_off;
+        const uint32_t n = fd.op_len;
+        IrFuncMeta fm{};
+        fm.used_callee_mask = fd.used_callee_mask;
+        fm.callee_save_base = fd.callee_save_base;
+        std::vector<bool> target(n + 1, false);
+        for (uint32_t i = 0; i < n; i++) if (ops[i].op == IR_JMP || ops[i].op == IR_JCC || ops[i].op == IR_LEA_LABEL) target[std::min((uint32_t)ops[i].imm, n)] = true;
+        auto label = [&](uint32_t i) { out.append(".Lir_"); app_u64(out, fd.sym_id); out.push_back('_'); app_u64(out, i); };
+        static const char CONDITIONS[16][3] = {"eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"};
+        for (uint32_t i = 0; i < n; i++) {
+            const IrOp& o = ops[i];
+            if (target[i]) { label(i); out.append(":\n"); }
+            if (o.op == IR_INLINE_ASM) { out.append(asm_text(o.imm)).append("\n"); continue; }
+            if (o.op == IR_CLABEL) {
+                out.append(".Lclbl_"); app_u64(out, fd.sym_id);
+                if (o.aux > 0) { out.append("_i"); app_u64(out, o.aux); }
+                out.append("_").append(packed(o.imm)).append(":\n");
+                continue;
+            }
+            if (o.op == IR_JMP) { out.append("\tb "); label(std::min((uint32_t)o.imm, n)); out.append("\n"); continue; }
+            if (o.op == IR_JCC) {   // over a jump, which reaches 128 MB: how long the statements are is not known here
+                out.append("\tb.").append(CONDITIONS[A64Asm::cond(o.r1 & A64Asm::CC_MASK) ^ 1]).append(" . + 8\n\tb "); label(std::min((uint32_t)o.imm, n)); out.append("\n");
+                continue;
+            }
+            if (o.op == IR_LEA_LABEL) {
+                const std::string r = "x" + std::to_string(A64Asm::x(o.r1));
+                out.append("\tadrp ").append(r).append(", "); label(std::min((uint32_t)o.imm, n));
+                out.append("\n\tadd ").append(r).append(", ").append(r).append(", :lo12:"); label(std::min((uint32_t)o.imm, n)); out.append("\n");
+                continue;
+            }
+            uint8_t code[512];
+            RelocRec rel[8];
+            A64Asm a = A64Asm::at(code, 0, sizeof code, rel, 0, 8, 0);
+            emit_one_ir_op(o, fm, a);
+            if (a.overflow) { fprintf(stderr, "gpucc: %.*s: an operation that AArch64 does not have\n", (int)name.size(), name.data()); return false; }
+            for (uint32_t at = 0, r = 0; at < a.pos; at += 4) {
+                for (; r < a.num_relocs && rel[r].offset == at; r++) {
+                    out.append("\t.reloc ., "); app_u64(out, a64_elf_reloc(rel[r].type)); out.append(", ");
+                    int64_t add = rel[r].addend;
+                    if (rel[r].target_kind == REL_SYM) out.append(packed(o.imm));
+                    else {
+                        out.append(rel[r].target_kind == REL_RODATA ? "__gpucc_rodata" : rel[r].target_kind == REL_DATA ? "__gpucc_data" : "__gpucc_bss");
+                        add += (int64_t)(uint32_t)o.imm;
+                    }
+                    if (add >= 0) out.push_back('+');
+                    app_i64(out, add);
+                    out.push_back('\n');
+                }
+                out.append("\t.inst "); app_u64(out, a.read(at)); out.push_back('\n');
+            }
+        }
+        if (target[n]) { label(n); out.append(":\n"); }
+        out.append("\t.size ").append(name).append(", . - ").append(name).append("\n");
+    }
+    from.push_back({out.size(), {}});
+    for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) {
+        const MiniAliasDesc& ad = pack.aliases[sl.alias_off + ai];
+        const std::string_view name = str(ad.name_off, ad.name_len);
+        if (ad.linkage == LINK_GLOBAL) out.append(ad.is_weak ? "\t.weak " : "\t.globl ").append(name).append("\n");
+        out.append("\t.set ").append(name).append(", ").append(str(ad.tgt_off, ad.tgt_len)).append("\n");
+    }
+    host_mini_asm::AsmFileError e;
+    if (host_mini_asm::assemble_file(out, obj, e, true, &elsewhere)) return true;
+    size_t at = 0;
+    for (uint32_t l = 1; l < e.line && at != std::string::npos; l++) { at = out.find('\n', at); if (at != std::string::npos) at++; }
+    std::string_view line = at == std::string::npos ? std::string_view() : std::string_view(out).substr(at, out.find('\n', at) - at), where;
+    while (!line.empty() && (line[0] == ' ' || line[0] == '\t')) line.remove_prefix(1);
+    for (const From& f : from) if (f.at <= at) where = f.name;
+    if (e.text.find(line) != std::string::npos) line = {};   // the message has it already
+    fprintf(stderr, "gpucc: error: asm %s%.*s: %s%s%.*s\n", where.empty() ? "outside of functions" : "in the function ", (int)where.size(), where.data(), e.text.c_str(),
+            line.empty() ? "" : ": ", (int)line.size(), line.data());
+    return false;
 }
 
 static inline std::string serialize_mini_subset_to_gas(

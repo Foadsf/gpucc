@@ -158,6 +158,7 @@ struct X64IrRec {
     __device__ __forceinline__ void ud2()   { emit_ir(IR_UD2); }
     __device__ __forceinline__ void asm_barrier() { emit_ir(IR_ASM_BARRIER); }
     __device__ __forceinline__ void inline_asm(uint32_t off, uint32_t len) {
+        cc_float = 0;
         emit_ir(IR_INLINE_ASM, 0, 0, ((uint64_t)len << 32) | (uint64_t)off);
     }
     __device__ __forceinline__ void clabel(uint32_t off, uint32_t len, uint32_t inline_id = 0) {
@@ -1026,8 +1027,9 @@ __global__ void k_arch_d_opt_regalloc(
 // ============================================================
 // Kernel D3: 32-Lane Warp-Cooperative Machine Code Lowering, for x86-64 (X64Asm) or AArch64 (A64Asm)
 // ============================================================
+#pragma nv_exec_check_disable   // the host also uses it, with A64Asm: see assemble_arm in host_asm_emit.hpp
 template <typename Asm>
-__device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& fm, Asm& a) {
+__host__ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& fm, Asm& a) {
     static const uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
     switch (o.op) {
             case IR_NOP:

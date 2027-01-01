@@ -55,6 +55,7 @@ struct MiniElfBuilder {
     std::unordered_map<std::string, uint32_t> sec_map;
     std::vector<MiniElfSym> syms;
     std::unordered_map<std::string, int32_t> sym_map;
+    uint16_t machine = 62;   // EM_X86_64, or 183 for AArch64
 
     MiniElfBuilder() {
         secs.emplace_back(); // index 0 = SHT_NULL
@@ -308,7 +309,7 @@ struct MiniElfBuilder {
         Elf64_Ehdr eh{};
         eh.e_ident[0] = 0x7f; eh.e_ident[1] = 'E'; eh.e_ident[2] = 'L'; eh.e_ident[3] = 'F';
         eh.e_ident[4] = 2; eh.e_ident[5] = 1; eh.e_ident[6] = 1;
-        eh.e_type = 1; eh.e_machine = 62; eh.e_version = 1;
+        eh.e_type = 1; eh.e_machine = machine; eh.e_version = 1;
         eh.e_shoff = shoff;
         eh.e_ehsize = sizeof(Elf64_Ehdr);
         eh.e_shentsize = sizeof(Elf64_Shdr);
@@ -656,6 +657,7 @@ struct FileSymbols {
     std::unordered_map<std::string, Def> defs;    // where the last pass saw them
     std::unordered_set<std::string> names;        // all labels
     std::unordered_set<std::string> global;       // global and weak: another file may define them as well
+    const std::unordered_set<std::string>* elsewhere = nullptr; // local names of the object that this one will be merged into
     const std::unordered_set<std::string>* commons = nullptr;   // .comm: the linker places them
     std::unordered_set<std::string> strong;       // global, not weak: jumps go straight there, as with GNU as without -mshared
     std::vector<uint8_t>* is_long = nullptr;      // by statement: jumps that do not reach with one byte
@@ -811,6 +813,9 @@ struct ExprParser {
         }
         return a;
     }
+    // All numbers are modulo 2^64.
+    static int64_t plus(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+    static int64_t minus(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
     AsmVal parse_add() {
         AsmVal a = parse_mul();
         while (ok) {
@@ -819,9 +824,9 @@ struct ExprParser {
                 p++;
                 AsmVal b = parse_mul();
                 bool unres = a.unresolved || b.unresolved;
-                if (a.kind == VK_ABS && b.kind == VK_ABS) { a.val += b.val; }
-                else if (a.kind != VK_ABS && b.kind == VK_ABS) { a.val += b.val; }
-                else if (a.kind == VK_ABS && b.kind != VK_ABS) { b.val += a.val; a = std::move(b); }
+                if (a.kind == VK_ABS && b.kind == VK_ABS) { a.val = plus(a.val, b.val); }
+                else if (a.kind != VK_ABS && b.kind == VK_ABS) { a.val = plus(a.val, b.val); }
+                else if (a.kind == VK_ABS && b.kind != VK_ABS) { b.val = plus(b.val, a.val); a = std::move(b); }
                 else { ok = false; return {}; }
                 a.unresolved = unres;
             } else if (p < s.size() && s[p] == '-') {
@@ -830,20 +835,20 @@ struct ExprParser {
                 bool unres = a.unresolved || b.unresolved;
                 if (unres && ctx.file) { a = {}; a.unresolved = true; continue; }   // the next pass knows
                 if (b.kind != VK_ABS) for (AsmVal* v : {&a, &b}) {   // distances inside the file are known, also of global names
-                    if (v->kind == VK_SYM_OFF && v->sec_idx && (v == &b || (b.kind != VK_ABS && a.sec_idx == b.sec_idx))) { v->kind = VK_SEC_OFF; v->val += v->def_off; }
+                    if (v->kind == VK_SYM_OFF && v->sec_idx && (v == &b || (b.kind != VK_ABS && a.sec_idx == b.sec_idx))) { v->kind = VK_SEC_OFF; v->val = plus(v->val, v->def_off); }
                 }
                 if (a.kind == VK_ABS && b.kind == VK_ABS) {
-                    a.val -= b.val;
+                    a.val = minus(a.val, b.val);
                 } else if (a.kind != VK_ABS && b.kind == VK_ABS) {
-                    a.val -= b.val;
+                    a.val = minus(a.val, b.val);
                 } else if (a.kind == VK_SEC_OFF && b.kind == VK_SEC_OFF && a.sec_idx == b.sec_idx) {
                     // Difference of two labels in the SAME section -> pure constant!
                     a.kind = VK_ABS;
-                    a.val = a.val - b.val;
+                    a.val = minus(a.val, b.val);
                     a.sec_idx = 0;
                 } else if (b.kind == VK_SEC_OFF && b.sec_idx == ctx.cur_sec && (ctx.file || b.val == (int64_t)ctx.cur_off)) {
                     // Subtraction of `.` (current section + current offset) -> PC-relative! Another place here differs from `.` by a constant.
-                    a.val += (int64_t)ctx.cur_off - b.val;
+                    a.val = plus(a.val, minus((int64_t)ctx.cur_off, b.val));
                     if (a.kind == VK_SEC_OFF)       { a.kind = VK_PCREL_SEC; }
                     else if (a.kind == VK_SYM_OFF)  { a.kind = VK_PCREL_SYM; }
                     else if (a.kind == VK_CLBL_OFF) { a.kind = VK_PCREL_CLBL; }
@@ -871,9 +876,11 @@ struct ExprParser {
                 char op = s[p++];
                 AsmVal b = parse_unary();
                 if (a.kind != VK_ABS || b.kind != VK_ABS) { ok = false; return {}; }
-                if (op == '*') a.val *= b.val;
-                else if (op == '/') { if (b.val == 0) { ok = false; return {}; } a.val /= b.val; }
-                else { if (b.val == 0) { ok = false; return {}; } a.val %= b.val; }
+                if (op == '*') a.val = (int64_t)((uint64_t)a.val * (uint64_t)b.val);
+                else if (b.val == 0) { ok = false; return {}; }
+                else if (b.val == -1) a.val = op == '/' ? minus(0, a.val) : 0;   // the smallest number has no opposite
+                else if (op == '/') a.val /= b.val;
+                else a.val %= b.val;
                 a.unresolved |= b.unresolved;
             } else break;
         }
@@ -886,7 +893,7 @@ struct ExprParser {
             p++;
             AsmVal v = parse_unary();
             if (v.kind != VK_ABS) { ok = false; return {}; }
-            v.val = -v.val;
+            v.val = minus(0, v.val);
             return v;
         }
         if (p < s.size() && s[p] == '~') {
@@ -1006,7 +1013,7 @@ struct ExprParser {
                     else if (ctx.file->global.count(key)) { v.sec_idx = it->second.sec; v.def_off = (int64_t)it->second.off; }
                     else { v.kind = VK_SEC_OFF; v.sec_idx = it->second.sec; v.val = (int64_t)it->second.off; }
                 } else if (ctx.file->names.count(key)) { if (!ctx.file->commons->count(key)) { v = {}; v.unresolved = true; } }
-                else if (key.compare(0, 2, ".L") == 0) ok = false;   // a local label that does not exist
+                else if (key.compare(0, 2, ".L") == 0 && !(ctx.file->elsewhere && ctx.file->elsewhere->count(key))) ok = false;   // a local label that does not exist
             }
             return v;
         }

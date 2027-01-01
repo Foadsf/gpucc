@@ -329,7 +329,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     if (opt.compile_flags & CF_AARCH64) {
         const char* wrong = opt.spirv >= 0 ? "choose one --target"
                           : !opt.compile_only ? "--target=aarch64-linux makes object files only so far; use -c"
-                          : cxx || in_asm || !opt.link_inputs.empty() ? "--target=aarch64-linux works for C only so far"
+                          : cxx || !opt.link_inputs.empty() ? "--target=aarch64-linux works for C and .s files only so far"
                           : opt.musl ? "the C library inside gpucc is for x86-64; use --sysroot for that of AArch64"
                           : opt.arch != ARCH_D_IR_PIPELINE ? "--target=aarch64-linux needs --arch=D"
                           : opt.unwind > 0 ? "no tables for exceptions and unwinding for AArch64 yet: leave out -fexceptions and -funwind-tables"
@@ -1540,7 +1540,7 @@ static bool assemble_inputs(const CliOpts& opt, std::vector<std::string>* objs, 
         make_obj_names(opt.inputs[i], opt.out_dir, i, stems[fast_stem(opt.inputs[i])] > 1, ".o", full, rel);
         if (opt.inputs.size() == 1 && !opt.out_file.empty() && opt.out_dir.empty()) full = opt.out_file;
         std::vector<uint8_t> obj;
-        if (!assemble_source_file(opt.inputs[i], obj)) return false;
+        if (!assemble_source_file(opt.inputs[i], obj, (opt.compile_flags & CF_AARCH64) != 0)) return false;
         if (!opt.emit_archive.empty()) { made.push_back(std::move(obj)); names.push_back(rel); continue; }
         std::ofstream f(full, std::ios::binary | std::ios::trunc);
         f.write((const char*)obj.data(), (std::streamsize)obj.size());
