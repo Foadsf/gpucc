@@ -4982,6 +4982,7 @@ struct ArchDPool {
             gpu_prefer_max_l1(k_arch_d_parse_to_ir<true, true>);
             gpu_prefer_max_l1(k_arch_d_opt_regalloc);
             gpu_prefer_max_l1(k_arch_d_lower_x86);
+            gpu_prefer_max_l1(k_arch_d_lower_a64);
         }
         if (!ev1) CUDA_CHECK(cudaEventCreate(&ev1));
     }
@@ -5164,7 +5165,7 @@ void gpu_build_multi_pch(
         e.compile_flags   = compile_flags;
         e.custom_secs     = (CustomSecRec*)out_pch.d_slab_csecs  + (size_t)k * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
         e.cdata_items     = (CustomDataItem*)out_pch.d_slab_cdata + (size_t)k * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
-        e.asm_text        = (char*)out_pch.d_slab_asmtxt       + (size_t)k * P_ASMTXT;  e.asm_text_cap    = P_ASMTXT;
+        e.asm_text        = compile_flags & CF_AARCH64 ? nullptr : (char*)out_pch.d_slab_asmtxt + (size_t)k * P_ASMTXT; e.asm_text_cap = P_ASMTXT;
         e.wave_src        = out_pch.pch_ts.d_src;
         e.pch_src         = out_pch.pch_ts.d_src;
     }
@@ -5389,7 +5390,8 @@ bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const
         if (e.decl_full & 4u) report(t, UINT32_MAX, "", "an array is larger than 2 GB");
         if (e.decl_full & 8u) report(t, UINT32_MAX, "", "a type or an initializer is nested too deeply");
         if (e.decl_full & 16u) report(t, UINT32_MAX, "", "too many asm statements outside functions");
-        if (e.decl_full & 32u) report(t, UINT32_MAX, "", "this code generator cannot compile asm statements outside functions; use --arch=D");
+        if (e.decl_full & 32u) report(t, UINT32_MAX, "", e.compile_flags & CF_AARCH64 ? "asm statements with instructions are not supported for AArch64 yet"
+                                                                                    : "this code generator cannot compile asm statements outside functions; use --arch=D");
         if (e.decl_full & 64u) report(t, UINT32_MAX, "", "too many functions");
         if (e.decl_full & 128u) report(t, UINT32_MAX, "", "an array outside of functions, or a member of a struct, has a length that is not constant");
         if (e.decl_full & 512u) report(t, UINT32_MAX, "", "the initial value of a static variable is not constant");
@@ -5518,7 +5520,7 @@ void gpu_run_backend_arch_d(
         e.compile_flags   = compile_flags;
         e.custom_secs     = d_all_csecs   + (size_t)t * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
         e.cdata_items     = d_all_cdata   + (size_t)t * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
-        e.asm_text        = d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU;     e.asm_text_cap    = MAX_ASM_TXT_TU;
+        e.asm_text        = compile_flags & CF_AARCH64 ? nullptr : d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU; e.asm_text_cap = MAX_ASM_TXT_TU;
         e.wave_src        = ts.d_src;
         e.pch_src         = pch_ts.d_src;
     }
@@ -6468,10 +6470,16 @@ void gpu_run_backend_arch_d(
 
     CUDA_CHECK(cudaEventRecord(P.ev0));
     if (total_funcs > 0) {
-        k_arch_d_lower_x86<<<warp_blocks, 128>>>(
-            d_jobs, d_vals_out, total_funcs, d_bumps + 5, d_ir_arena, d_meta, d_ir_to_byte,
-            d_code_arena, d_bumps + 2, CODE_ARENA_CAP,
-            d_reloc_arena, d_bumps + 3, RELOC_ARENA_CAP);
+        if (compile_flags & CF_AARCH64)
+            k_arch_d_lower_a64<<<warp_blocks, 128>>>(
+                d_jobs, d_vals_out, total_funcs, d_bumps + 5, d_ir_arena, d_meta, d_ir_to_byte,
+                d_code_arena, d_bumps + 2, CODE_ARENA_CAP,
+                d_reloc_arena, d_bumps + 3, RELOC_ARENA_CAP);
+        else
+            k_arch_d_lower_x86<<<warp_blocks, 128>>>(
+                d_jobs, d_vals_out, total_funcs, d_bumps + 5, d_ir_arena, d_meta, d_ir_to_byte,
+                d_code_arena, d_bumps + 2, CODE_ARENA_CAP,
+                d_reloc_arena, d_bumps + 3, RELOC_ARENA_CAP);
         if (enable_icf) {
             const TuEnv* d_pch_envs_ptr = use_pch ? (const TuEnv*)pch->d_pch_envs : nullptr;
             uint32_t icf_blocks = (total_funcs + 255u) / 256u;

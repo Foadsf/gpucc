@@ -78,6 +78,11 @@ extern char** environ;
 #else
 #define GPUCC_HOST_IS_TARGET 0
 #endif
+#if defined(__linux__) && defined(__aarch64__)
+#define GPUCC_HOST_IS_ARM 1     // the same for --target=aarch64-linux
+#else
+#define GPUCC_HOST_IS_ARM 0
+#endif
 
 namespace host_os {
 

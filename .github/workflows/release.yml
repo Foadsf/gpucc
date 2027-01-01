@@ -103,6 +103,21 @@ jobs:
       - uses: actions/upload-artifact@v7
         with: { name: 'out-linux-${{ matrix.name }}', path: out }
 
+  # A real ARM processor: programs for it by gpucc, linked and half compiled by its gcc
+  arm:
+    needs: executable
+    if: ${{ !cancelled() }}
+    name: code for AArch64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: bin-linux-aarch64, path: dist }
+      - run: |
+          chmod +x dist/*
+          sh scripts/arm.sh dist/gpucc-linux-aarch64 out
+
   windows:
     needs: executable
     if: ${{ !cancelled() }}
@@ -282,6 +297,7 @@ jobs:
           python3 scripts/fuzz_classes.py build-portable/gpucc 1 40 fuzz
           python3 scripts/fuzz_exceptions.py build-portable/gpucc 1 40 fuzz
           python3 scripts/fuzz_numbers.py build-portable/gpucc 1 40 fuzz
+          python3 scripts/fuzz_calls.py build-portable/gpucc 1 40 fuzz
 
   hpc:
     name: OpenMP, MPI, OpenCL, Vulkan and OpenGL programs
@@ -307,7 +323,7 @@ jobs:
           python3 scripts/fuzz_kernels.py dist/gpucc-linux-x86_64 ./kernels 1 12 fuzz-kernels
 
   publish:
-    needs: [executable, linux, windows, macos, freebsd, same-output, native, hpc]
+    needs: [executable, linux, arm, windows, macos, freebsd, same-output, native, hpc]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15

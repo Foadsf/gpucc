@@ -4204,6 +4204,7 @@ struct PpIfParser {
     const PpTuState*   st;   // non-null => direct zero-alloc macro-aware eval!
     const PpVfsShared* sh;
     bool               need_expand;
+    uint8_t            rules;
 
     __device__ void skip_ws() { while (p < n && is_space_ch((unsigned char)s[p])) p++; }
 
@@ -4232,8 +4233,8 @@ struct PpIfParser {
             return v;
         }
         if (uint16_t fl; s[p] == '\'' || text_prefix(s, p, n, fl)) {
-            const int64_t cv = read_character(s, p, n, fl);
-            return {cv, false};
+            const int64_t cv = read_character(s, p, n, fl, rules);
+            return {cv, (fl & TF_CHAR32) != 0};
         }
         if (is_digit_ch((unsigned char)s[p])) {
             uint64_t v = 0; bool is_u = false;
@@ -4315,7 +4316,7 @@ struct PpIfParser {
                 if (mid >= 0) {
                     const VfsMacroDef& m = sh->defs[st->macros[mid].def_id];
                     if (m.num_params < 0 && (m.flags & VMD_SIMPLE_INT)) {
-                        PpIfParser sub{sh->text + m.body_off, m.body_len, 0, nullptr, nullptr, false};
+                        PpIfParser sub{sh->text + m.body_off, m.body_len, 0, nullptr, nullptr, false, rules};
                         return sub.parse_expr(true);
                     }
                     if (m.num_params >= 0) {
@@ -4674,7 +4675,7 @@ __device__ __noinline__ int pp_if_eval_special_func(
 // Compact, L0 I-cache-resident (<4KB SASS!), register-cursor shunting-yard C99 #if evaluator!
 __device__ __noinline__ bool pp_eval_if_iterative(
     const PpTuState* st, const PpVfsShared* sh,
-    const char* expr, uint32_t expr_len, int64_t& out_val)
+    const char* expr, uint32_t expr_len, int64_t& out_val, uint8_t rules)
 {
     int64_t  vals[24];
     uint32_t is_u_mask = 0u;
@@ -4747,8 +4748,8 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                 continue;
             }
             if (uint16_t fl; c == '\'' || text_prefix(s, p, n, fl)) {
-                const int64_t cv = read_character(s, p, n, fl);
-                if (!push_val(cv, false)) return false;
+                const int64_t cv = read_character(s, p, n, fl, rules);
+                if (!push_val(cv, (fl & TF_CHAR32) != 0)) return false;
                 expect_val = false;
                 continue;
             }
@@ -5553,7 +5554,7 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
     }
     // Direct non-recursive, zero-alloc macro-aware evaluation (handles 99%+ of #if/#elif with ZERO recursion!)
     int64_t fast_val = 0;
-    if (pp_eval_if_iterative(&st, &sh, expr, expr_len, fast_val)) {
+    if (pp_eval_if_iterative(&st, &sh, expr, expr_len, fast_val, vfs.rules)) {
         if (p_dir_cnt) (*p_dir_cnt)++;
         return fast_val;
     }
@@ -5568,8 +5569,8 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
     if (ectx.painted && !out.overflow) out.len = pp_strip_paint(out.buf, out.len);
     uint32_t actual = (out.len < cap) ? out.len : ((cap > 0) ? (cap - 1) : 0);
     int64_t res = 0;
-    if (!pp_eval_if_iterative(nullptr, nullptr, exp_buf, actual, res)) {
-        PpIfParser p{exp_buf, actual, 0, nullptr, nullptr, false};
+    if (!pp_eval_if_iterative(nullptr, nullptr, exp_buf, actual, res, vfs.rules)) {
+        PpIfParser p{exp_buf, actual, 0, nullptr, nullptr, false, vfs.rules};
         res = p.parse_expr().val;
     }
     scr.restore(smark);
@@ -5595,7 +5596,7 @@ __device__ __noinline__ int64_t pp_eval_if_expr_track_mut(
     int64_t res = 0;
     if (!hit_mut) {
         uint32_t actual = (out.len < cap) ? out.len : ((cap > 0) ? (cap - 1) : 0);
-        PpIfParser p{exp_buf, actual, 0, nullptr, nullptr, false};
+        PpIfParser p{exp_buf, actual, 0, nullptr, nullptr, false, vfs.rules};
         res = p.parse_expr().val;
     }
     scr.restore(smark);
@@ -8041,6 +8042,7 @@ struct IfBcCompiler {
     uint32_t    cnt;
     uint32_t    cap;
     bool        ok;
+    uint8_t     rules;
 
     __device__ void skip_ws() {
         while (p < end) {
@@ -8098,8 +8100,8 @@ struct IfBcCompiler {
             return;
         }
         if (uint16_t fl; c == '\'' || text_prefix(data, p, end, fl)) {
-            const int64_t cv = read_character(data, p, end, fl);
-            emit(IBC_PUSH_INT, 0u, (uint64_t)cv);
+            const int64_t cv = read_character(data, p, end, fl, rules);
+            emit(IBC_PUSH_INT, fl & TF_CHAR32 ? 1u : 0u, (uint64_t)cv);
             return;
         }
         if (is_digit_ch(c)) {
@@ -8370,7 +8372,7 @@ __global__ void k_vfs_compile_ifs(
     if (d.arg_len == 0 || d.arg_off + d.arg_len > vfs.data_size) return;
 
     IfBcInst tmp[48];
-    IfBcCompiler comp{vfs.d_data, d.arg_off, d.arg_off + d.arg_len, tmp, 0u, 47u, true};
+    IfBcCompiler comp{vfs.d_data, d.arg_off, d.arg_off + d.arg_len, tmp, 0u, 47u, true, vfs.rules};
     comp.parse_expr(0);
     comp.skip_ws();
     if (!comp.ok || comp.p != comp.end || comp.cnt == 0) return;

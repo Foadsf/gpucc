@@ -1,6 +1,7 @@
 #pragma once
 #include "common.cuh"
 #include "gpu_x86_enc.cuh"
+#include "gpu_a64_enc.cuh"
 #include "gpu_types.cuh"
 
 // ============================================================
@@ -164,6 +165,10 @@ __device__ __forceinline__ void elf_write_rela_64(
     dst64[0] = r_offset;
     dst64[1] = r_info;
     dst64[2] = (uint64_t)r_addend;
+}
+
+__device__ __forceinline__ uint64_t elf_reloc_type(const TuEnv& env, uint8_t type) {
+    return (env.compile_flags & CF_AARCH64) ? a64_elf_reloc(type) : type;
 }
 
 __device__ __forceinline__ void elf_resolve_reloc(
@@ -780,7 +785,7 @@ static __global__ void k_elf_emit_tus(
         eh->e_ident[0] = 0x7F; eh->e_ident[1] = 'E'; eh->e_ident[2] = 'L'; eh->e_ident[3] = 'F';
         eh->e_ident[4] = 2; eh->e_ident[5] = 1; eh->e_ident[6] = 1;
         eh->e_type      = 1;  // ET_REL
-        eh->e_machine   = 62; // EM_X86_64
+        eh->e_machine   = (env.compile_flags & CF_AARCH64) ? 183 : 62; // EM_AARCH64, EM_X86_64
         eh->e_version   = 1;
         eh->e_shoff     = s_shdr_off;
         eh->e_ehsize    = sizeof(Elf64_Ehdr_Dev);
@@ -933,7 +938,7 @@ static __global__ void k_elf_emit_tus(
                     uint32_t esym = 0u; int64_t add = 0;
                     elf_resolve_reloc(rr, sym_map, esym, add);
                     elf_write_rela_64(rdst, k, (uint64_t)(fj.text_sec_off + rr.offset),
-                                      ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
+                                      ((uint64_t)esym << 32) | elf_reloc_type(env, rr.type), add);
                 }
                 if (is_cust && tid == 0u) {
                     uint32_t cidx = fsec - SEC_FIRST_CUSTOM;
@@ -955,7 +960,7 @@ static __global__ void k_elf_emit_tus(
             uint32_t esym = 0u; int64_t add = 0;
             elf_resolve_reloc(rr, sym_map, esym, add);
             elf_write_rela_64(rdata, k, (uint64_t)rr.offset,
-                              ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
+                              ((uint64_t)esym << 32) | elf_reloc_type(env, rr.type), add);
         }
     } else if (ndr > 0u) {
         uint32_t rdpos = 0u;
@@ -993,11 +998,11 @@ static __global__ void k_elf_emit_tus(
                 elf_resolve_reloc(rr, sym_map, esym, add);
                 if (is_std) {
                     elf_write_rela_64(rdata, rdpos + std_ex, (uint64_t)rr.offset,
-                                      ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
+                                      ((uint64_t)esym << 32) | elf_reloc_type(env, rr.type), add);
                 } else {
                     Elf64_Rela_Dev* rcd = (Elf64_Rela_Dev*)(out + s_crela_off[cidx]);
                     elf_write_rela_64(rcd, s_dr_pos[tid], (uint64_t)rr.offset,
-                                      ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
+                                      ((uint64_t)esym << 32) | elf_reloc_type(env, rr.type), add);
                 }
             }
             rdpos += std_tot;
@@ -1060,7 +1065,7 @@ static __global__ void k_elf_emit_funcs(
                 uint32_t esym = 0u; int64_t add = 0;
                 elf_resolve_reloc(rr, sym_map, esym, add);
                 elf_write_rela_64(rdst, k, (uint64_t)(fj.text_sec_off + rr.offset),
-                                  ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
+                                  ((uint64_t)esym << 32) | elf_reloc_type(env, rr.type), add);
             }
         }
     }

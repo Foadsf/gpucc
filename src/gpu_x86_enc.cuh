@@ -54,6 +54,8 @@ enum RelocTargetKind : uint8_t {
     REL_MARK   = 4  // no symbol
 };
 
+enum JumpKind : uint8_t { JUMP_ALWAYS, JUMP_IF, JUMP_LABEL };
+
 struct RelocRec {
     uint32_t offset;      // byte offset within function code (or .data / custom section)
     uint32_t target_id;   // sym_id or section offset
@@ -63,6 +65,9 @@ struct RelocRec {
     uint8_t  src_sec;     // 0/.data=default, >=5 = custom section index (section - 5)
     uint8_t  pad;
 };
+
+// Conditions in the intermediate code have this bit after a comparison of floating-point numbers. It matters to gpu_a64_enc.cuh.
+static constexpr uint8_t CC_FLOAT = 0x10;
 
 struct X64Asm {
     static constexpr bool TEXT_ASM = false; // asm statements only as machine code, see try_encode_simple_asm()
@@ -74,6 +79,11 @@ struct X64Asm {
     uint32_t  max_relocs;
     bool      overflow;
 
+    static constexpr uint8_t CC_MASK = 15;
+    __device__ static __forceinline__ X64Asm at(uint8_t* buf, uint32_t pos, uint32_t cap, RelocRec* relocs, uint32_t num_relocs, uint32_t max_relocs, uint32_t) {
+        return {buf, pos, cap, relocs, num_relocs, max_relocs, false};
+    }
+
     __device__ __forceinline__ void emit8(uint8_t b) {
         if (pos < cap) buf[pos] = b;
         else overflow = true;
@@ -83,6 +93,7 @@ struct X64Asm {
         if (seg == 1) emit8(0x65);
         else if (seg == 2) emit8(0x64);
     }
+    __device__ __forceinline__ void ordered() {}
     __device__ __forceinline__ void emit16(uint16_t v) {
         emit8((uint8_t)(v & 0xFF));
         emit8((uint8_t)((v >> 8) & 0xFF));
@@ -150,6 +161,7 @@ struct X64Asm {
     }
 
     // ---- Basic control / stack ----
+    __device__ __forceinline__ void frame(uint32_t size) { if (size != 0) { rex(true, 0, 0, RSP); emit8(0x81); modrm(3, 5, RSP); emit32(size); } }
     __device__ __forceinline__ void nop() { emit8(0x90); }
     __device__ __forceinline__ void ud2() { emit8(0x0F); emit8(0x0B); }
     __device__ __forceinline__ void asm_barrier() {}
@@ -390,6 +402,12 @@ struct X64Asm {
         int32_t rel = (int32_t)target_pos - (int32_t)(disp_at + 4);
         patch32(disp_at, (uint32_t)rel);
     }
+    // Writes the distance into the jump or label address at `at`. Returns false if it is too far.
+    __device__ __forceinline__ bool link(JumpKind kind, uint32_t at, uint32_t target) {
+        patch_branch(at + (kind == JUMP_ALWAYS ? 1u : kind == JUMP_IF ? 2u : 3u), target);
+        return true;
+    }
+    __device__ __forceinline__ void land(uint32_t minus_frame) { const uint32_t at = eh_land(); patch32(at, minus_frame); }
     // For exceptions, see host_eh.hpp: a place in the code with a number, and rsp back to the end of the frame
     __device__ __forceinline__ void eh_mark(uint32_t n) { add_reloc(pos, 0, (int32_t)n, R_X86_64_NONE, REL_MARK); }
     __device__ __forceinline__ uint32_t eh_land() { emit8(0x48); emit8(0x8D); emit8(0xA5); emit32(0); return pos - 4; }   // lea rsp, [rbp + patched]

@@ -17,7 +17,7 @@ and 3 must be identical byte for byte, for each target, and the test suites must
 | Assembler | yes, for x86-64, also for files (`.s`) | files that need the preprocessor (`.S`) or macros |
 | Linker | yes, for static programs (`src/host_link.hpp`) | the system's `cc` for programs with shared libraries |
 | C library | yes, musl 1.2.5 from its source (`scripts/musl.sh`) | glibc or that of the system, where there is one, unless `-mmusl` asks for the one inside gpucc |
-| Processors | x86-64 | the releases for ARM, RISC-V and PowerPC come from zig, and there gpucc still makes x86-64 code |
+| Processors | x86-64; for AArch64 the object files of C | linking for AArch64, and its assembler and C library; the releases for ARM, RISC-V and PowerPC come from zig, and there gpucc still makes x86-64 code |
 | File formats | ELF | PE (Windows) and Mach-O (macOS) come from zig |
 
 ## Steps
@@ -47,8 +47,10 @@ Each step ends with something that can be checked, and is useful alone.
    bytes. The CI checks all this, and that gpucc writes the same programs on every system it runs on.
    OpenMP programs find their runtime there too, `openmp.c`, in place of GCC's `libgomp`.
    Still open: real x87 `long double` is missing.
-4. **More processors:** AArch64 first, then RISC-V 64 and PowerPC 64. The intermediate code of generator D is the place
-   to start from. *Check: the test suites under QEMU, and the three stages for each.*
+4. **More processors:** AArch64 first, then RISC-V 64 and PowerPC 64.
+   AArch64, first part, **done**: `gpucc --target=aarch64-linux -c` compiles C, from the intermediate code of generator D. `scripts/arm.sh`
+   tests it on an ARM computer in the CI. Next: an assembler for ARM, also for `asm` statements, which musl and the OpenMP runtime need; then
+   the linker; then C++ with its exceptions. *Check: the test suites on ARM, and the three stages for each processor.*
 5. **More systems:** PE with import tables for Windows, Mach-O with a signature for macOS, FreeBSD. *Check: the tests under
    Wine and Darling, as in the CI today.*
 6. **Releases made by gpucc alone.** The CI builds every file from one gpucc and compares it with the stage before.

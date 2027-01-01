@@ -91,7 +91,7 @@ int main(void)
     CHECK(strtol("99999999999999999999", NULL, 10) == LONG_MAX && errno == ERANGE);
     if (setjmp(env) == 0) { jumped = 1; longjmp(env, 7); }
     CHECK(jumped == 1);
-    CHECK((char)200 < 0 && sizeof(long) == 8 && offsetof(struct node, right) == 16);
+    CHECK(((char)200 < 0) == (CHAR_MIN < 0) && sizeof(long) == 8 && offsetof(struct node, right) == 16);
     if (!failed) puts("run: all checks passed");
     return failed;
 }

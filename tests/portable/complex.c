@@ -59,6 +59,9 @@ static void special(void) {
     z = CMPLX(inf, 2.0) * 2.0; CHECK(IS(z, inf, 4));
     // an infinity stays one (annex G)
     z = CMPLX(inf, inf) * CMPLX(1.0, 1.0); CHECK(isinf(creal(z)) || isinf(cimag(z)));
+    volatile float none = NAN, half = 0.5f;
+    F lost = CMPLXF(0.0f, half) * CMPLXF(none, none);
+    CHECK(isnan(crealf(lost)) && isnan(cimagf(lost)));
     z = CMPLX(inf, NAN) * CMPLX(2.0, 1.0); CHECK(isinf(creal(z)) || isinf(cimag(z)));
     z = CMPLX(1.0, 1.0) / (zero * I); CHECK(isinf(creal(z)) || isinf(cimag(z)));
     z = CMPLX(1.0, 1.0) / CMPLX(inf, inf); CHECK(IS(z, 0, 0));

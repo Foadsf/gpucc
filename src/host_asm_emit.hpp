@@ -981,9 +981,9 @@ static inline bool assemble_mini_funcs_inproc(
                 case IR_SHL_I64:  enc.shift_i64(4, o.r1, o.r2); break;
                 case IR_SHR_I64:  enc.shift_i64(5, o.r1, o.r2); break;
                 case IR_SAR_I64:  enc.shift_i64(7, o.r1, o.r2); break;
-                case IR_SETCC:    enc.setcc(o.r1, o.r2); break;
+                case IR_SETCC:    enc.setcc(o.r1 & 15, o.r2); break;
                 case IR_JMP:      enc.jmp_rel32(); break;
-                case IR_JCC:      enc.jcc_rel32(o.r1); break;
+                case IR_JCC:      enc.jcc_rel32(o.r1 & 15); break;
                 case IR_CALL_SYM: enc.call_sym(elf.intern_sym(sv_from_packed(o.imm))); break;
                 case IR_CALL_R64: enc.call_r64(o.r1); break;
                 case IR_REP_MOVSB: enc.rep_movsb(); break;

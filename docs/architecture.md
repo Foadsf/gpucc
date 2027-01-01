@@ -48,7 +48,12 @@ During development we implemented four GPU backend architectures to study parall
 1. **D0 — Declaration Pass & Dead-Function BFS (`src/gpu_decl_pass.cuh`)**: Builds types, struct/bitfield layouts, global initializers, custom ELF sections, and weak/alias bindings, then runs GPU-parallel BFS to prune unreachable `static inline` functions before codegen.
 2. **D1 — Parse to IR (`src/gpu_func_codegen.cuh`)**: Zero-divergence work-stealing parser emitting a compact 16-byte `IrOp` arena (`128-bit` stores). Giant functions split `switch` arms across parallel GPU workers.
 3. **D2 — IR Peepholes & Register Allocation (`src/gpu_ir.cuh`)**: Push/pop elimination, immediate-RHS folding, compare-branch fusion, and loop-weighted callee-saved register allocation (`RBX`, `R12–R15`).
-4. **D3 — x86-64 Lowering (`src/gpu_x86_enc.cuh`)**: Encodes x86-64 + SSE2 (or `-mno-sse` / `-mcmodel=kernel`) machine code directly on GPU.
+4. **D3 — Lowering (`src/gpu_x86_enc.cuh`, `src/gpu_a64_enc.cuh`)**: Encodes x86-64 + SSE2 (or `-mno-sse` / `-mcmodel=kernel`) or AArch64 machine code directly on GPU.
+
+   The intermediate code names x86 registers for both processors. For AArch64, `A64Asm` maps them to ARM's so that arguments are where its
+   ABI wants them, and writes one to a few instructions for each operation. D1 makes other intermediate code for it only where the calling
+   conventions differ: calls, parameters, results and `va_list`. Conditions after a comparison of floating-point numbers
+   carry a mark (`CC_FLOAT`), because ARM has other flags then.
 5. **D4 — Parallel GPU ELF64 Emission (`src/gpu_elf.cuh`)**: Builds relocatable ELF64 `.o` buffers in parallel on GPU, transfers them via double-buffered pinned D2H, and writes to disk asynchronously (or directly to a GNU `ar` archive via `--emit-archive`).
 
 ---
@@ -100,6 +105,7 @@ src/
 ├── gpu_syntax.cuh          # Syntax check of whole files, with messages
 ├── gpu_ir.cuh              # 16-byte IrOp IR, peephole optimizer & regalloc
 ├── gpu_x86_enc.cuh         # x86-64 / SSE2 / kernel-model machine-code encoder
+├── gpu_a64_enc.cuh         # The same interface for AArch64
 ├── gpu_elf.cuh             # Parallel GPU ELF64 .o emitter
 ├── arch_cxx.cu             # C++ to C, with gpu_cxx.cuh and gpu_cxx_{decl,expr,stmt,eval,emit,virtual,throw,kernel}.cuh; host_cxx.hpp starts it
 ├── arch_spirv.cu           # OpenCL C to SPIR-V, with gpu_spirv.cuh, gpu_spirv_builtins.cuh and gpu_spirv_sycl.cuh

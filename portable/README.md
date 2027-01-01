@@ -17,7 +17,7 @@ headers, a C library for the target, its linker and assembler, and the OpenCL de
 | macOS 11 or newer | AArch64, x86-64, or both in one file | x86-64: [Darling](https://www.darlinghq.org) on Linux. AArch64: **never run**, only file format and signature are checked |
 | FreeBSD 14 | x86-64 | FreeBSD 14.4 |
 
-**gpucc always generates code for x86-64 Linux.** Elsewhere it is a cross-compiler. All of them must write
+**gpucc generates code for x86-64 Linux**, and with [`--target=aarch64-linux`](#64-bit-arm) object files for ARM. Elsewhere it is a cross-compiler. All of them must write
 byte for byte the same object files, and CI compares them.
 
 * **`gpucc hello.c -o hello` works everywhere, with nothing else installed** (built from the source; the files of 0.2.0 need a
@@ -280,6 +280,29 @@ constructors with priorities, tables for debuggers.
 
 `--emit-archive lib.a` puts all objects of a compilation into one archive, with the index that linkers want, so `ar` is not
 needed either.
+
+## 64-bit ARM
+
+```sh
+gpucc --target=aarch64-linux -c program.c                          # anywhere; on ARM with the headers of the system
+aarch64-linux-gnu-gcc program.o -lm -pthread -o program            # or cc on ARM
+```
+
+`--target=aarch64-linux` makes object files for Linux on AArch64 (ARMv8.0 and newer), from all of C that gpucc knows, complex
+numbers, `__int128`, atomics, thread-local variables and OpenMP (with the `libgomp` of the linking compiler) included. They follow the
+ABI, AAPCS64, so they link with objects of gcc and clang. As on every ARM Linux, plain `char` and `wchar_t` are unsigned;
+`-fsigned-char` changes the first. The code can go into position-independent programs.
+
+The headers come from `--sysroot=DIR`, else on ARM from the system, and on other computers from a cross compiler in
+`/usr/aarch64-linux-gnu`.
+
+Not there yet, and refused with a message: linking, C++, `-fexceptions` and unwind tables, `asm` with instructions in it, `.s` files,
+and the C library inside gpucc.
+`long double` is calculated as `double`, as everywhere in gpucc, and must not go to functions by another compiler.
+
+`scripts/arm.sh` tests it, on an ARM computer or with QEMU: the C test suites, programs of which gpucc compiles one half and another
+compiler the other, and random ones. `scripts/fuzz_calls.py` makes functions with random parameters for that; it also tests
+x86-64. SQLite and Lua give the same output as on x86-64.
 
 ## Assembly language
 

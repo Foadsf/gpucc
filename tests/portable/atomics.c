@@ -97,6 +97,39 @@ static void *work(void *arg) {
     }
     return 0;
 }
+// What another thread sees of two objects. Processors of x86 keep this order by themselves, those of ARM only if they are told to.
+enum { TRIALS = 200000 };
+static atomic_int ready, store1[TRIALS], store2[TRIALS]; static _Atomic double level; static int store3[TRIALS], store4[TRIALS];
+static int note[TRIALS * 2], wrong_note, seen1[TRIALS], seen2[TRIALS], seen3[TRIALS], seen4[TRIALS], start_line;
+static void meet(void) { const int n = __atomic_fetch_add(&start_line, 1, __ATOMIC_SEQ_CST); while (__atomic_load_n(&start_line, __ATOMIC_ACQUIRE) < n / 2 * 2 + 2) ; }
+static void *first(void *arg) {
+    meet();
+    for (int i = 0; i < TRIALS; i++) { note[i * 2] = i + 1; if (i & 1) ready = i + 1; else atomic_store_explicit(&ready, i + 1, memory_order_release); }
+    meet();
+    for (int i = 0; i < TRIALS; i++) { note[i * 2] = i + 2; atomic_store_explicit(&level, i + 1, memory_order_release); }
+    meet();
+    for (int i = 0; i < TRIALS; i++) { atomic_store(&store1[i], 1); seen1[i] = store2[i]; }
+    meet();
+    for (int i = 0; i < TRIALS; i++) { __sync_fetch_and_add(&store3[i], 1); seen3[i] = *(volatile int *)&store4[i]; }
+    return 0;
+}
+static void *second(void *arg) {
+    meet();
+    for (int n = 0; n < TRIALS; ) { n = ready; if (n > 0 && note[(n - 1) * 2] != n) wrong_note++; }
+    meet();
+    for (int n = 0; n < TRIALS; ) { n = (int)level; if (n > 0 && note[(n - 1) * 2] != n + 1) wrong_note++; }
+    meet();
+    for (int i = 0; i < TRIALS; i++) { store2[i] = 1; seen2[i] = atomic_load(&store1[i]); }
+    meet();
+    for (int i = 0; i < TRIALS; i++) { CHECK(__sync_bool_compare_and_swap(&store4[i], 0, 1)); seen4[i] = *(volatile int *)&store3[i]; }
+    return 0;
+}
+static void order(void) {
+    pthread_t a, b; int both = 0, both_sync = 0;
+    CHECK(pthread_create(&a, 0, first, 0) == 0); CHECK(pthread_create(&b, 0, second, 0) == 0); pthread_join(a, 0); pthread_join(b, 0);
+    for (int i = 0; i < TRIALS; i++) { both += !seen1[i] && !seen2[i]; both_sync += !seen3[i] && !seen4[i]; }
+    CHECK(wrong_note == 0); CHECK(both == 0); CHECK(both_sync == 0);
+}
 static void threads(void) {
     pthread_t t[THREADS];
     for (long i = 0; i < THREADS; i++) CHECK(pthread_create(&t[i], 0, work, (void *)i) == 0);
@@ -106,7 +139,7 @@ static void threads(void) {
 }
 
 int main(void) {
-    operators(); objects(); functions(); threads();
+    operators(); objects(); functions(); threads(); order();
     printf("atomics: %d checks, %d failed\n", checks, bad);
     return bad != 0;
 }

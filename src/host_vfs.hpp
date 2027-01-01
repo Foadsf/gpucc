@@ -413,6 +413,7 @@ struct HostVfsBuilder {
     }
 
     // Built in build_host(), uploaded in upload_to_gpu()
+    uint8_t rules = 0;  // CharRules
     std::vector<VfsLookupSlot> built_htab;
     uint32_t built_hash_cap = 0;
     std::vector<uint32_t> built_inc_off;
@@ -488,16 +489,20 @@ struct HostVfsBuilder {
     }
 
     // C library headers for x86-64 Linux: from --sysroot, or from this machine, where another one has them for a cross compiler
-    static std::vector<std::string> system_inc_dirs(const std::string& sysroot) {
+    static std::vector<std::string> system_inc_dirs(const std::string& sysroot, bool arm = false) {
+        if (arm && sysroot.empty() && !GPUCC_HOST_IS_ARM) {
+            if (has_stdio({"/usr/aarch64-linux-gnu/include"})) return {"/usr/aarch64-linux-gnu/include"};
+            return {};
+        }
         if (embedded::is_path(sysroot)) return {sysroot + "/include"};
         std::string root = sysroot;
         while (!root.empty() && root.back() == '/') root.pop_back();
         std::vector<std::string> dirs;
-        if (root.empty() && !GPUCC_HOST_IS_TARGET) {
+        if (root.empty() && !arm && !GPUCC_HOST_IS_TARGET) {
             if (has_stdio({"/usr/x86_64-linux-gnu/include"})) dirs.push_back("/usr/x86_64-linux-gnu/include");
             return dirs;
         }
-        for (const char* d : {"/usr/include/x86_64-linux-gnu", "/usr/include"})
+        for (const char* d : {arm ? "/usr/include/aarch64-linux-gnu" : "/usr/include/x86_64-linux-gnu", "/usr/include"})
             if (dir_exists(root + d)) dirs.push_back(root + d);
         if (!root.empty() && !has_stdio(dirs) && has_stdio({root + "/include"})) return {root + "/include"};   // as scripts/musl.sh makes it
         return dirs;
@@ -1760,6 +1765,7 @@ struct HostVfsBuilder {
         DaemonVfsCache* dcache = nullptr,
         const std::string& sysroot = "")
     {
+        rules = char_rules(compile_flags);
         daemon_cache = host_omp::enabled() || host_cxx::enabled() ? nullptr : dcache;  // it keeps files as they are on the disk
         close_inc_dir_fds();
         cur_data_off = 0;
@@ -1772,7 +1778,7 @@ struct HostVfsBuilder {
         inc_dirs.clear();
         for (auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
         inc_dirs.push_back(norm_path(builtin_inc_dir));
-        if (!nostdinc) for (const std::string& d : system_inc_dirs(sysroot)) inc_dirs.push_back(norm_path(make_abs(d)));
+        if (!nostdinc) for (const std::string& d : system_inc_dirs(sysroot, (compile_flags & CF_AARCH64) != 0)) inc_dirs.push_back(norm_path(make_abs(d)));
         inc_dir_fds.resize(inc_dirs.size(), -1);
         for (size_t k = 0; k < inc_dirs.size(); k++) {
             inc_dir_fds[k] = ::open(inc_dirs[k].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1804,12 +1810,28 @@ struct HostVfsBuilder {
                   "#define cl_khr_global_int32_extended_atomics 1\n"
                   "#define cl_khr_local_int32_base_atomics 1\n"
                   "#define cl_khr_local_int32_extended_atomics 1\n";
-        else pd +=
+        else {
+            const bool arm = (compile_flags & CF_AARCH64) != 0;
+            pd += arm ?
+                "#define __aarch64__ 1\n"
+                "#define __AARCH64EL__ 1\n"
+                "#define __ARM_64BIT_STATE 1\n"
+                "#define __ARM_ARCH 8\n"
+                "#define __ARM_ARCH_8A 1\n"
+                "#define __ARM_ARCH_ISA_A64 1\n"
+                "#define __ARM_ARCH_PROFILE 65\n"
+                "#define __ARM_PCS_AAPCS64 1\n"
+                "#define __ARM_SIZEOF_WCHAR_T 4\n"
+                "#define __ARM_SIZEOF_MINIMAL_ENUM 4\n"
+                "#define __WCHAR_TYPE__ unsigned int\n"
+                :
+                "#define __x86_64__ 1\n"
+                "#define __x86_64 1\n"
+                "#define __amd64__ 1\n"
+                "#define __amd64 1\n"
+                "#define __WCHAR_TYPE__ int\n";
+            pd +=
             "#define __GPUCC__ 1\n"
-            "#define __x86_64__ 1\n"
-            "#define __x86_64 1\n"
-            "#define __amd64__ 1\n"
-            "#define __amd64 1\n"
             "#define __LP64__ 1\n"
             "#define _LP64 1\n"
             "#define __linux__ 1\n"
@@ -1844,7 +1866,6 @@ struct HostVfsBuilder {
             "#define __LONG_LONG_MAX__ 9223372036854775807LL\n"
             "#define __SIZE_TYPE__ unsigned long\n"
             "#define __PTRDIFF_TYPE__ long\n"
-            "#define __WCHAR_TYPE__ int\n"
             "#define __WINT_TYPE__ unsigned int\n"
             "#define __INTMAX_TYPE__ long\n"
             "#define __UINTMAX_TYPE__ unsigned long\n"
@@ -1859,6 +1880,7 @@ struct HostVfsBuilder {
             "#define __UINT32_TYPE__ unsigned int\n"
             "#define __UINT64_TYPE__ unsigned long\n"
             "#define static_assert _Static_assert\n";
+        }
         {
             // SOURCE_DATE_EPOCH: https://reproducible-builds.org/specs/source-date-epoch/
             const char* epoch = getenv("SOURCE_DATE_EPOCH");
@@ -1891,30 +1913,30 @@ struct HostVfsBuilder {
             "#define __atomic_is_lock_free(n,p) ((n)==1||(n)==2||(n)==4||(n)==8)\n"
             "#define __atomic_fetch_add(p,v,m) __gpucc_atomic(10,p,v)\n"
             "#define __atomic_add_fetch(p,v,m) __gpucc_atomic(11,p,v)\n"
-            "#define __sync_fetch_and_add(p,v,...) __gpucc_atomic(10,p,v)\n"
-            "#define __sync_add_and_fetch(p,v,...) __gpucc_atomic(11,p,v)\n"
+            "#define __sync_fetch_and_add(p,v,...) __gpucc_atomic(74,p,v)\n"
+            "#define __sync_add_and_fetch(p,v,...) __gpucc_atomic(75,p,v)\n"
             "#define __atomic_fetch_sub(p,v,m) __gpucc_atomic(12,p,v)\n"
             "#define __atomic_sub_fetch(p,v,m) __gpucc_atomic(13,p,v)\n"
-            "#define __sync_fetch_and_sub(p,v,...) __gpucc_atomic(12,p,v)\n"
-            "#define __sync_sub_and_fetch(p,v,...) __gpucc_atomic(13,p,v)\n"
+            "#define __sync_fetch_and_sub(p,v,...) __gpucc_atomic(76,p,v)\n"
+            "#define __sync_sub_and_fetch(p,v,...) __gpucc_atomic(77,p,v)\n"
             "#define __atomic_fetch_and(p,v,m) __gpucc_atomic(14,p,v)\n"
             "#define __atomic_and_fetch(p,v,m) __gpucc_atomic(15,p,v)\n"
-            "#define __sync_fetch_and_and(p,v,...) __gpucc_atomic(14,p,v)\n"
-            "#define __sync_and_and_fetch(p,v,...) __gpucc_atomic(15,p,v)\n"
+            "#define __sync_fetch_and_and(p,v,...) __gpucc_atomic(78,p,v)\n"
+            "#define __sync_and_and_fetch(p,v,...) __gpucc_atomic(79,p,v)\n"
             "#define __atomic_fetch_or(p,v,m) __gpucc_atomic(16,p,v)\n"
             "#define __atomic_or_fetch(p,v,m) __gpucc_atomic(17,p,v)\n"
-            "#define __sync_fetch_and_or(p,v,...) __gpucc_atomic(16,p,v)\n"
-            "#define __sync_or_and_fetch(p,v,...) __gpucc_atomic(17,p,v)\n"
+            "#define __sync_fetch_and_or(p,v,...) __gpucc_atomic(80,p,v)\n"
+            "#define __sync_or_and_fetch(p,v,...) __gpucc_atomic(81,p,v)\n"
             "#define __atomic_fetch_xor(p,v,m) __gpucc_atomic(18,p,v)\n"
             "#define __atomic_xor_fetch(p,v,m) __gpucc_atomic(19,p,v)\n"
-            "#define __sync_fetch_and_xor(p,v,...) __gpucc_atomic(18,p,v)\n"
-            "#define __sync_xor_and_fetch(p,v,...) __gpucc_atomic(19,p,v)\n"
+            "#define __sync_fetch_and_xor(p,v,...) __gpucc_atomic(82,p,v)\n"
+            "#define __sync_xor_and_fetch(p,v,...) __gpucc_atomic(83,p,v)\n"
             "#define __atomic_fetch_nand(p,v,m) __gpucc_atomic(20,p,v)\n"
             "#define __atomic_nand_fetch(p,v,m) __gpucc_atomic(21,p,v)\n"
-            "#define __sync_fetch_and_nand(p,v,...) __gpucc_atomic(20,p,v)\n"
-            "#define __sync_nand_and_fetch(p,v,...) __gpucc_atomic(21,p,v)\n"
-            "#define __sync_val_compare_and_swap(p,o,n,...) __gpucc_atomic(4,p,o,n)\n"
-            "#define __sync_bool_compare_and_swap(p,o,n,...) __gpucc_atomic(5,p,o,n)\n"
+            "#define __sync_fetch_and_nand(p,v,...) __gpucc_atomic(84,p,v)\n"
+            "#define __sync_nand_and_fetch(p,v,...) __gpucc_atomic(85,p,v)\n"
+            "#define __sync_val_compare_and_swap(p,o,n,...) __gpucc_atomic(68,p,o,n)\n"
+            "#define __sync_bool_compare_and_swap(p,o,n,...) __gpucc_atomic(69,p,o,n)\n"
             "#define __sync_lock_test_and_set(p,v,...) __gpucc_atomic(1,p,v)\n"
             "#define __sync_lock_release(p,...) __gpucc_atomic(6,p,0,3)\n"
             "#define __sync_synchronize(...) __gpucc_atomic(2)\n"
@@ -2110,6 +2132,7 @@ struct HostVfsBuilder {
         CUDA_CHECK(cudaMemcpy(d_slab, upload_ptr, upload_total_bytes, cudaMemcpyHostToDevice));
 
         out_vfs.d_data    = d_slab;
+        out_vfs.rules     = rules;
         out_vfs.d_paths   = d_slab + off_paths;
         out_vfs.d_files   = (VfsFileEntry*)(d_slab + off_files);
         out_vfs.d_hash    = (VfsLookupSlot*)(d_slab + off_hash);
