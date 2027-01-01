@@ -28,7 +28,8 @@ byte for byte the same object files, and CI compares them.
 * With the machine's library, programs use its shared libraries, and its `cc`, `gcc` or `clang` links them; `-static` makes
   gpucc link. `GPUCC_CC` names another compiler to link with, `GPUCC_AS` another assembler, which only unusual
   inline assembly needs.
-* Not with the library inside: `-fopenmp`, which needs GCC's `libgomp`, and shared libraries, such as those of OpenCL and Vulkan.
+* With the library inside, `-fopenmp` uses gpucc's own [runtime library](#openmp-at-run-time). Shared libraries, such as those of OpenCL and
+  Vulkan, do not work with it.
 * `gpucc --licenses` shows the licenses of gpucc and musl. Programs with musl in them have to pass on its notice.
 * The macOS files have an ad-hoc signature, the Windows files none. Both systems may ask before they start a downloaded program.
 * The daemon needs Unix sockets and is not available on Windows. CI does not test it.
@@ -94,7 +95,7 @@ gpucc compiles C programs that use these interfaces. CI runs such programs with 
 
 | Interface | How | Tested with |
 |---|---|---|
-| OpenMP 4.5, exceptions below | `-fopenmp`; linking needs GCC's `libgomp` | `tests/openmp.c` in all code generators; random programs compared with gcc |
+| OpenMP 4.5, exceptions below | `-fopenmp`, with GCC's `libgomp` or gpucc's own runtime | `tests/openmp.c` and `tests/openmp_runtime.c` in all code generators, with both runtimes; random programs compared with gcc |
 | Threads | C11 atomics, `__atomic` and `__sync` functions, `_Thread_local` | `tests/portable/atomics.c`; `tests/tls.c`, half compiled by gcc |
 | MPI | headers and libraries of the MPI at hand | Open MPI, 1 and 3 processes with 2 threads each |
 | OpenCL | `CL/cl.h`, `-lOpenCL` | Intel HD 4400 (Beignet), GeForce GT 735M, PoCL, Mesa llvmpipe |
@@ -116,6 +117,25 @@ What OpenMP cannot do yet:
   `detach`, loops that `collapse` with bounds that depend on each other, iterators, and `lastprivate(conditional:)`.
 * `default(none)` is accepted, but gpucc does not check it.
 * `simd` is accepted, but gpucc generates no vector instructions for it.
+* `cancel` is accepted and does nothing.
+
+### OpenMP at run time
+
+OpenMP programs call a library for threads, loops, tasks and locks. That is GCC's `libgomp` where it is installed. Elsewhere, and
+always with `-mmusl`, gpucc's linker compiles `include/support/openmp.c`. It has everything that gpucc's code
+and `<omp.h>` need:
+
+* The variables of the environment: `OMP_NUM_THREADS`, `OMP_SCHEDULE`, `OMP_PROC_BIND`, `OMP_PLACES`, `OMP_WAIT_POLICY`, `OMP_STACKSIZE`,
+  `OMP_THREAD_LIMIT`, `OMP_MAX_ACTIVE_LEVELS`, `OMP_NESTED`, `OMP_DYNAMIC`, `OMP_MAX_TASK_PRIORITY`, `OMP_DEFAULT_DEVICE`,
+  `OMP_DISPLAY_ENV`, and `GOMP_SPINCOUNT`.
+* Each thread has a queue of tasks, and idle threads take tasks from the others. A thread in `taskwait` helps with all
+  tasks below its own, not only with direct children.
+* A program may `fork` after a parallel region and use OpenMP in the child, where `libgomp` hangs.
+* Threads have the stack size of the first thread (`ulimit -s`), not the 128 KB of musl.
+* With two threads on the two cores of a laptop, a barrier takes 0.28 µs (`libgomp`: 0.61) and a task of a recursive function 0.16 µs
+  (0.48). A thread that makes many empty tasks for others needs 0.28 µs for each (0.12). A nested region with bound threads
+  (`OMP_PLACES=cores`) takes 82 µs (60); with four threads that are not bound, 1 µs (20). `scripts/openmp_speed.c` measures this.
+* It is for objects of gpucc. Those of gcc and clang call more functions than it has; the linker then names what is missing.
 
 ## Kernels for GPUs: OpenCL C to SPIR-V
 
@@ -244,13 +264,14 @@ constructors with priorities, tables for debuggers.
 * Not there yet: shared libraries, programs at a random address (`-static-pie`), link-time optimization, `--gc-sections`, and merging of
   equal strings, so files are about 3 % bigger than those of GNU ld.
 * Without `-static`, the system's C compiler links, against its shared libraries.
-* Programs need functions that other systems keep in libgcc and libstdc++. Where these are missing, or with `-nostdlib++`,
+* Programs need functions that other systems keep in libgcc, libstdc++ and libgomp. Where these are missing, or with `-nostdlib++`,
   gpucc's linker compiles its own from `include/support`, which takes less than 0.1 seconds:
   * `arith.c`: division of 128-bit integers, their conversion from and to floating-point numbers, and the difficult cases of
     complex multiplication and division, with the same results as libgcc
   * `cxx.cpp`, `types.c`: `new` and `delete`, `type_info`, `dynamic_cast`, exceptions, the exception classes, and static
     variables in functions
   * `unwind.c`: the way out of functions for an exception. A throw takes about 4 times as long as with libgcc.
+  * `openmp.c`: what OpenMP programs call, see [above](#openmp-at-run-time)
 
   They follow the Itanium C++ ABI, so objects of g++ and clang++ work with them too, as long as these use nothing else of
   libstdc++, such as `std::string` or `<iostream>`. `tests/runtime` compares both.

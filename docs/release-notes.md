@@ -39,6 +39,9 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 * **The C library is inside the executable:** `gpucc hello.c -o hello` makes a program on every system, Windows and macOS
   included, with nothing else installed. The program is a static one for x86-64 Linux. Where the system has a C library of its own for
   that, `-mmusl` asks for the one inside.
+* **An OpenMP runtime of its own:** `gpucc -mmusl -fopenmp program.c` needs no `libgomp`, on any system.
+* Fixed: `__alignof__` of a variable ignored the alignment that it was declared with, and `private`, `firstprivate` and `reduction`
+  copies of such a variable were not aligned. `_Alignas(type)` was wrong, and so was `aligned(...)` with local variables in it.
 * **Complex numbers** in C: all operators, `__real__` and `__imag__`, constants such as `2.0i`, `__builtin_complex`, static
   initial values, arguments and results as gcc passes them, `<complex.h>`, and `<tgmath.h>`. Before, `double _Complex` was
   silently a `double`.
@@ -80,7 +83,7 @@ OpenCL devices. This release compiles parallel C programs, and **fixes wrong cod
 
 **New in 0.2.0**
 
-* OpenMP 4.5, with the exceptions below: `-fopenmp` (linking needs GCC's `libgomp`). `target` regions run on the CPU.
+* OpenMP 4.5, with the exceptions below: `-fopenmp` (linking needed GCC's `libgomp`). `target` regions run on the CPU.
 * C11 atomics and the `__atomic` and `__sync` functions are really atomic. In 0.1.0 they were ordinary reads and writes.
 * `_Thread_local` and `__thread` variables exist once per thread. In 0.1.0 all threads shared one.
 * Programs that use MPI, OpenCL, Vulkan or OpenGL compile and are tested with the released executable.

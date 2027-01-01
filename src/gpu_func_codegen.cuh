@@ -568,6 +568,7 @@ struct FuncCompilerT {
             lv.name_hash    = nh;
             lv.name_off     = tag_cur_off(no);
             lv.name_len     = nl;
+            lv.align_log2   = 0;
             lv.type_id      = tid;
             lv.rbp_off      = rbp_off;
             lv.kind         = kind;
@@ -599,6 +600,7 @@ struct FuncCompilerT {
         if (align > (1u << 20)) { fail(FE_ALIGN); return; }
         const int32_t slot = alloc_stack(size + align, 16);
         add_local(nh, no, nl, tid, slot, 7, (int64_t)align);
+        note_align(*env, sc->locals[num_locals - 1], align);
         if (!has_init) return;
         const LocalVar lv = sc->locals[num_locals - 1];
         const int32_t first = alloc_stack(size ? size : 8, 16);
@@ -3971,6 +3973,23 @@ struct FuncCompilerT {
                     cur.pos = save;
                 }
             }
+            if (is_al) {   // of a variable
+                uint32_t p = cur.pos, open = 0;
+                while (p < cur.end && cur.kinds[p] == TK_LPAREN) { p++; open++; }
+                bool alone = p + open < cur.end && cur.kinds[p] == TK_IDENT;
+                for (uint32_t i = 1; alone && i <= open; i++) alone = cur.kinds[p + i] == TK_RPAREN;
+                const uint8_t behind = cur.kind(p + open + 1 - cur.pos);
+                if (alone && behind != TK_LBRACK && behind != TK_DOT && behind != TK_ARROW && behind != TK_LPAREN && behind != TK_INC && behind != TK_DEC) {
+                    const char* name = cur.src + __ldg(cur.offs + p);
+                    const int32_t li = find_local(__ldg(cur.vals + p), name, __ldg(cur.lens + p));
+                    const int32_t sid = li >= 0 ? -1 : tu_find_sym(*env, cur.src, env->sym_hash, __ldg(cur.vals + p), name, __ldg(cur.lens + p));
+                    if (li >= 0 || (sid >= 0 && env->syms[sid].kind == SYM_VAR)) {
+                        a.mov_ri64(RAX, li >= 0 ? align_of(*env, sc->locals[li]) : align_of(*env, env->syms[sid]));
+                        cur.pos = p + open + 1;
+                        return {TID_U64, false, 0, 0};
+                    }
+                }
+            }
             // sizeof(expr): parse expression for its type WITHOUT emitting code!
             uint32_t save_code = a.pos;
             uint32_t save_rel  = a.num_relocs;
@@ -6893,7 +6912,7 @@ struct FuncCompilerT {
             decl_tid = parse_declarator(cur, *env, base_tid, name_tok, false, 0, &lt);
             DeclAttrInfo dattr = base_attr;
             uint16_t dflags = flags, dalign = align_ov;
-            skip_gnu_attrs(cur, *env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
+            skip_gnu_attrs(cur, *env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr, &lt);
             decl_tid = with_sizes(decl_tid, depth + 1);
 
             if (name_tok != UINT32_MAX && env->types[decl_tid].is_vla && !(flags & SF_TYPEDEF)) {
@@ -6984,6 +7003,7 @@ struct FuncCompilerT {
                             if (ci < env->max_cdata_items) env->cdata_items[ci] = {sym_idx, doff, sz, al, 0, (uint8_t)(ssec - SEC_FIRST_CUSTOM), {0,0,0}};
                         }
                         add_local(nh, no, nl, decl_tid, (int32_t)sym_idx, 1);
+                        note_align(*env, sc->locals[num_locals - 1], al);
                         bool deferred_init = false;
 #ifdef GPUCC_ARCH_D_ONLY
                         if (d_def_static && d_def_static_cnt && num_ltypedefs == 0 && cur.ts->d_match &&
@@ -7031,6 +7051,7 @@ struct FuncCompilerT {
                             if (ci < env->max_cdata_items) env->cdata_items[ci] = {sym_idx, UINT32_MAX, sz, al, 0, (uint8_t)(ssec - SEC_FIRST_CUSTOM), {0,0,0}};
                         }
                         add_local(nh, no, nl, decl_tid, (int32_t)sym_idx, 1);
+                        note_align(*env, sc->locals[num_locals - 1], al);
                     }
                 } else {
                     // Normal stack local variable
@@ -7137,6 +7158,7 @@ struct FuncCompilerT {
                         }
                     }
                     add_object(nh, no, nl, decl_tid, slot, l_kval, l_kk, l_ksym);
+                    note_align(*env, sc->locals[num_locals - 1], dalign);
                     if (has_init) {
                         bool fast_init_done = false;
                         if (!ty_is_agg(vt) && vt.kind != TY_ARRAY && cur.kind() != TK_LBRACE) {
@@ -8572,6 +8594,7 @@ struct FuncCompilerT {
     // address. A task gets copies of the variables that its team does not share: they follow the addresses in the
     // array, which libgomp keeps for as long as the task lives. Everything else about OpenMP is ordinary C, see
     // host_omp.hpp.
+    __device__ inline uint32_t align_of_copy(const LocalVar& lv) { const uint32_t al = align_of(*env, lv); return al > 8 ? al : 8; }
     __device__ __noinline__ void gen_outlined(int depth) {
         const bool task = cur.tok_len() == 12;
         cur.pos++;
@@ -8637,12 +8660,22 @@ struct FuncCompilerT {
         uint32_t bytes = n * 8u, align = 8;
         for (uint32_t i = 0; i < n; i++) {
             if (!copied[i]) continue;
-            const TypeRec& t = env->types[sc->locals[captured[i]].type_id];
-            const uint32_t al = t.align > 8 ? t.align : 8;
+            const uint32_t al = align_of_copy(sc->locals[captured[i]]);
             if (al > align) align = al;
-            bytes = ((bytes + al - 1) & ~(al - 1)) + t.size;
+            bytes = ((bytes + al - 1) & ~(al - 1)) + env->types[sc->locals[captured[i]].type_id].size;
         }
-        const int32_t array = alloc_stack(bytes ? bytes : 8, align);
+        if (align > (1u << 20)) { fail(FE_ALIGN); return; }
+        // The frame has alignment 16. If that is not enough, a variable has the address of the array.
+        const int32_t array = align > 16 ? alloc_stack(bytes + align, 16) : alloc_stack(bytes ? bytes : 8, align), aligned = align > 16 ? alloc_stack(8, 8) : 0;
+        auto array_address = [&](uint8_t reg) {
+            if (align > 16) a.mov_rm64(reg, RBP, aligned); else a.lea(reg, RBP, array, bytes ? bytes : 8);
+        };
+        if (align > 16) {
+            a.lea(RAX, RBP, array, bytes + align);
+            a.add_ri64(RAX, (int32_t)align - 1);
+            a.and_ri64(RAX, -(int32_t)align);
+            a.mov_mr64(RBP, aligned, RAX);
+        }
         uint32_t at = n * 8u;
         for (uint32_t i = 0; i < n; i++) {
             LocalVar& lv = sc->locals[captured[i]];
@@ -8654,20 +8687,20 @@ struct FuncCompilerT {
                 indirect_address(RAX, lv);
             }
             if (!copied[i]) {
-                a.lea(RCX, RBP, array, bytes);
+                array_address(RCX);
                 a.mov_mr64(RCX, (int32_t)(i * 8u), RAX);
                 continue;
             }
-            const uint32_t al = env->types[lv.type_id].align > 8 ? env->types[lv.type_id].align : 8;
+            const uint32_t al = align_of_copy(lv);
             at = (at + al - 1) & ~(al - 1);
             if (size == 1 || size == 2 || size == 4 || size == 8) {
                 emit_load_bits((uint8_t)size, RAX);
-                a.lea(RCX, RBP, array, bytes);
+                array_address(RCX);
                 if (size == 1) a.mov_mr8(RCX, (int32_t)at, RAX); else if (size == 2) a.mov_mr16(RCX, (int32_t)at, RAX);
                 else if (size == 4) a.mov_mr32(RCX, (int32_t)at, RAX); else a.mov_mr64(RCX, (int32_t)at, RAX);
             } else if (size > 0) {
                 a.mov_rr64(RSI, RAX);
-                a.lea(RDI, RBP, array, bytes);
+                array_address(RDI);
                 a.add_ri64(RDI, (int32_t)at);
                 a.mov_ri64(RCX, size);
                 a.rep_movsb();
@@ -8690,7 +8723,7 @@ struct FuncCompilerT {
             const int32_t slot = alloc_stack(8, 8);
             if (copied[i]) {
                 const TypeRec& t = env->types[lv.type_id];
-                const uint32_t al = t.align > 8 ? t.align : 8;
+                const uint32_t al = align_of_copy(lv);
                 at = (at + al - 1) & ~(al - 1);
                 a.mov_rr64(RAX, RDI);
                 a.add_ri64(RAX, (int32_t)at);
@@ -8702,6 +8735,7 @@ struct FuncCompilerT {
             if (num_locals < FC_MAX_LOCALS) {
                 add_local(lv.name_hash, 0, lv.name_len, lv.type_id, slot, 5, copied[i] ? 0 : 1);
                 sc->locals[num_locals - 1].name_off = lv.name_off;
+                sc->locals[num_locals - 1].align_log2 = lv.align_log2;
             } else fail(FE_MANY_LOCALS);
         }
         const uint32_t rets = num_rets, breaks = num_breaks, conts = num_conts, base = fn_local_base;
@@ -8738,7 +8772,7 @@ struct FuncCompilerT {
             a.mov_rm64(RDX, RBP, args[0]);
             a.xor_rr32(RCX, RCX);
         }
-        a.lea(RSI, RBP, array, bytes ? bytes : 8);
+        array_address(RSI);
         a.patch_branch(a.lea_label(RDI), entry);
         a.call_sym((uint32_t)(task ? find_or_add_extern_func("GOMP_task", 9, TID_VOID) : find_or_add_extern_func("GOMP_parallel", 13, TID_VOID)));
         a.mov_rm64(RSP, RSP, task ? 32 : 0);

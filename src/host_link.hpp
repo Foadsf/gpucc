@@ -121,6 +121,7 @@ static inline const char* support_for(std::string_view n) {
                           "__fixdfti", "__fixsfti", "__fixunsdfti", "__fixunssfti", "__muldc3", "__mulsc3", "__divdc3", "__divsc3"}) if (n == a) return "arith.c";
     for (const char* a : {"_Unwind_", "__gpucc_eh_", "__gcc_personality_v0"}) if (begins(n, a)) return "unwind.c";
     for (const char* a : {"_ZTVN10__cxxabiv1", "_ZTISt", "_ZTVSt", "_ZTSSt", "_ZNSt", "_ZNKSt", "_ZSt", "_Zn", "_Zd", "__cxa_", "__gxx_personality_v0", "__dynamic_cast"}) if (begins(n, a)) return "cxx.cpp";
+    if (begins(n, "GOMP_") || begins(n, "omp_")) return "openmp.c";
     return begins(n, "_ZTI") || begins(n, "_ZTS") ? "types.c" : nullptr;
 }
 
@@ -1151,13 +1152,13 @@ struct Linker {
         return false;
     }
 
-    // What libgcc and libstdc++ have, where they are not
+    // What libgcc, libstdc++ and libgomp have, where they are not
     bool add_support() {
         std::unordered_set<std::string> done;
         while (job.support && !nerrors) {
             std::vector<std::string> files;
             const auto need = [&](const char* f) { if (done.insert(f).second) files.push_back(f); };
-            for (const auto& [name, s] : names) if (s->wanted && s->kind == S_UNDEF) if (const char* f = support_for(name)) need(f);
+            for (const auto& [name, s] : names) if (s->wanted && s->kind == S_UNDEF) if (const char* f = support_for(name)) if (job.openmp || strcmp(f, "openmp.c") != 0) need(f);
             if (done.count("cxx.cpp")) { need("types.c"); need("unwind.c"); }   // which it needs
             if (files.empty()) break;
             std::sort(files.begin(), files.end());
@@ -1167,7 +1168,7 @@ struct Linker {
         }
         return true;
     }
-    bool has_support(const std::string& l) const { return job.support && (l == "stdc++" || l == "supc++" || l == "gcc" || l == "gcc_eh"); }
+    bool has_support(const std::string& l) const { return job.support && (l == "stdc++" || l == "supc++" || l == "gcc" || l == "gcc_eh" || l == "gomp"); }
 
     int run() {
         bool start = true, libs = true, stdcxx = job.cxx, pthread = job.openmp;
@@ -1195,7 +1196,7 @@ struct Linker {
         if (libs) {
             if (stdcxx) library("stdc++", !has_support("stdc++"));
             if (job.cxx) library("m", true);
-            if (job.openmp) library("gomp", true);
+            if (job.openmp) library("gomp", !has_support("gomp"));
             if (pthread) library("pthread", false);
             for (const char* l : {"gcc", "gcc_eh", "c", "dl"}) library(l, l[0] == 'c');
             if (!add_support()) return 1;

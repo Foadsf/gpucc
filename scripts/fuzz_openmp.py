@@ -39,10 +39,36 @@ def expression(r, names):
     return r.choice([f"{a}", f"{a} * {r.randint(1, 9)}", f"({a} ^ {b})", f"{a} + {b}", f"({a} & {r.randint(1, 255)})", f"({a} % {r.randint(2, 9)} ? {b} : {a})"])
 
 
+def task_graph(r, k):
+    """Tasks that must behave as if they ran one after the other, because of what they say about the variables they use"""
+    size = r.randint(2, 6)
+    code = ""
+    for i in range(r.randint(2, 9)):
+        to, a, b = r.sample(range(size), 2) + [r.randrange(size)]
+        reads = sorted({a, b} - {to})
+        depends = f" depend({r.choice(['inout', 'out'])}: g{k}[{to}]) depend(in: {', '.join(f'g{k}[{x}]' for x in reads)})"
+        more = r.choice(["", "", "", " if(0)", " if(q % 3)", " final(q & 1)", " untied", " mergeable", " priority(q)"])
+        use = "+".join(f"g{k}[{x}]" for x in reads)
+        code += f"#pragma omp task{depends} firstprivate(q){more}\n{{ "
+        if r.random() < 0.3:  # children, for which it waits
+            wait = r.choice(["taskwait", "taskgroup"])
+            inner = f"\n#pragma omp task shared(s)\n{{\n#pragma omp atomic\ns += {use};\n}}\n"
+            loop = f"for (int c = 0; c < {r.randint(1, 5)}; c++) {{ {inner} }}"
+            code += f"unsigned s = 1; " + (f"{loop}\n#pragma omp taskwait\n" if wait == "taskwait" else f"\n#pragma omp taskgroup\n{{ {loop} }}\n") + f"g{k}[{to}] = g{k}[{to}] * 5 + s; }}\n"
+        else:
+            code += f"g{k}[{to}] = g{k}[{to}] * {r.randint(2, 9)} + ({use}) + q; }}\n"
+        if r.random() < 0.15:
+            code += "#pragma omp taskwait" + r.choice(["", f" depend(in: g{k}[{to}])"]) + f"\nseen += g{k}[{to}];\n"
+    return (f"unsigned g{k}[{size}] = {{1, 2}}, seen{k} = 0;\n#pragma omp parallel num_threads({r.randint(1, 7)})\n#pragma omp {r.choice(['single', 'master', 'single nowait'])}\n"
+            f"{{ unsigned seen = 0;\nfor (int q = 0; q < {r.randint(1, 30)}; q++) {{\n{code}}}\nseen{k} = seen; }}\nfor (int q = 0; q < {size}; q++) printf(\"%u \", g{k}[q]); printf(\"%u\\n\", seen{k});\n")
+
+
 def block(r, k):
     n = r.choice(["", f" num_threads({r.randint(1, 9)})"])
     t = r.choice(TYPES)
-    what = r.randrange(8)
+    what = r.randrange(10)
+    if what >= 8:
+        return task_graph(r, k)
     if what <= 2:  # loop with reductions
         depth = r.choice([1, 1, 2, 3])
         names = ["i", "j", "k"][:depth]
@@ -109,9 +135,12 @@ def main():
         if run(["gcc", "-w", "-fwrapv", c, "-o", reference])[0] != 0:
             refused += 1  # the generator's fault
             continue
-        env = dict(os.environ, OMP_NUM_THREADS=str(r.choice([1, 2, 4, 7])), OMP_SCHEDULE=r.choice(["static", "dynamic,2", "guided"]))
         built = run(gpucc + ["-fopenmp", c, "-o", mine])
-        if built[0] == 0 and run([mine], env=env) == run([reference], env=env):
+        want, right = run([reference]), built[0] == 0
+        for _ in range(8):  # threads do not always meet in the same way
+            env = dict(os.environ, OMP_NUM_THREADS=str(r.choice([1, 2, 4, 7])), OMP_SCHEDULE=r.choice(["static", "dynamic,2", "guided"]), OMP_WAIT_POLICY=r.choice(["active", "passive"]))
+            right = right and run([mine], env=env) == want
+        if right:
             done += 1
         else:
             bad += 1

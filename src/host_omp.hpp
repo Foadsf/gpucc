@@ -1,5 +1,5 @@
 #pragma once
-// OpenMP for C, up to version 4.5, with GNU libgomp at run time.
+// OpenMP for C, up to version 4.5. At run time, GNU libgomp or include/support/openmp.c does the work.
 //
 // 1. rewrite_pragmas() turns `#pragma omp parallel for` of a source file into `_Omp_(parallel for)`, of the same length,
 //    so that the preprocessor passes it on and expands the macros in it.
@@ -463,10 +463,10 @@ class Lowering {
         }
         for (const std::string& x : first) {
             copies += "__typeof__(" + x + ") __omp_f" + id + x + " = " + x + "; ";
-            shadows += "__typeof__(" + x + ") " + x + " = __omp_f" + id + x + "; ";
+            shadows += like(x) + x + " = __omp_f" + id + x + "; ";
         }
-        for (const std::string& x : last) if (!first.count(x) && !loop_vars.count(x)) shadows += "__typeof__(" + x + ") " + x + "; ";
-        for (const std::string& x : names(d, "private")) if (!loop_vars.count(x)) shadows += "__typeof__(" + x + ") " + x + "; ";
+        for (const std::string& x : last) if (!first.count(x) && !loop_vars.count(x)) shadows += like(x) + x + "; ";
+        for (const std::string& x : names(d, "private")) if (!loop_vars.count(x)) shadows += like(x) + x + "; ";
         for (const Clause& c : d.clauses) if (c.name == "reduction") reduction(d, c, id, copies, shadows, r.after);
         if (!r.after.empty()) r.after = "GOMP_atomic_start(); " + r.after + "GOMP_atomic_end(); ";
         r.before = copies + shadows;
@@ -504,14 +504,14 @@ class Lowering {
             if (v.second - v.first == 1 && looks_like_array(x, d.at)) {
                 const std::string i = "__omp_i" + id + x, loop = "for (unsigned long " + i + " = 0; " + i + " < sizeof(" + x + ") / sizeof(*" + p + "); " + i + "++) ", mine = "__gpucc_atomic(7, &" + x + ")[" + i + "]";
                 copies += "__typeof__(__gpucc_atomic(7, &" + x + ")) " + p + " = __gpucc_atomic(7, &" + x + "); ";
-                shadows += "__typeof__(" + x + ") " + x + "; " + loop + mine + " = " + (*identity->second ? identity->second : p + "[" + i + "]") + "; ";
+                shadows += like(x) + x + "; " + loop + mine + " = " + (*identity->second ? identity->second : p + "[" + i + "]") + "; ";
                 after += loop + "{ " + combine(p + "[" + i + "]", mine) + "} ";
                 continue;
             }
             if (v.second - v.first == 1) {
                 copies += "__typeof__(" + x + ") *" + p + " = &" + x + "; ";
                 // Every value that a minimum had before is a good start for it.
-                shadows += "__typeof__(" + x + ") " + x + " = " + (*identity->second ? identity->second : "*" + p) + "; ";
+                shadows += like(x) + x + " = " + (*identity->second ? identity->second : "*" + p) + "; ";
                 after += combine("*" + p, x);
                 continue;
             }
@@ -529,6 +529,9 @@ class Lowering {
             after += "for (long " + i + " = 0; " + i + " < " + n + "; " + i + "++) { " + combine(p + "[" + i + "]", mine + "[" + i + "]") + "} ";
         }
     }
+
+    // The start of a declaration of a variable like x, with the alignment that x has been declared with
+    static std::string like(const std::string& x) { return "_Alignas(__alignof__(" + x + ")) __typeof__(" + x + ") "; }
 
     // ---- Constructs ----
     static Directive without(const Directive& d, const std::set<std::string>& names, const std::set<std::string>& clauses) {
@@ -776,10 +779,10 @@ class Lowering {
     std::string sequential(const Directive& d, Range s) {
         std::string shadows, copies;
         const std::string id = str(++last_id_) + "_";
-        for (const std::string& x : names(d, "private")) shadows += "__typeof__(" + x + ") " + x + "; ";
+        for (const std::string& x : names(d, "private")) shadows += like(x) + x + "; ";
         for (const std::string& x : names(d, "firstprivate")) {
             copies += "__typeof__(" + x + ") __omp_f" + id + x + " = " + x + "; ";
-            shadows += "__typeof__(" + x + ") " + x + " = __omp_f" + id + x + "; ";
+            shadows += like(x) + x + " = __omp_f" + id + x + "; ";
         }
         return "{ " + copies + shadows + body(s) + "}";
     }

@@ -295,7 +295,8 @@ struct ParsedDecl {
 struct LocalVar {
     uint64_t name_hash;
     uint32_t name_off;
-    uint32_t name_len;
+    uint32_t name_len : 24;
+    uint32_t align_log2 : 8;  // if it has been declared with more alignment than its type has, else 0
     uint32_t type_id;
     int32_t  rbp_off;     // negative offset from rbp (or sym_id if is_static/is_enum/is_typedef)
     uint8_t  kind;        // 0=stack local, 1=static local (sym_id in rbp_off), 2=local typedef, 3=local enumval, 5=address of the variable at [rbp+rbp_off]
@@ -305,6 +306,15 @@ struct LocalVar {
     int32_t  known_sym_id;
     int64_t  enum_val;
 };
+
+// The alignment of a variable, which may be more than that of its type
+template <typename Variable> __device__ inline void note_align(const TuEnv& env, Variable& v, uint32_t align) {
+    const uint32_t least = v.align_log2 ? 1u << v.align_log2 : env.types[v.type_id].align;
+    if (align > least && align > 1) v.align_log2 = (uint8_t)(31 - __clz((int)align));
+}
+template <typename Variable> __device__ inline uint32_t align_of(const TuEnv& env, const Variable& v) {
+    return v.align_log2 ? 1u << v.align_log2 : env.types[v.type_id].align;
+}
 
 struct LocalTypedefEntry {
     uint64_t hash;
@@ -358,7 +368,8 @@ static __device__ __noinline__ uint32_t parse_declarator(
     uint16_t* io_flags = nullptr, uint16_t* io_align = nullptr, DeclAttrInfo* io_attr = nullptr);
 static __device__ __noinline__ uint32_t parse_type_name(TokCursor& cur, TuEnv& env, int depth,
     const LocalTypedefTable* ltabs = nullptr);
-static __device__ __noinline__ int64_t  parse_const_expr(TokCursor& cur, TuEnv& env, int depth);
+static __device__ __noinline__ int64_t  parse_const_expr(TokCursor& cur, TuEnv& env, int depth, const LocalTypedefTable* ltabs = nullptr);
+__device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, const LocalTypedefTable* ltabs);
 static __device__ __noinline__ void     ensure_type_complete(TuEnv& env, const TokenStreamSoA* ts, uint32_t tid, void* dscr, int depth = 0);
 static __device__ __noinline__ void emit_global_init(
     TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth,
@@ -392,7 +403,7 @@ __host__ __device__ constexpr uint64_t decl_fnv1a_cstr(const char* s) {
 // Skip GNU __attribute__((...)), __extension__, __asm__(...), _Alignas(...)
 __device__ inline void skip_gnu_attrs(
     TokCursor& cur, TuEnv& env, uint16_t& flags, uint16_t& align_ov,
-    uint32_t* asm_off = nullptr, uint32_t* asm_len = nullptr, DeclAttrInfo* attr = nullptr)
+    uint32_t* asm_off = nullptr, uint32_t* asm_len = nullptr, DeclAttrInfo* attr = nullptr, const LocalTypedefTable* ltabs = nullptr)
 {
     static constexpr uint64_t H_PACKED       = decl_fnv1a_cstr("packed");
     static constexpr uint64_t H_PPACKED      = decl_fnv1a_cstr("__packed__");
@@ -516,9 +527,11 @@ __device__ inline void skip_gnu_attrs(
                                 if (al > align_ov) align_ov = al;
                             } else {
                                 TokCursor ac{cur.ts, i + 2, cur.pos, cur.dscr};
-                                int64_t av = parse_const_expr(ac, env, 0);
-                                if (av > 0 && av <= 4096 && (uint16_t)av > align_ov) align_ov = (uint16_t)av;
+                                int64_t av = parse_const_expr(ac, env, 0, ltabs);
+                                if (av > 0 && av <= 32768 && (uint16_t)av > align_ov) align_ov = (uint16_t)av;
                             }
+                        } else if (h == H_ALIGNED || h == H_PALIGNED) {   // as much as any type needs
+                            if (align_ov < 16) align_ov = 16;
                         }
                     }
                 }
@@ -529,7 +542,10 @@ __device__ inline void skip_gnu_attrs(
             cur.pos++;
             if (cur.kind() == TK_LPAREN) {
                 cur.pos++;
-                uint16_t al = (uint16_t)parse_const_expr(cur, env, 0);
+                const bool is_type = is_type_start(cur, env, ltabs);
+                const uint32_t tid = is_type ? parse_type_name(cur, env, 0, ltabs) : 0;
+                if (is_type) ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
+                const uint16_t al = is_type ? (uint16_t)env.types[tid].align : (uint16_t)parse_const_expr(cur, env, 0, ltabs);
                 if (al > align_ov) align_ov = al;
                 cur.match(TK_RPAREN);
             }
@@ -1490,6 +1506,18 @@ struct ConstEval {
                 cur.pos = save;
             }
             const uint32_t start = cur.pos, operand_end = sizeof_operand_end(cur);
+            if (is_al && operand_end == start + 3 && cur.kind() == TK_LPAREN && cur.kind(1) == TK_IDENT) {   // of a variable, not of its type
+                TokCursor name{cur.ts, start + 1, operand_end, cur.dscr};
+                if (!is_type_start(name, env, ltabs)) {
+                    const int32_t li = ltabs ? ltabs->find_local_var(cur.src, name.tok_val(), name.tok_str(), name.tok_len()) : -1;
+                    const int32_t sid = li >= 0 ? -1 : tu_find_sym(env, cur.ts->d_src, env.sym_hash, name.tok_val(), name.tok_str(), name.tok_len());
+                    if (li >= 0 || sid >= 0) {
+                        ensure_type_complete(env, cur.ts, li >= 0 ? ltabs->locals[li].type_id : env.syms[sid].type_id, cur.dscr, 0);
+                        cur.pos = operand_end;
+                        return li >= 0 ? align_of(env, ltabs->locals[li]) : align_of(env, env.syms[sid]);
+                    }
+                }
+            }
             if (cur.kind() == TK_IDENT && operand_end == start + 1) {
                 if (ltabs) {
                     int32_t li = ltabs->find_local_var(cur.src, cur.tok_val(), cur.tok_str(), cur.tok_len());
@@ -1498,7 +1526,7 @@ struct ConstEval {
                         cur.pos++;
                         ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
                         if (env.types[tid].is_vla && !is_al) cur.runtime = failed = true;
-                        return is_al ? env.types[tid].align : env.types[tid].size;
+                        return is_al ? align_of(env, ltabs->locals[li]) : env.types[tid].size;
                     }
                 }
                 int32_t sid = tu_find_sym(env, cur.ts->d_src, env.sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
@@ -1506,7 +1534,7 @@ struct ConstEval {
                 if (sid >= 0) {
                     uint32_t stid = env.syms[sid].type_id;
                     ensure_type_complete(env, cur.ts, stid, cur.dscr, 0);
-                    return is_al ? env.types[stid].align : env.types[stid].size;
+                    return is_al ? align_of(env, env.syms[sid]) : env.types[stid].size;
                 }
             } else if (cur.kind() == TK_STR && operand_end < cur.end && __ldg(cur.kinds + operand_end - 1) == TK_STR) {
                 StrRun text(cur);
@@ -2747,8 +2775,8 @@ static __device__ __noinline__ int64_t eval_const_expr_lt(
     return eval_const_num(cur, env, ltabs, depth).to_i64();
 }
 
-static __device__ __noinline__ int64_t parse_const_expr(TokCursor& cur, TuEnv& env, int depth) {
-    return eval_const_num(cur, env, nullptr, depth).to_i64();
+static __device__ __noinline__ int64_t parse_const_expr(TokCursor& cur, TuEnv& env, int depth, const LocalTypedefTable* ltabs) {
+    return eval_const_num(cur, env, ltabs, depth).to_i64();
 }
 
 // ============================================================
@@ -4092,7 +4120,7 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
                 pos++; continue;
             case TK_ATTRIBUTE: case TK_ALIGNAS: case TK_ASM:
                 cur.pos = pos;
-                skip_gnu_attrs(cur, env, fl, al, nullptr, nullptr, attr);
+                skip_gnu_attrs(cur, env, fl, al, nullptr, nullptr, attr, ltabs);
                 if (env.compile_flags & CF_OPENCL) {
                     for (uint32_t i = pos; i + 2 < cur.pos; i++) {
                         if (__ldg(kinds + i) != TK_IDENT || __ldg(kinds + i + 1) != TK_LPAREN || __ldg(kinds + i + 2) != TK_INT) continue;
@@ -4336,7 +4364,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
     uint16_t& ra = io_align ? *io_align : da;
     uint8_t k0 = cur.kind();
     if (k0 == TK_ATTRIBUTE || k0 == TK_EXTENSION || k0 == TK_NORETURN || k0 == TK_THREAD || k0 == TK_ALIGNAS || k0 == TK_ASM) {
-        skip_gnu_attrs(cur, env, rf, ra, io_attr ? &io_attr->asm_off : nullptr, io_attr ? &io_attr->asm_len : nullptr, io_attr);
+        skip_gnu_attrs(cur, env, rf, ra, io_attr ? &io_attr->asm_off : nullptr, io_attr ? &io_attr->asm_len : nullptr, io_attr, ltabs);
     }
 
     // 1. Leading pointer stars `* [const|volatile|restrict|__attribute__(...)]*`
@@ -4348,7 +4376,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
             if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT) cur.pos++;
             else if (pk == TK_IDENT && cur.tok_val() == decl_fnv1a_cstr("_Atomic")) { cur_tid = tu_make_addr_space(env, cur_tid, AS_ATOMIC); cur.pos++; }
             else if (pk == TK_ATTRIBUTE || pk == TK_EXTENSION || pk == TK_NORETURN || pk == TK_ALIGNAS) {
-                skip_gnu_attrs(cur, env, rf, ra, io_attr ? &io_attr->asm_off : nullptr, io_attr ? &io_attr->asm_len : nullptr, io_attr);
+                skip_gnu_attrs(cur, env, rf, ra, io_attr ? &io_attr->asm_off : nullptr, io_attr ? &io_attr->asm_len : nullptr, io_attr, ltabs);
             }
             else break;
         }
@@ -6317,6 +6345,7 @@ __device__ inline void run_tu_decl_pass_dev(
                     }
 
                     if ((dflags & SF_THREAD) && sid >= 0) { env.syms[sid].is_tls = 1; use_tls_section(env, dattr); }
+                    if (sid >= 0) note_align(env, env.syms[sid], dalign);
                     if (has_init && sid >= 0) {
                         const TypeRec& vt = env.types[decl_tid];
                         uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
@@ -11510,6 +11539,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             }
 
                             if ((dflags & SF_THREAD) && sid >= 0) { env.syms[sid].is_tls = 1; use_tls_section(env, dattr); }
+                            if (sid >= 0) note_align(env, env.syms[sid], dalign);
                             if (has_init && sid >= 0) {
                                 ensure_type_complete(env, &ts, decl_tid, (DeclScratchHdr*)dscr, 0);
                                 const TypeRec& vt = env.types[decl_tid];
