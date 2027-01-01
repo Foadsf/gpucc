@@ -153,7 +153,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 ## Limitations
 
 - **Little optimization.** gpucc compiles fast, but the programs run about as fast as with `gcc -O0`, 2 to 7 times slower than with `gcc -O2`.
-- **Complete programs only for x86-64 Linux**, on every system it runs on. For 64-bit ARM it makes object files from C, without `asm`.
+- **Complete programs only for x86-64 Linux**, on every system it runs on. For 64-bit ARM it makes object files, from C and assembly language.
 - **C++ is a subset**, with a small library of its own. There is no `<iostream>`.
 - `long double` is calculated as `double`, so `printf("%Lf")` of glibc does not work with it. Complex numbers are for C only.
 - **Few checks of types.** Wrong syntax, undeclared names and full tables give a message with the line, but use another compiler to check a program.

@@ -35,16 +35,30 @@ typedef unsigned int u32;
 
 // ---------------------------------------------------------------- waiting
 
+// A system call leaves errno alone here, as a barrier must.
+enum { FUTEX_WAIT_PRIVATE = 128, FUTEX_WAKE_PRIVATE = 129 };
+#ifdef __aarch64__
+enum { SYS_FUTEX = 98, SYS_SETAFFINITY = 122, SYS_GETAFFINITY = 123 };
+static void pause_cpu(void) { __asm__ volatile("isb"); }   // takes about as long as `pause` of x86; `yield` takes no time
+static long call(long n, long a, long b, long c) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = 0;
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory", "cc");
+    return x0;
+}
+#else
+enum { SYS_FUTEX = 202, SYS_SETAFFINITY = 203, SYS_GETAFFINITY = 204 };
 static void pause_cpu(void) { __asm__ volatile("pause"); }
-
-// A system call that leaves errno alone, as a barrier must
 static long call(long n, long a, long b, long c) {
     long r;
     register long none __asm__("r10") = 0;
     __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(none) : "rcx", "r11", "memory");
     return r;
 }
-enum { SYS_FUTEX = 202, SYS_SETAFFINITY = 203, SYS_GETAFFINITY = 204, FUTEX_WAIT_PRIVATE = 128, FUTEX_WAKE_PRIVATE = 129 };
+#endif
 
 static int processors = 1;
 static int running = 1;          // threads in teams

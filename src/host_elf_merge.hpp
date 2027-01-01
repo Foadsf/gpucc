@@ -707,7 +707,7 @@ static inline bool merge_elf64_objs(
     eh.e_ident[0] = 0x7f; eh.e_ident[1] = 'E'; eh.e_ident[2] = 'L'; eh.e_ident[3] = 'F';
     eh.e_ident[4] = 2; eh.e_ident[5] = 1; eh.e_ident[6] = 1;
     eh.e_type = 1; // ET_REL
-    eh.e_machine = 62; // EM_X86_64
+    eh.e_machine = A.eh->e_machine;
     eh.e_version = 1;
     eh.e_shoff = shoff;
     eh.e_ehsize = sizeof(Elf64_Ehdr);

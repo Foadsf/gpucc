@@ -5165,7 +5165,7 @@ void gpu_build_multi_pch(
         e.compile_flags   = compile_flags;
         e.custom_secs     = (CustomSecRec*)out_pch.d_slab_csecs  + (size_t)k * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
         e.cdata_items     = (CustomDataItem*)out_pch.d_slab_cdata + (size_t)k * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
-        e.asm_text        = compile_flags & CF_AARCH64 ? nullptr : (char*)out_pch.d_slab_asmtxt + (size_t)k * P_ASMTXT; e.asm_text_cap = P_ASMTXT;
+        e.asm_text        = (char*)out_pch.d_slab_asmtxt + (size_t)k * P_ASMTXT; e.asm_text_cap = P_ASMTXT;
         e.wave_src        = out_pch.pch_ts.d_src;
         e.pch_src         = out_pch.pch_ts.d_src;
     }
@@ -5390,8 +5390,7 @@ bool report_errors(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const
         if (e.decl_full & 4u) report(t, UINT32_MAX, "", "an array is larger than 2 GB");
         if (e.decl_full & 8u) report(t, UINT32_MAX, "", "a type or an initializer is nested too deeply");
         if (e.decl_full & 16u) report(t, UINT32_MAX, "", "too many asm statements outside functions");
-        if (e.decl_full & 32u) report(t, UINT32_MAX, "", e.compile_flags & CF_AARCH64 ? "asm statements with instructions are not supported for AArch64 yet"
-                                                                                    : "this code generator cannot compile asm statements outside functions; use --arch=D");
+        if (e.decl_full & 32u) report(t, UINT32_MAX, "", "this code generator cannot compile asm statements outside functions; use --arch=D");
         if (e.decl_full & 64u) report(t, UINT32_MAX, "", "too many functions");
         if (e.decl_full & 128u) report(t, UINT32_MAX, "", "an array outside of functions, or a member of a struct, has a length that is not constant");
         if (e.decl_full & 512u) report(t, UINT32_MAX, "", "the initial value of a static variable is not constant");
@@ -5520,7 +5519,7 @@ void gpu_run_backend_arch_d(
         e.compile_flags   = compile_flags;
         e.custom_secs     = d_all_csecs   + (size_t)t * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
         e.cdata_items     = d_all_cdata   + (size_t)t * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
-        e.asm_text        = compile_flags & CF_AARCH64 ? nullptr : d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU; e.asm_text_cap = MAX_ASM_TXT_TU;
+        e.asm_text        = d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU; e.asm_text_cap = MAX_ASM_TXT_TU;
         e.wave_src        = ts.d_src;
         e.pch_src         = pch_ts.d_src;
     }
@@ -6873,6 +6872,17 @@ void gpu_run_backend_arch_d(
                                 inproc_aliases.clear();
                                 gas_aliases.clear();
 
+                                if (sl.compile_flags & CF_AARCH64) {
+                                    merged_obj.clear();
+                                    if (!host_asm::assemble_arm(st->mini_pack, sl, base_elf + st->tu_off[sl.tu_id], st->tu_size[sl.tu_id], inproc_obj)) { ok = false; continue; }
+                                    if (!host_elf::merge_elf64_objs(base_elf + st->tu_off[sl.tu_id], st->tu_size[sl.tu_id], inproc_obj.data(), inproc_obj.size(), merged_obj)) {
+                                        fprintf(stderr, "gpucc: ELF64 merge failed on tu=%u\n", sl.tu_id);
+                                        ok = false; continue;
+                                    }
+                                    if (!emit_tu_bytes(sl.tu_id, merged_obj.data(), merged_obj.size(), &merged_obj)) ok = false;
+                                    continue;
+                                }
+
                                 // Fast 1-pass optimistic in-process assembly (succeeds on 99.1% of TUs with ZERO double-parsing!)
                                 if (allow_inproc && sl.func_cnt > 0) {
                                     all_fns.resize(sl.func_cnt);
@@ -7019,11 +7029,16 @@ void gpu_run_backend_arch_d(
     prof.total_code_bytes = code_sum;
 }
 
-bool assemble_source_file(const std::string& path, std::vector<uint8_t>& obj) {
+bool assemble_source_file(const std::string& path, std::vector<uint8_t>& obj, bool arm) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { fprintf(stderr, "gpucc: cannot read %s\n", path.c_str()); return false; }
     const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     host_mini_asm::AsmFileError e;
+    if (arm) {
+        if (host_mini_asm::assemble_file(text, obj, e, true)) return true;
+        fprintf(stderr, "%s:%u: %s\n", path.c_str(), e.line, e.text.c_str());
+        return false;
+    }
     if (!getenv("GPUCC_NO_INPROC_ASM")) {
         if (host_mini_asm::assemble_file(text, obj, e)) return true;
         fprintf(stderr, "%s:%u: %s; trying GNU as\n", path.c_str(), e.line, e.text.c_str());

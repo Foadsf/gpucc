@@ -113,10 +113,11 @@ src/
 ├── arch_d.cu               # Default Architecture D backend
 ├── arch_abc.cu             # Experimental Architectures A, B, and C backends
 ├── host_mini_x86_asm.hpp   # In-process AT&T x86-64 assembler for inline-asm slices
-├── host_asm_file.hpp       # The same for whole files: directives, sections, symbols
+├── host_a64_asm.hpp        # Assembler for AArch64, with the names of its system registers in host_a64_names.hpp
+├── host_asm_file.hpp       # Whole files for both: directives, sections, symbols
 ├── host_archive.hpp        # Index and long names of archives (.a)
 ├── host_wanted.hpp         # Files that #include MACRO asks for, found only while the kernels run
-├── host_asm_emit.hpp       # Mini-GAS formatter & fallback driver
+├── host_asm_emit.hpp       # Mini-GAS formatter & fallback driver; for AArch64 functions with asm statements as one text
 ├── host_eh.hpp             # Tables for exceptions (.eh_frame, .gcc_except_table)
 ├── host_diag.hpp           # Error messages with the line of the source
 ├── host_omp.hpp            # OpenMP: rewrites C with #pragma omp into calls of libgomp's functions

@@ -1,14 +1,15 @@
 #pragma once
 // ============================================================
-// host_asm_file.hpp — assembles whole x86-64 files in AT&T syntax
+// host_asm_file.hpp — assembles whole files, for x86-64 in AT&T syntax or for AArch64
 //
-// host_mini_x86_asm.hpp encodes instructions. This file adds what a file has around them: symbols and their binding,
+// host_mini_x86_asm.hpp and host_a64_asm.hpp encode instructions. This file adds what a file has around them: symbols and their binding,
 // sections, data, and jumps as short as they can be. It serves .s files and asm(...) outside of functions.
 //
 // The text is assembled again and again, each time with the label positions of the time before, until nothing moves. A jump
 // starts short and only ever grows, so this ends.
 // ============================================================
 #include "host_mini_x86_asm.hpp"
+#include "host_a64_asm.hpp"
 #include <cctype>
 
 namespace host_mini_asm {
@@ -18,6 +19,7 @@ struct AsmFileError { uint32_t line = 0; std::string text; };
 namespace detail {
 
 struct FileAsm {
+    bool arm = false;
     FileSymbols syms;
     std::vector<AsmStmt> stmts;
     std::vector<uint8_t> is_long;
@@ -198,6 +200,7 @@ struct FileAsm {
             }
             return 1;
         }
+        if (arm) { const int r = directive_arm(st, ctx, out); if (r) return r; }
         if (mn == ".zero" || mn == ".skip" || mn == ".space" || mn == ".fill") {
             std::vector<std::string_view> p;
             AsmVal n, size, val;
@@ -214,6 +217,156 @@ struct FileAsm {
         return 0;
     }
 
+    // ---- AArch64 ----
+    struct Literal { uint32_t sec; uint8_t width; AsmVal v; std::string name; };
+    struct Mark { uint32_t sec; uint64_t off; char kind; };
+    std::vector<Literal> literals;    // of `ldr x0, =value`, not placed yet
+    uint32_t num_literals = 0;
+    std::vector<Mark> marks;          // where code ($x) and data ($d) begin in a section with code, for linkers and disassemblers
+    a64::Aliases aliases;
+    std::deque<std::string> kept;
+
+    void mark(const MiniAsOut& out, uint32_t sec, uint64_t off, char kind) {
+        if (!(out.elf->secs[sec].sh_flags & host_elf::M_SHF_EXECINSTR)) return;
+        for (size_t i = marks.size(); i-- > 0;) if (marks[i].sec == sec) { if (marks[i].kind == kind) return; break; }
+        marks.push_back({sec, off, kind});
+    }
+    bool data_arm(const AsmVal& v, uint32_t width, MiniAsOut& out) {
+        static const uint32_t ABSOLUTE[] = {0, 0, 259, 0, 258, 0, 0, 0, 257}, RELATIVE[] = {0, 0, 262, 0, 261, 0, 0, 0, 260};
+        const uint32_t at = out.pos();
+        if (v.how) return false;
+        if (v.kind != VK_ABS) {
+            const bool rel = v.kind == VK_PCREL_SEC || v.kind == VK_PCREL_SYM;
+            const uint32_t type = (rel ? RELATIVE : ABSOLUTE)[width];
+            if (!type) return false;
+            if (v.kind == VK_SEC_OFF || v.kind == VK_PCREL_SEC) out.add_reloc_sec(at, v.sec_idx, type, v.val);
+            else if (v.kind == VK_SYM_OFF || v.kind == VK_PCREL_SYM) out.add_reloc_sym(at, v.sym, type, v.val);
+            else return false;
+        }
+        const uint64_t u = v.kind == VK_ABS ? (uint64_t)v.val : 0;
+        for (uint32_t i = 0; i < width; i++) out.emit8((uint8_t)(u >> (8 * i)));
+        return true;
+    }
+    bool place_literals(uint32_t sec, MiniAsOut& out) {
+        const uint32_t back = out.cur_sec;
+        out.cur_sec = sec;
+        for (uint32_t width = 8; width >= 4; width /= 2) {   // the wide ones first
+            for (const Literal& l : literals) {
+                if (l.sec != sec || l.width != width) continue;
+                mark(out, sec, out.pos(), 'd');
+                while (out.pos() & (width - 1)) out.emit8(0);
+                out.set_align(width);
+                next[l.name] = {sec, out.pos()};
+                if (!data_arm(l.v, width, out)) return false;
+            }
+        }
+        size_t w = 0;
+        for (size_t i = 0; i < literals.size(); i++) if (literals[i].sec != sec) { if (w != i) literals[w] = literals[i]; w++; }
+        literals.resize(w);
+        out.cur_sec = back;
+        return true;
+    }
+    // ldr x0, =value: a move if it can be one, else the value is near the code
+    int literal_arm(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& out) {
+        const size_t eq = st.ops.find('=');
+        if (eq == std::string_view::npos || a64::lower(st.mn) != "ldr") return 0;
+        std::vector<std::string_view> p;
+        a64::Reg r;
+        AsmVal v;
+        if (!a64::split(st.ops, p) || p.size() != 2 || p[1][0] != '=' || !a64::parse_reg(p[0], &aliases, r) || r.cls > a64::R_X || !eval_expr(p[1].substr(1), ctx, v)) return 0;
+        const uint32_t width = r.cls == a64::R_X ? 8 : 4;
+        uint32_t w = 0;
+        if (v.unresolved) { syms.grown = true; out.emit32(0); return 1; }
+        if (v.kind == VK_ABS && a64::Assembler::wide_move((uint64_t)v.val, width == 8, w)) { out.emit32((width == 8 ? 0x80000000u : 0u) | w | r.n); return 1; }
+        std::string name;
+        for (const Literal& l : literals) if (l.sec == out.cur_sec && l.width == width && l.v.kind == v.kind && l.v.val == v.val && l.v.sec_idx == v.sec_idx && l.v.sym == v.sym) name = l.name;
+        if (name.empty()) {
+            name = ".Lgpucc_literal" + std::to_string(num_literals++);
+            literals.push_back({out.cur_sec, (uint8_t)width, v, name});
+        }
+        int64_t d = 0;
+        auto it = syms.defs.find(name);
+        if (it == syms.defs.end()) syms.grown = true; else d = (int64_t)it->second.off - (int64_t)out.pos();
+        if (d < -(1 << 20) || d >= (1 << 20)) { no("the value is too far away; put .ltorg nearer"); return -1; }
+        out.emit32((width == 8 ? 0x58000000u : 0x18000000u) | (((uint32_t)(d >> 2) & 0x7FFFF) << 5) | r.n);
+        return 1;
+    }
+    int directive_arm(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& out) {
+        const std::string_view mn = st.mn;
+        std::vector<std::string_view> p;
+        if (mn == ".align" || mn == ".p2align" || mn == ".balign") {
+            AsmVal a, fill, most;
+            most.val = INT32_MAX;
+            if (!split_operands(st.ops, p) || p.empty() || p.size() > 3 || !eval_expr(p[0], ctx, a) || a.kind != VK_ABS || a.val < 0 || (p.size() > 1 && !p[1].empty() && (!eval_expr(p[1], ctx, fill) || fill.kind != VK_ABS)) ||
+                (p.size() > 2 && (!eval_expr(p[2], ctx, most) || most.kind != VK_ABS)) || (mn != ".balign" && a.val > 30)) { no("expected: alignment, value, most bytes"); return -1; }
+            const uint64_t to = mn == ".balign" ? (a.val ? (uint64_t)a.val : 1) : 1ULL << a.val;
+            if (to & (to - 1)) { no("an alignment is a power of 2"); return -1; }
+            out.set_align(to);
+            uint32_t n = (uint32_t)((to - (out.pos() & (to - 1))) & (to - 1));
+            if (n > most.val) return 1;
+            const bool code = (out.cur_flags() & host_elf::M_SHF_EXECINSTR) && (p.size() < 2 || p[1].empty());
+            if (code) { for (; n & 3; n--) out.emit8(0); for (; n; n -= 4) out.emit32(0xD503201F); }
+            else out.emit_fill(n, (uint8_t)fill.val);
+            return 1;
+        }
+        const uint32_t width = mn == ".byte" ? 1 : mn == ".hword" || mn == ".short" || mn == ".2byte" ? 2 : mn == ".word" || mn == ".long" || mn == ".int" || mn == ".4byte" ? 4
+                             : mn == ".xword" || mn == ".quad" || mn == ".8byte" || mn == ".dword" ? 8 : 0;
+        if (width || mn == ".inst") {
+            if (!split_operands(st.ops, p) || p.empty()) { no("a number is missing"); return -1; }
+            for (std::string_view s : p) {
+                ExprCtx here = ctx;
+                here.cur_off = out.pos();
+                AsmVal v;
+                if (!eval_expr(s, here, v) || (!width && v.kind != VK_ABS)) return -1;
+                if (v.unresolved) syms.grown = true;
+                if (!width) { mark(out, out.cur_sec, out.pos(), 'x'); out.set_align(4); out.emit32((uint32_t)v.val); }
+                else if (!data_arm(v, width, out)) return -1;
+            }
+            return 1;
+        }
+        if (mn == ".ltorg" || mn == ".pool") return place_literals(out.cur_sec, out) ? 1 : -1;
+        if (mn == ".reloc") {   // place, number of the relocation, name + number
+            AsmVal at, type, v;
+            if (!split_operands(st.ops, p) || p.size() != 3 || !eval_expr(p[0], ctx, at) || !eval_expr(p[1], ctx, type) || !eval_expr(p[2], ctx, v) || type.kind != VK_ABS ||
+                (at.kind != VK_ABS && !(at.kind == VK_SEC_OFF && at.sec_idx == out.cur_sec))) { no("expected: .reloc place, number, name"); return -1; }
+            if (v.unresolved) { syms.grown = true; return 1; }
+            const uint32_t t = (uint32_t)type.val;
+            if (const int64_t* of = a64::own_entry(ctx, v, t)) out.add_reloc_sym((uint64_t)at.val, v.sym, t, v.val - *of);
+            else if (v.kind == VK_SEC_OFF) out.add_reloc_sec((uint64_t)at.val, v.sec_idx, t, v.val);
+            else if (v.kind == VK_SYM_OFF) out.add_reloc_sym((uint64_t)at.val, v.sym, t, v.val);
+            else if (t != 0) return -1;
+            return 1;
+        }
+        if (mn == ".tlsdesccall") {
+            AsmVal v;
+            if (!eval_expr(st.ops, ctx, v) || v.kind != VK_SYM_OFF) return -1;
+            out.add_reloc_sym(out.pos(), v.sym, 569, v.val);
+            return 1;
+        }
+        if (mn == ".variant_pcs") { attrs[std::string(plain(st.ops))].other |= 0x80; return 1; }
+        if (mn == ".arch" || mn == ".cpu" || mn == ".arch_extension") return 1;   // everything known is allowed
+        if (mn == ".unreq") { aliases.erase(std::string(trim_sv(st.ops))); return 1; }
+        return 0;
+    }
+    bool instruction_arm(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& out) {
+        if (st.ops.size() > 5 && st.ops.compare(0, 4, ".req") == 0) {
+            a64::Reg r;
+            std::string name = a64::lower(trim_sv(st.ops.substr(4)));
+            if (!a64::parse_reg(name, &aliases, r)) return no("not a register");
+            if (aliases.count(name)) name = aliases[name];
+            aliases[std::string(st.mn)] = name;
+            return true;
+        }
+        mark(out, out.cur_sec, out.pos(), 'x');
+        out.set_align(4);
+        const int r = literal_arm(st, ctx, out);
+        if (r) return r > 0;
+        std::string why;
+        a64::Assembler a{ctx, out, why, &aliases};
+        if (a.instruction(st)) return true;
+        return why.empty() ? false : no(why);
+    }
+
     std::unordered_map<std::string, uint64_t> sizes;
     std::unordered_map<std::string, FileSymbols::Def> next;
     std::unordered_map<std::string, std::string> set_from;
@@ -221,8 +374,8 @@ struct FileAsm {
     std::unordered_set<std::string> common_names;
 
     bool assemble(std::string_view text, std::vector<uint8_t>& obj, AsmFileError& err) {
-        if (!parse_asm_statements(text, cleaned, stmts)) { 
-            err.line = bad_line(text);
+        if (!(arm ? a64::parse_statements(text, cleaned, kept, stmts, err.line) : parse_asm_statements(text, cleaned, stmts))) {
+            if (!arm) err.line = bad_line(text);
             size_t at = 0;
             for (uint32_t l = 1; l < err.line && at != std::string_view::npos; l++) { at = text.find('\n', at); if (at != std::string_view::npos) at++; }
             const std::string_view line = at == std::string_view::npos ? std::string_view() : trim_sv(text.substr(at, text.find('\n', at) - at));
@@ -240,6 +393,8 @@ struct FileAsm {
         syms.jump_at = &jump_at;
         for (int pass = 0; pass < 200; pass++) {
             MiniElfBuilder elf;
+            if (arm) elf.machine = 183;
+            literals.clear(); num_literals = 0; marks.clear(); aliases.clear();
             MiniAsOut out;
             out.emit = true;
             out.elf = &elf;
@@ -263,8 +418,10 @@ struct FileAsm {
                 ExprCtx ctx{i, out.cur_sec, out.pos(), pass > 0, pass > 0 ? &nlabels : &labels, nullptr};
                 ctx.file = &syms;
                 reason.clear();
+                const uint32_t at = out.pos(), sec = out.cur_sec;
                 int r = st.mn[0] == '.' ? directive(st, ctx, out, before, stack) : 0;
-                if (r == 0) r = (st.mn[0] == '.' ? emit_directive(st, ctx, out, stack) : emit_insn(st, ctx, out)) ? 1 : -1;
+                if (r == 0) r = (st.mn[0] == '.' ? emit_directive(st, ctx, out, stack) : arm ? instruction_arm(st, ctx, out) : emit_insn(st, ctx, out)) ? 1 : -1;
+                if (arm && r > 0 && st.mn[0] == '.' && st.mn != ".inst" && out.cur_sec == sec && out.pos() != at && st.mn.find("align") == std::string_view::npos) mark(out, sec, at, 'd');
                 if (r < 0) {
                     std::string s(st.mn);
                     if (!st.ops.empty()) { s += ' '; s.append(st.ops); }
@@ -272,6 +429,7 @@ struct FileAsm {
                     return false;
                 }
             }
+            while (arm && !literals.empty()) if (!place_literals(literals[0].sec, out)) { err = {0, "a value of ldr cannot be stored"}; return false; }
             bool same = pass > 0 && !syms.grown && labels.size() == nlabels.size() && next == syms.defs;
             for (size_t i = 0; same && i < labels.size(); i++) same = labels[i].offset == nlabels[i].offset && labels[i].sec_idx == nlabels[i].sec_idx;
             nlabels = std::move(labels);
@@ -321,8 +479,17 @@ struct FileAsm {
             s.type = a.second.type;
             s.other = a.second.other;
         }
+        for (const Mark& k : marks) {
+            MiniElfSym s;
+            s.name = k.kind == 'x' ? "$x" : "$d";
+            s.bind = 0; s.sec_idx = (uint16_t)k.sec; s.value = k.off;
+            elf.syms.push_back(s);
+        }
+        if (arm) for (MiniElfSym& s : elf.syms)
+            if (s.sec_idx && s.sec_idx < elf.secs.size() && (elf.secs[s.sec_idx].sh_flags & 0x400) && s.type == 0 && s.name[0] != '$') s.type = 6;
         for (const MiniElfSec& sec : elf.secs) for (const auto& r : sec.relocs)   // x@tpoff and its like: x is a thread's own
-            if (r.sym_idx >= 0 && (r.rtype == 19 || r.rtype == 21 || r.rtype == 22 || r.rtype == 23 || r.rtype == 34)) elf.syms[r.sym_idx].type = 6;
+            if (r.sym_idx >= 0 && arm && r.rtype >= 512 && r.rtype < 574) elf.syms[r.sym_idx].type = 6;
+            else if (r.sym_idx >= 0 && !arm && (r.rtype == 19 || r.rtype == 21 || r.rtype == 22 || r.rtype == 23 || r.rtype == 34)) elf.syms[r.sym_idx].type = 6;
         for (const auto& z : sizes) { auto it = elf.sym_map.find(z.first); if (it != elf.sym_map.end()) elf.syms[it->second].size = z.second; }
         for (const auto& f : set_from) {   // a second name has the first one's kind
             std::string from = f.second;   // which may be a second name itself
@@ -357,8 +524,10 @@ struct FileAsm {
 
 } // namespace detail
 
-static inline bool assemble_file(std::string_view text, std::vector<uint8_t>& obj, AsmFileError& err) {
+static inline bool assemble_file(std::string_view text, std::vector<uint8_t>& obj, AsmFileError& err, bool arm = false, const std::unordered_set<std::string>* elsewhere = nullptr) {
     detail::FileAsm f;
+    f.arm = arm;
+    f.syms.elsewhere = elsewhere;
     return f.assemble(text, obj, err);
 }
 

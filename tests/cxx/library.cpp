@@ -52,7 +52,7 @@ static void strings() {
     std::string_view v = a, w("abc\0def", 7);
     CHECK(v == a && a == v && v.substr(2, 2) == "Q." && w.size() == 7 && w.find('d') == 4 && std::string(w).size() == 7 && v != "Q" && "Q" != v);
     v.remove_prefix(1); v.remove_suffix(3);
-    CHECK(v == ".Q.+" && v.front() == '.' && v.back() == '+' && std::string_view("b") > "a" && v.rfind('.') == 2);
+    CHECK(v == ".Q.+" && v.front() == '.' && v.back() == '+' && std::string_view("b") > "a" && v.rfind('.') == 2 && v.compare(1, 2, "Q.") == 0 && v.compare(3, 9, "*") > 0 && v.compare(0, 2, ".Qx", 2) == 0);
     CHECK(std::to_string(-7) + std::to_string(7ull) + std::to_string(1.5) == "-771.500000" && std::stoi("42") == 42 && std::stod("2.5") == 2.5);
     bool thrown = false;
     try { (void)a.at(99); } catch (const std::out_of_range&) { thrown = true; }
