@@ -20,8 +20,7 @@ headers, a C library for the target, its linker and assembler, and the OpenCL de
 **gpucc generates code for x86-64 Linux**, and with [`--target=aarch64-linux`](#64-bit-arm) object files for ARM. Elsewhere it is a cross-compiler. All of them must write
 byte for byte the same object files, and CI compares them.
 
-* **`gpucc hello.c -o hello` works everywhere, with nothing else installed** (built from the source; the files of 0.2.0 need a
-  C compiler to link). The program is static and runs on any x86-64 Linux.
+* **`gpucc hello.c -o hello` works everywhere, with nothing else installed**, on x86-64 Linux with `-mmusl`. The program is static and runs on any x86-64 Linux.
 * The C library, headers and code, comes from `--sysroot=DIR`, else from the machine if that is x86-64 Linux with a C
   library's headers, or another system with those of a cross compiler in `/usr/x86_64-linux-gnu`, else from the inside of gpucc: musl 1.2.5,
   [compiled by gpucc](#a-c-library-by-gpucc). **`-mmusl`** asks for the one inside. Give it for compiling and for linking.

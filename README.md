@@ -56,8 +56,7 @@ This fork makes it independent of the vendor and extends it for high-performance
 
 The [releases](https://github.com/Foadsf/gpucc/releases) have one self-contained executable per system: Linux (x86-64,
 AArch64, RISC-V, POWER), Windows, macOS and FreeBSD. Outside of x86-64 Linux gpucc is a cross-compiler: it writes
-x86-64 Linux code unless `--target` says otherwise. C++, SYCL and what is listed under "New since 0.2.0" in the
-[release notes](docs/release-notes.md) came after the last release, so they need a build from source for now.
+x86-64 Linux code unless `--target` says otherwise. The [release notes](docs/release-notes.md) say what is new and what is missing.
 
 ## Build
 
@@ -85,7 +84,7 @@ gpucc kernel.cl -o kernel.spv                           # OpenCL C to SPIR-V
 gpucc --outdir objs -Iinclude src/*.c                   # many files at once
 ```
 
-Compiling (`-c`) needs no other tool. Linking still uses the system's `cc`.
+Compiling (`-c`) needs no other tool. Linking uses the system's `cc`; with `-static` or `-mmusl` gpucc does it itself.
 
 ## Speed
 
@@ -184,7 +183,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [docs/self-hosting.md](docs/self-hosting.md): the steps to a gpucc that needs no other compiler
 - [docs/sycl.md](docs/sycl.md): how SYCL works in gpucc
 - [docs/architecture.md](docs/architecture.md): the stages, the code generators, and the source files
-- [docs/release-notes.md](docs/release-notes.md): what is new since the last release
+- [docs/release-notes.md](docs/release-notes.md): what is new in the latest release
 - By the original author, for CUDA: [benchmarks](docs/benchmarks.md), [booting Linux 6.12.6](docs/linux-kernel.md), [daemon mode](docs/daemon.md)
 
 ## License
