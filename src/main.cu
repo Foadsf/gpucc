@@ -23,7 +23,7 @@
 #endif
 
 #ifndef GPUCC_VERSION
-#define GPUCC_VERSION "0.2.0"
+#define GPUCC_VERSION "0.3.0"
 #endif
 
 static std::string resolve_builtin_inc() {
