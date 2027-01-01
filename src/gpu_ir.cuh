@@ -99,10 +99,11 @@ struct X64IrRec {
     uint32_t cap;
     uint32_t num_relocs; // unused in IR stage (relocs emitted in Kernel D3!)
     bool     overflow;
-    uint8_t  next_seg;   // 0=none, 1=%gs:, 2=%fs: (applied to next emitted IrOp!)
+    uint8_t  next_seg;   // 0=none, 1=%gs:, 2=%fs:, AS_ATOMIC on ARM (applied to next emitted IrOp!)
     uint8_t  cc_float;   // CC_FLOAT if the last comparison was one of floating-point numbers
 
     __device__ __forceinline__ void set_next_seg(uint8_t seg) { next_seg = seg == AS_ATOMIC ? 0 : seg; }
+    __device__ __forceinline__ void ordered() { next_seg = AS_ATOMIC; }  // the next load or store is one with acquire or release
 
     __device__ __forceinline__ uint32_t emit_ir(uint8_t op, uint8_t r1 = 0, uint8_t r2 = 0, uint64_t imm = 0, uint32_t aux = 0) {
         uint32_t idx = pos;
@@ -1160,10 +1161,10 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_POPCNT64: a.popcnt64(o.r1, o.r2); break;
             case IR_MOVSD_RR: a.movsd_rr(o.r1, o.r2); break;
             case IR_MOVSS_RR: a.movss_rr(o.r1, o.r2); break;
-            case IR_MOVSD_XM: a.movsd_xm(o.r1, o.r2, (int32_t)(int64_t)o.imm); break;
-            case IR_MOVSD_MX: a.movsd_mx(o.r1, (int32_t)(int64_t)o.imm, o.r2); break;
-            case IR_MOVSS_XM: a.movss_xm(o.r1, o.r2, (int32_t)(int64_t)o.imm); break;
-            case IR_MOVSS_MX: a.movss_mx(o.r1, (int32_t)(int64_t)o.imm, o.r2); break;
+            case IR_MOVSD_XM: if (((o.flags >> 4) & 3u) == AS_ATOMIC) a.set_next_seg(AS_ATOMIC); a.movsd_xm(o.r1, o.r2, (int32_t)(int64_t)o.imm); break;
+            case IR_MOVSD_MX: if (((o.flags >> 4) & 3u) == AS_ATOMIC) a.set_next_seg(AS_ATOMIC); a.movsd_mx(o.r1, (int32_t)(int64_t)o.imm, o.r2); break;
+            case IR_MOVSS_XM: if (((o.flags >> 4) & 3u) == AS_ATOMIC) a.set_next_seg(AS_ATOMIC); a.movss_xm(o.r1, o.r2, (int32_t)(int64_t)o.imm); break;
+            case IR_MOVSS_MX: if (((o.flags >> 4) & 3u) == AS_ATOMIC) a.set_next_seg(AS_ATOMIC); a.movss_mx(o.r1, (int32_t)(int64_t)o.imm, o.r2); break;
             case IR_MOVQ_XR:  a.movq_xr(o.r1, o.r2); break;
             case IR_MOVQ_RX:  a.movq_rx(o.r1, o.r2); break;
             case IR_MOVD_XR:  a.movd_xr(o.r1, o.r2); break;

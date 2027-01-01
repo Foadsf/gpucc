@@ -93,6 +93,7 @@ struct X64Asm {
         if (seg == 1) emit8(0x65);
         else if (seg == 2) emit8(0x64);
     }
+    __device__ __forceinline__ void ordered() {}
     __device__ __forceinline__ void emit16(uint16_t v) {
         emit8((uint8_t)(v & 0xFF));
         emit8((uint8_t)((v >> 8) & 0xFF));

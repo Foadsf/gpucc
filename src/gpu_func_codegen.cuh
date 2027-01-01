@@ -1893,26 +1893,31 @@ struct FuncCompilerT {
     }
 
     // ---- Load / Store helpers ----
+    // The next load or store is one of this address space. On x86 ordinary loads and stores have the order that C asks for
+    // with _Atomic, all but the last one, which is an exchange. On ARM they need instructions of their own.
+    __device__ __forceinline__ void segment(uint8_t seg) {
+        if (seg == AS_ATOMIC) { if (arm()) a.ordered(); }
+        else if (seg) a.set_next_seg(seg);
+    }
     // Load scalar of type `tid` from address in `base_reg + disp` into RAX (int/ptr) or XMM0 (float/double)
     __device__ __noinline__ void emit_load_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
-        if (seg == AS_ATOMIC) seg = 0;  // an ordinary load has the order that C asks for
         const TypeRec& t = env->types[tid];
         switch (t.kind) {
             case TY_BOOL:
-            case TY_U8:   if (seg) a.set_next_seg(seg); a.movzx_rm8(RAX, base_reg, disp); break;
-            case TY_I8:   if (seg) a.set_next_seg(seg); a.movsx_rm8(RAX, base_reg, disp); break;
-            case TY_U16:  if (seg) a.set_next_seg(seg); a.movzx_rm16(RAX, base_reg, disp); break;
-            case TY_I16:  if (seg) a.set_next_seg(seg); a.movsx_rm16(RAX, base_reg, disp); break;
+            case TY_U8:   segment(seg); a.movzx_rm8(RAX, base_reg, disp); break;
+            case TY_I8:   segment(seg); a.movsx_rm8(RAX, base_reg, disp); break;
+            case TY_U16:  segment(seg); a.movzx_rm16(RAX, base_reg, disp); break;
+            case TY_I16:  segment(seg); a.movsx_rm16(RAX, base_reg, disp); break;
             case TY_ENUM:
-                if (seg) a.set_next_seg(seg);
+                segment(seg);
                 if (t.size == 1) { if (t.is_unsigned) a.movzx_rm8(RAX, base_reg, disp); else a.movsx_rm8(RAX, base_reg, disp); }
                 else if (t.size == 2) { if (t.is_unsigned) a.movzx_rm16(RAX, base_reg, disp); else a.movsx_rm16(RAX, base_reg, disp); }
                 else if (t.size == 8) { a.mov_rm64(RAX, base_reg, disp); }
                 else { if (t.is_unsigned) a.mov_rm32(RAX, base_reg, disp); else a.movsxd_rm(RAX, base_reg, disp); }
                 break;
-            case TY_F32:  a.movss_xm(XMM0, base_reg, disp); break;
+            case TY_F32:  if (seg == AS_ATOMIC) segment(seg); a.movss_xm(XMM0, base_reg, disp); break;
             case TY_F64:
-            case TY_F80:  a.movsd_xm(XMM0, base_reg, disp); break;
+            case TY_F80:  if (seg == AS_ATOMIC) segment(seg); a.movsd_xm(XMM0, base_reg, disp); break;
             default:
                 // Aggregate / array: leave address in RAX!
                 if (base_reg != RAX || disp != 0) a.lea(RAX, base_reg, disp, t.size ? t.size : 8);
@@ -1921,33 +1926,33 @@ struct FuncCompilerT {
     }
     __device__ __forceinline__ void emit_load(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
         uint8_t tk = env->types[tid].kind;
-        if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { if (seg) a.set_next_seg(seg); a.mov_rm64(RAX, base_reg, disp); return; }
-        if (tk == TY_I32) { if (seg) a.set_next_seg(seg); a.movsxd_rm(RAX, base_reg, disp); return; }
-        if (tk == TY_U32) { if (seg) a.set_next_seg(seg); a.mov_rm32(RAX, base_reg, disp); return; }
+        if (!seg && base_reg != RBP && env->types[tid].addr_space == AS_ATOMIC) seg = AS_ATOMIC;
+        if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { segment(seg); a.mov_rm64(RAX, base_reg, disp); return; }
+        if (tk == TY_I32) { segment(seg); a.movsxd_rm(RAX, base_reg, disp); return; }
+        if (tk == TY_U32) { segment(seg); a.mov_rm32(RAX, base_reg, disp); return; }
         emit_load_slow(tid, base_reg, disp, seg);
     }
 
     // Store RAX (or XMM0) of type `tid` into [base_reg + disp]
     // For aggregates: RAX holds src address -> memcpy `t.size` bytes to [base_reg + disp]!
     __device__ __noinline__ void emit_store_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
-        if (seg == AS_ATOMIC) seg = 0;
         const TypeRec& t = env->types[tid];
         switch (t.kind) {
             case TY_BOOL:
                 a.test_rr64(RAX, RAX); a.setcc(CC_NE, RAX);
-                if (seg) a.set_next_seg(seg);
+                segment(seg);
                 a.mov_mr8(base_reg, disp, RAX); break;
-            case TY_I8: case TY_U8:   if (seg) a.set_next_seg(seg); a.mov_mr8(base_reg, disp, RAX); break;
-            case TY_I16: case TY_U16: if (seg) a.set_next_seg(seg); a.mov_mr16(base_reg, disp, RAX); break;
+            case TY_I8: case TY_U8:   segment(seg); a.mov_mr8(base_reg, disp, RAX); break;
+            case TY_I16: case TY_U16: segment(seg); a.mov_mr16(base_reg, disp, RAX); break;
             case TY_ENUM:
-                if (seg) a.set_next_seg(seg);
+                segment(seg);
                 if (t.size == 1) a.mov_mr8(base_reg, disp, RAX);
                 else if (t.size == 2) a.mov_mr16(base_reg, disp, RAX);
                 else if (t.size == 8) a.mov_mr64(base_reg, disp, RAX);
                 else a.mov_mr32(base_reg, disp, RAX);
                 break;
-            case TY_F32: a.movss_mx(base_reg, disp, XMM0); break;
-            case TY_F64: case TY_F80: a.movsd_mx(base_reg, disp, XMM0); break;
+            case TY_F32: if (seg == AS_ATOMIC) segment(seg); a.movss_mx(base_reg, disp, XMM0); break;
+            case TY_F64: case TY_F80: if (seg == AS_ATOMIC) segment(seg); a.movsd_mx(base_reg, disp, XMM0); break;
             case TY_STRUCT: case TY_UNION: case TY_I128: case TY_U128: case TY_COMPLEX:
                 sized(tid);
                 if (t.size > 0) {
@@ -1964,8 +1969,8 @@ struct FuncCompilerT {
     }
     __device__ __forceinline__ void emit_store(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
         uint8_t tk = env->types[tid].kind;
-        if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { if (seg) a.set_next_seg(seg); a.mov_mr64(base_reg, disp, RAX); return; }
-        if (tk == TY_I32 || tk == TY_U32) { if (seg) a.set_next_seg(seg); a.mov_mr32(base_reg, disp, RAX); return; }
+        if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { segment(seg); a.mov_mr64(base_reg, disp, RAX); return; }
+        if (tk == TY_I32 || tk == TY_U32) { segment(seg); a.mov_mr32(base_reg, disp, RAX); return; }
         emit_store_slow(tid, base_reg, disp, seg);
     }
 
@@ -3014,7 +3019,7 @@ struct FuncCompilerT {
                 bool was_ptr = (env->types[v.type_id].kind == TY_PTR);
                 // If v is a pointer lvalue (not array), load pointer value first!
                 if (was_ptr && v.is_lval) {
-                    if (v.addr_space) a.set_next_seg(v.addr_space);
+                    segment(v.addr_space);
                     a.mov_rm64(RAX, RAX, 0);
                 }
                 uint32_t ptid = ty_decay(*env, v.type_id);
@@ -3034,7 +3039,7 @@ struct FuncCompilerT {
                 uint8_t new_as = v.addr_space;
                 if (is_arrow) {
                     if (v.is_lval && env->types[v.type_id].kind == TY_PTR) {
-                        if (v.addr_space) a.set_next_seg(v.addr_space);
+                        segment(v.addr_space);
                         a.mov_rm64(RAX, RAX, 0);
                     }
                     uint32_t dt = ty_decay(*env, v.type_id);
@@ -4338,10 +4343,12 @@ struct FuncCompilerT {
     //   7 not atomic: the address of the first element that is no array, for the reductions of host_omp.hpp;
     //   10..21 update with + - & | ^ nand, twice each: giving the old value or the new one. Pointers count in bytes here,
     //   as gcc's functions do; 22..33 are the same with pointers that count in elements, as in stdatomic.h.
+    //   With 64 added it is also a fence, as gcc says of its __sync_ functions. On x86 each of them is one anyway.
     __device__ __noinline__ ExprVal gen_atomic_op(int depth) {
         cur.pos++;
         if (!cur.match(TK_LPAREN) || cur.kind() != TK_INT) { fail(FE_SYNTAX); return {TID_I32, false, 0, 0}; }
-        const uint32_t op = (uint32_t)cur.tok_val();
+        const bool full = (cur.tok_val() & 64) != 0 && arm();
+        const uint32_t op = (uint32_t)cur.tok_val() & 63;
         cur.pos++;
         if (op == 2) {
             cur.match(TK_RPAREN);
@@ -4365,7 +4372,7 @@ struct FuncCompilerT {
         if (op == 0) {
             cur.match(TK_RPAREN);
             a.mov_rr64(RCX, RAX);
-            emit_load(tid, RCX, 0);
+            emit_load(tid, RCX, 0, AS_ATOMIC);
             return {tid, false, 0, 0};
         }
         if (!cur.match(TK_COMMA)) { fail(FE_SYNTAX); return {TID_I32, false, 0, 0}; }
@@ -4388,9 +4395,9 @@ struct FuncCompilerT {
             }
             cur.match(TK_RPAREN);
             emit_load(tid, RBP, value);
-            if (order == 5) { emit_atomic_exchange(tid, at); return {TID_VOID, false, 0, 0}; }
+            if (order == 5 && !arm()) { emit_atomic_exchange(tid, at); return {TID_VOID, false, 0, 0}; }
             a.mov_rm64(RCX, RBP, at);
-            emit_store(tid, RCX, 0);
+            emit_store(tid, RCX, 0, order == 0 ? 0 : AS_ATOMIC);
             return {TID_VOID, false, 0, 0};
         }
         if (op >= 10) {
@@ -4401,6 +4408,7 @@ struct FuncCompilerT {
             const uint32_t as = scaled ? tid : env->types[tid].kind == TY_PTR ? TID_I64 : tid;
             if (!scaled) emit_cast(vtid, as);
             emit_atomic_update(as, at, OPS[(op - 10) / 2 % 6], scaled ? vtid : as, (op & 1) == 0);
+            if (full) a.locked(3, 0);
             return {tid, false, 0, 0};
         }
         const int32_t expected = alloc_stack(8, 8), desired = alloc_stack(8, 8), old = alloc_stack(8, 8);
@@ -4415,6 +4423,7 @@ struct FuncCompilerT {
         a.mov_rm64(RDX, RBP, desired);
         a.mov_rm64(RCX, RBP, at);
         a.locked(2, size);
+        if (full) a.locked(3, 0);
         a.mov_mr64(RBP, old, RAX);
         if (op == 4) { emit_load(tid, RBP, old); return {tid, false, 0, 0}; }
         const uint32_t equal = a.jcc_rel32(CC_E);

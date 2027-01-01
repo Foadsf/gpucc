@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu_x86_enc.cuh"
+#include "gpu_types.cuh"
 
 // ============================================================
 // AArch64 Machine Code Encoder
@@ -69,11 +70,12 @@ struct A64Asm {
     uint32_t  max_relocs;
     bool      overflow;
     bool      far_jumps;  // a function that may have more than 1 MB, the reach of a conditional jump
+    bool      acquire_release;  // the next load or store is one of an _Atomic object
 
     static constexpr uint8_t  CC_MASK = 15 | CC_FLOAT;
     static constexpr uint32_t FAR_OPS = 32768;
     __device__ static __forceinline__ A64Asm at(uint8_t* buf, uint32_t pos, uint32_t cap, RelocRec* relocs, uint32_t num_relocs, uint32_t max_relocs, uint32_t ops) {
-        return {buf, pos, cap, relocs, num_relocs, max_relocs, false, ops >= FAR_OPS};
+        return {buf, pos, cap, relocs, num_relocs, max_relocs, false, ops >= FAR_OPS, false};
     }
 
     static constexpr uint32_t T0 = 16, T1 = 17, T2 = 15, ZR = 31, SP = 31;
@@ -136,9 +138,26 @@ struct A64Asm {
         num(t, u);
         w((v < 0 ? 0xCB206000 : 0x8B206000) | (t << 16) | (n << 5) | d);  // with uxtx, which allows sp
     }
+    // The same as mem() with ldar or stlr, which only know whole registers and no offsets.
+    __device__ __noinline__ void mem_ordered(uint32_t op, uint32_t size, uint32_t t, uint32_t n, int32_t disp) {
+        acquire_release = false;
+        if (disp != 0) { plus(T0, n, disp, T0); n = T0; }
+        const uint32_t sz = size << 30, kind = (op >> 22) & 3, wide = size == 3 ? 0x80400000u : 0u;
+        const bool real = (op & 0x04000000) != 0;
+        const uint32_t r = real ? T1 : t;
+        if (kind == 0) {
+            if (real) w(0x1E260000 | wide | (t << 5) | T1);                // fmov T1, t
+            w(sz | 0x089FFC00 | (n << 5) | r);                             // stlr
+            return;
+        }
+        w(sz | 0x08DFFC00 | (n << 5) | r);                                 // ldar
+        if (real) w(0x1E270000 | wide | (T1 << 5) | t);                    // fmov t, T1
+        else if (kind == 2) w(0x93400000 | ((8u << size) - 1) << 10 | (t << 5) | t);  // sxtb, sxth, sxtw
+    }
     // A load or store of 1 << size bytes. `op` is the form with a scaled, unsigned offset.
     __device__ __forceinline__ void mem(uint32_t op, uint32_t size, uint32_t t, uint8_t base, int32_t disp) {
         const uint32_t n = x(base);
+        if (acquire_release) { mem_ordered(op, size, t, n, disp); return; }
         if (disp >= 0 && (disp & ((1 << size) - 1)) == 0 && (disp >> size) < 4096) { w(op | ((uint32_t)(disp >> size) << 10) | (n << 5) | t); return; }
         if (disp >= -256 && disp < 256) { w((op & ~0x01000000u) | (((uint32_t)disp & 0x1FF) << 12) | (n << 5) | t); return; }
         plus(T0, n, disp, T0);
@@ -147,7 +166,7 @@ struct A64Asm {
 
     // ---- Basic control / stack ----
     __device__ __forceinline__ void emit8(uint8_t) { overflow = true; }   // no machine code of x86 here
-    __device__ __forceinline__ void set_next_seg(uint8_t) { overflow = true; }
+    __device__ __forceinline__ void set_next_seg(uint8_t seg) { if (seg == AS_ATOMIC) acquire_release = true; else overflow = true; }
     __device__ __forceinline__ void ud2() { w(0x00000000); }
     __device__ __forceinline__ void ret() { w(0xD65F03C0); }
     __device__ __forceinline__ void leave() { w(0x910003BF); w(0xA8C17BFD); }  // mov sp, x29; ldp x29, x30, [sp], #16
